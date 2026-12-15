@@ -24,6 +24,17 @@ import java.sql.DriverManager
 import java.sql.ResultSet
 import java.util.UUID
 
+/** Summary row for a recently modified page across notebooks and sections. */
+data class RecentPage(
+    val notebookId: String,
+    val notebookName: String,
+    val sectionId: String,
+    val sectionName: String,
+    val pageIndex: Int,
+    val strokeCount: Int,
+    val isActive: Boolean,
+)
+
 /** One SQLite WAL workspace file (`local.db` or a mirrored `devices/<id>.db`). */
 class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     private val conn: Connection = DriverManager.getConnection("jdbc:sqlite:$file").also { c ->
@@ -119,6 +130,39 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             pages = pages,
             canvasHeight = height,
         )
+    }
+
+    @Synchronized
+    fun recentPages(limit: Int = 5): List<RecentPage> {
+        val activeNotebookId = meta(WhiteboardSchema.META_ACTIVE_NOTEBOOK_ID)
+        val activeSectionId = meta(WhiteboardSchema.META_ACTIVE_SECTION_ID)
+        return query(
+            """
+            SELECT n.id, n.name, s.id, s.name, s.active_page, p.page_index,
+                   (SELECT COUNT(*) FROM strokes st WHERE st.source = p.source AND st.section_id = p.section_id AND st.page_id = p.id)
+            FROM pages p
+            JOIN sections s ON s.source = p.source AND s.id = p.section_id
+            JOIN notebooks n ON n.source = s.source AND n.id = s.notebook_id
+            WHERE p.source = ?
+            ORDER BY s.updated_at DESC, (CASE WHEN p.page_index = s.active_page THEN 1 ELSE 0 END) DESC, p.page_index DESC
+            LIMIT ?
+            """,
+            source, limit,
+        ) {
+            val nbId = it.getString(1)
+            val secId = it.getString(3)
+            val activePage = it.getInt(5)
+            val pageIndex = it.getInt(6)
+            RecentPage(
+                notebookId = nbId,
+                notebookName = it.getString(2),
+                sectionId = secId,
+                sectionName = it.getString(4),
+                pageIndex = pageIndex,
+                strokeCount = it.getInt(7),
+                isActive = nbId == activeNotebookId && secId == activeSectionId && pageIndex == activePage,
+            )
+        }
     }
 
     @Synchronized

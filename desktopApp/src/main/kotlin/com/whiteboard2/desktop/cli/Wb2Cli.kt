@@ -3,6 +3,7 @@ package com.whiteboard2.desktop.cli
 import androidx.ink.geometry.MutableVec
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.WorkspaceDb
+import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.ink.buildWbInkStroke
 import com.whiteboard2.ink.resolveWbBrushColorArgb
 import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
@@ -31,7 +32,9 @@ private const val DEFAULT_OUTPUT = "/tmp/wb2-page.png"
 private val USAGE = """
 Usage:
   wb2 ls [--source android|local]
+  wb2 context [--source android|local]
   wb2 render [--source android|local] [--notebook <name|id>] [--section <name|id>] [--page <1-based>] [--theme dark|light] [-o <path.png>]
+  wb2 skill [--install]
 """.trimIndent()
 
 fun main(args: Array<String>) {
@@ -40,7 +43,9 @@ fun main(args: Array<String>) {
     when (args[0]) {
         "-h", "--help" -> println(USAGE)
         "ls" -> runLs(args.drop(1))
+        "context" -> runContext(args.drop(1))
         "render" -> runRender(args.drop(1))
+        "skill" -> runSkill(args.drop(1))
         else -> die("Unknown command: ${args[0]}\n\n$USAGE")
     }
 }
@@ -102,6 +107,103 @@ private fun printManifest(db: WorkspaceDb) {
             val pageWord = if (pageCount == 1) "page" else "pages"
             println("    $secMark ${sec.name} [${sec.id}] ($pageCount $pageWord, active: *$activePage)")
         }
+    }
+}
+
+private fun runContext(args: List<String>) {
+    var sourceOpt: String? = null
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> { println(USAGE); return }
+            "--source" -> { sourceOpt = requireArg(args, ++i, "--source"); i++ }
+            else -> die("Unknown option: $a\n\n$USAGE")
+        }
+    }
+
+    val store = DesktopWhiteboardStore()
+    try {
+        val (sourceName, db) = when (sourceOpt) {
+            null -> if (store.device != null) "android" to store.device!! else "local" to store.local
+            "android" -> "android" to (store.device ?: die("No synced android device database found."))
+            "local" -> "local" to store.local
+            else -> die("Invalid --source: $sourceOpt (expected android or local)")
+        }
+
+        val header = if (sourceName == "android") {
+            val details = listOfNotNull(
+                store.deviceLabel.takeIf { it.isNotBlank() },
+                store.local.meta("last_device_id")?.let { "id=$it" },
+            ).joinToString(", ")
+            if (details.isNotEmpty()) "android ($details)" else "android"
+        } else {
+            "local"
+        }
+        println("source: $header")
+
+        println("last 5 pages:")
+        val pages = db.recentPages(5)
+        if (pages.isEmpty()) {
+            println("  (empty)")
+        } else {
+            for (p in pages) {
+                val mark = if (p.isActive) "*" else " "
+                val pageNum = p.pageIndex + 1
+                val strokeWord = if (p.strokeCount == 1) "stroke" else "strokes"
+                val hint = "wb2 render --source $sourceName --notebook ${quoteArg(p.notebookName)} --section ${quoteArg(p.sectionName)} --page $pageNum"
+                println("  $mark ${p.notebookName} / ${p.sectionName} p$pageNum (${p.strokeCount} $strokeWord)  -> $hint")
+            }
+        }
+
+        val qalcRoot = QalcLauncher.ROOT_DIR
+        println("other folder: ${qalcRoot.absolutePath}")
+        val qalcFiles = if (qalcRoot.isDirectory) {
+            qalcRoot.walkTopDown()
+                .filter { it.isFile && it.extension == "qalc" }
+                .sortedByDescending { it.lastModified() }
+                .take(10)
+                .toList()
+        } else {
+            emptyList()
+        }
+        if (qalcFiles.isEmpty()) {
+            println("  (empty)")
+        } else {
+            for (f in qalcFiles) println("  ${f.absolutePath}")
+        }
+    } finally {
+        store.device?.close()
+        store.local.close()
+    }
+}
+
+private fun quoteArg(value: String): String =
+    if (value.isNotEmpty() && value.all { it.isLetterOrDigit() || it in "._-/" }) {
+        value
+    } else {
+        "'${value.replace("'", "'\\''")}'"
+    }
+
+private fun runSkill(args: List<String>) {
+    var install = false
+    for (a in args) {
+        when (a) {
+            "-h", "--help" -> { println(USAGE); return }
+            "--install", "install" -> install = true
+            else -> die("Unknown option: $a\n\n$USAGE")
+        }
+    }
+    val content = DesktopWhiteboardStore::class.java
+        .getResourceAsStream("/whiteboard2/SKILL.md")!!
+        .bufferedReader()
+        .use { it.readText() }
+    if (install) {
+        val target = File(System.getProperty("user.home"), ".agents/skills/whiteboard2/SKILL.md")
+        target.parentFile.mkdirs()
+        target.writeText(content)
+        println(target.absolutePath)
+    } else {
+        print(content)
     }
 }
 

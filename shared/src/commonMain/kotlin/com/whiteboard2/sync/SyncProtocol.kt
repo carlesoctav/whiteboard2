@@ -338,6 +338,17 @@ sealed interface SyncMessage {
     data class SetTheme(
         val theme: String,
     ) : SyncMessage
+
+    @Serializable
+    @SerialName("open_qalc")
+    data class OpenQalc(
+        @SerialName("notebook_name")
+        val notebookName: String,
+        @SerialName("section_name")
+        val sectionName: String,
+        @SerialName("page_index")
+        val pageIndex: Int,
+    ) : SyncMessage
 }
 
 sealed interface SyncConnectionState {

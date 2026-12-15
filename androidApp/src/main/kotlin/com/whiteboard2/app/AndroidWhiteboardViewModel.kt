@@ -337,6 +337,20 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         syncClient.send(SyncMessage.SetBackground(section, pageIndex, background.toWb()))
     }
 
+    fun openQalcOnDesktop(pageIndex: Int) {
+        if (!syncClient.isConnected()) return
+        val state = _uiState.value
+        val notebook = state.notebooks.first { it.id == state.activeNotebookId }
+        val section = notebook.sections.first { it.id == state.activeSectionId }
+        syncClient.send(
+            SyncMessage.OpenQalc(
+                notebookName = notebook.name,
+                sectionName = section.name,
+                pageIndex = pageIndex,
+            ),
+        )
+    }
+
     fun requestActiveSectionResync() {
         val key = currentSectionKey()
         if (!syncClient.isConnected()) return
@@ -519,6 +533,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             is SyncMessage.Hello,
             is SyncMessage.Ping,
             is SyncMessage.Pong,
+            is SyncMessage.OpenQalc,
             -> Unit
         }
     }

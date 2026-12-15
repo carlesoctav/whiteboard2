@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.WorkspaceDb
 import com.whiteboard2.desktop.sync.DesktopSyncServer
+import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.desktop.sync.lanSyncUrls
 import com.whiteboard2.desktop.sync.qrMatrix
 import com.whiteboard2.desktop.sync.runAdbReverse
@@ -382,6 +383,7 @@ class DesktopWhiteboardViewModel {
             is SyncMessage.ClearPage -> applyClearPage(src, msg.sectionId, msg.pageIndex)
             is SyncMessage.SetBackground -> applySetBackground(src, msg.sectionId, msg.pageIndex, msg.background)
             is SyncMessage.SetTheme -> isDark = msg.theme == "dark"
+            is SyncMessage.OpenQalc -> QalcLauncher.open(deviceLabel, msg.notebookName, msg.sectionName, msg.pageIndex)
             // Notebook/section structure changes arrive with the next full database presync.
             else -> Unit
         }

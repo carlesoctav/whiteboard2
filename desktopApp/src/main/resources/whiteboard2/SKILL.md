@@ -1,0 +1,81 @@
+---
+name: whiteboard2
+description: |
+  Read and inspect the user's Whiteboard2 handwritten notes (from their synced
+  Android tablet or local desktop notebooks) by inspecting recent context with
+  `wb2 context`, listing notebooks/sections/pages with `wb2 ls`, and rendering
+  pages to PNG with `wb2 render`, then viewing the PNG with `read_file`. Use
+  whenever the user asks to read, look at, check, or transcribe their
+  whiteboard, tablet notes, or a specific notebook/section/page.
+---
+
+## Overview
+
+`wb2` is a headless CLI for inspecting Whiteboard2 SQLite notebooks stored under
+`~/.local/share/whiteboard2/` (both the synced Android tablet mirror and local
+desktop notebooks).
+
+## Commands
+
+### 1. Get recent context
+
+```bash
+wb2 context [--source android|local]
+```
+
+- Defaults to `android` if a synced tablet DB exists, else `local`.
+- Shows the source/device name, the last 5 most recently updated pages (with active `*` marker, notebook/section/page number, stroke count, and exact `wb2 render ...` command), and the `.qalc` companion folder (`/home/carlesoctav/personal/wb2`) with up to 10 most recently modified `.qalc` files.
+
+### 2. List notebooks, sections, and pages
+
+```bash
+wb2 ls [--source android|local]
+```
+
+- Lists available sources (`android` if a synced tablet DB exists, plus `local`),
+  all notebooks and sections with their IDs, page counts, and active markers (`*`,
+  1-based page numbers).
+
+### 3. Render a page to PNG
+
+```bash
+wb2 render [--source android|local] \
+           [--notebook <name|id>] \
+           [--section <name|id>] \
+           [--page <1-based>] \
+           [--theme dark|light] \
+           [-o <path.png>]
+```
+
+- Defaults:
+  - `--source`: `android` if a synced tablet DB exists, else `local`
+  - `--notebook` / `--section`: active notebook and section in that DB (matches exact ID or case-insensitive name)
+  - `--page`: active page (1-based)
+  - `--theme`: `dark`
+  - `-o`: `/tmp/wb2-page.png`
+- Prints the absolute path of the rendered PNG to stdout.
+
+### 4. Print or install this skill
+
+```bash
+wb2 skill [--install]
+```
+
+- Prints the bundled `SKILL.md` to stdout, or with `--install` / `install` writes it to `~/.agents/skills/whiteboard2/SKILL.md`.
+
+## Workflow
+
+1. For a quick overview of recent pages and companion `.qalc` files, run:
+   ```bash
+   wb2 context
+   ```
+   Then run the printed `wb2 render ...` command (or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`).
+2. If the user asks about "my whiteboard" or "current page", render directly:
+   ```bash
+   wb2 render -o /tmp/wb2-page.png
+   ```
+   Then call `read_file` on `/tmp/wb2-page.png` to visually inspect the notes.
+3. If the user names a notebook, section, or page (or wants to browse what exists),
+   run `wb2 ls` first to see exact names/IDs and page counts, then render the
+   target page(s) and call `read_file` on each rendered PNG.
+4. For light-mode contrast or if dark ink is hard to read, pass `--theme light`.
