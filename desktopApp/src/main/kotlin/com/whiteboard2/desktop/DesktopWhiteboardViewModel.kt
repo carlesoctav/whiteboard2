@@ -366,7 +366,6 @@ class DesktopWhiteboardViewModel {
             is SyncMessage.StrokePoints -> remoteStrokes[msg.strokeId]?.let { s ->
                 remoteStrokes = remoteStrokes + (msg.strokeId to s.copy(points = s.points + msg.points.map(SyncPoint::toWbPoint)))
             }
-            is SyncMessage.StrokeEnd -> remoteStrokes = remoteStrokes - msg.strokeId
             is SyncMessage.AddStrokes -> {
                 applyAddStrokes(src, msg.sectionId, msg.pageIndex, msg.strokes.map(SyncStroke::toWbStroke))
                 remoteStrokes = remoteStrokes.filterKeys { it !in msg.strokes.map(SyncStroke::id) }
