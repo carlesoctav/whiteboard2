@@ -1,0 +1,738 @@
+package com.whiteboard2.app.ui
+
+import android.view.KeyEvent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.whiteboard2.app.AndroidWhiteboardViewModel
+import com.whiteboard2.app.toInk
+import com.whiteboard2.app.toWb
+import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
+import com.whiteboard2.app.ui.export.PageSelectionModal
+import com.whiteboard2.sync.SyncMessage
+import com.whiteboard2.ui.canvas.CanvasToolbar
+import com.whiteboard2.ui.canvas.DeletePageConfirmModal
+import com.whiteboard2.ui.common.PlatformBackHandler
+import com.whiteboard2.ui.connect.ConnectModal
+import com.whiteboard2.ui.connect.ConnectModalMode
+import com.whiteboard2.ui.notebook.NotebooksDrawerSheet
+import com.whiteboard2.ui.theme.LocalWhiteboardColors
+import com.whiteboard2.app.ink.INK_PALETTE
+import com.whiteboard2.app.ink.INK_SIZES
+import com.whiteboard2.app.ink.InkCanvasView
+import com.whiteboard2.app.ink.InkDocument
+import com.whiteboard2.app.ink.InkTool
+import com.whiteboard2.app.ink.PaperTemplate
+import com.whiteboard2.app.ink.PenButtonAction
+import com.whiteboard2.app.ink.PenButtonBindings
+import com.whiteboard2.app.ink.PenConfigStore
+import com.whiteboard2.app.ink.resolvePenButtonActionForKeyCode
+import kotlinx.coroutines.delay
+
+@Composable
+fun AndroidWhiteboardScreen(
+    viewModel: AndroidWhiteboardViewModel,
+    onRegisterPenKeyHandler: (((KeyEvent) -> Boolean)?) -> Unit,
+) {
+    val context = LocalContext.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+    val docLoadEvent by viewModel.documentLoadEvent.collectAsStateWithLifecycle()
+    val extendedColors = LocalWhiteboardColors.current
+
+    val penConfigStore = remember(context) { PenConfigStore(context) }
+    var penBindings by remember { mutableStateOf(penConfigStore.load()) }
+
+    var canvasViewRef by remember { mutableStateOf<InkCanvasView?>(null) }
+    var lastAppliedDocVersion by remember { mutableLongStateOf(-1L) }
+
+    var activeTool by remember { mutableStateOf(InkTool.PEN) }
+    var previousNonEraserTool by remember { mutableStateOf(InkTool.PEN) }
+    var activeSwatchIndex by remember { mutableIntStateOf(0) }
+    var activeSizeIndex by remember { mutableIntStateOf(0) } // Default S (3.0f)
+    var paperTemplate by remember { mutableStateOf(PaperTemplate.DOTS) }
+    var activePageIndex by remember { mutableIntStateOf(0) }
+    var pageCount by remember { mutableIntStateOf(1) }
+    var canUndo by remember { mutableStateOf(false) }
+    var canRedo by remember { mutableStateOf(false) }
+    var penOnlyMode by remember { mutableStateOf(true) }
+    var isToolbarVisible by remember { mutableStateOf(true) }
+
+    var pageToastText by remember { mutableStateOf<String?>(null) }
+    var pageToastNonce by remember { mutableLongStateOf(0L) }
+
+    var showDeletePageConfirm by remember { mutableStateOf(false) }
+    var showPenConfigModal by remember { mutableStateOf(false) }
+    var learningTarget by remember { mutableStateOf<String?>(null) }
+    var lastDetectedNote by remember { mutableStateOf<String?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    fun showPageToast(msg: String?) {
+        if (msg.isNullOrBlank()) return
+        pageToastText = msg
+        pageToastNonce += 1L
+    }
+
+    LaunchedEffect(pageToastNonce) {
+        if (pageToastText != null) {
+            delay(1600L)
+            pageToastText = null
+        }
+    }
+
+    LaunchedEffect(uiState.snackbarMessage) {
+        val msg = uiState.snackbarMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.clearSnackbar()
+    }
+
+    fun applyTool(tool: InkTool) {
+        if (tool != InkTool.ERASER) {
+            previousNonEraserTool = tool
+        }
+        activeTool = tool
+        canvasViewRef?.activeTool = tool
+    }
+
+    fun refreshCanvasCounters(canvas: InkCanvasView) {
+        activePageIndex = canvas.activePageIndex()
+        pageCount = canvas.pageCount()
+        paperTemplate = canvas.activePaperTemplate()
+        canUndo = canvas.canUndo()
+        canRedo = canvas.canRedo()
+    }
+
+    fun executePenButtonAction(action: PenButtonAction) {
+        val canvas = canvasViewRef ?: return
+        when (action) {
+            PenButtonAction.NONE -> Unit
+            PenButtonAction.UNDO -> {
+                if (canvas.undo()) {
+                    canUndo = canvas.canUndo()
+                    canRedo = canvas.canRedo()
+                    showPageToast("Undo")
+                }
+            }
+            PenButtonAction.REDO -> {
+                if (canvas.redo()) {
+                    canUndo = canvas.canUndo()
+                    canRedo = canvas.canRedo()
+                    showPageToast("Redo")
+                }
+            }
+            PenButtonAction.ERASER -> {
+                val next = if (activeTool == InkTool.ERASER) previousNonEraserTool else InkTool.ERASER
+                applyTool(next)
+                showPageToast(next.label)
+            }
+        }
+    }
+
+    fun applyDocumentToCanvas(canvas: InkCanvasView, doc: InkDocument) {
+        canvas.loadDocument(doc)
+        refreshCanvasCounters(canvas)
+    }
+
+    LaunchedEffect(canvasViewRef, docLoadEvent) {
+        val canvas = canvasViewRef ?: return@LaunchedEffect
+        val event = docLoadEvent ?: return@LaunchedEffect
+        if (event.version != lastAppliedDocVersion) {
+            lastAppliedDocVersion = event.version
+            applyDocumentToCanvas(canvas, event.document)
+            viewModel.markDocumentApplied(event.sectionKey)
+        }
+    }
+
+    // Apply inbound real-time sync deltas directly to InkCanvasView
+    LaunchedEffect(canvasViewRef) {
+        val canvas = canvasViewRef ?: return@LaunchedEffect
+        viewModel.remoteCanvasEvents.collect { msg ->
+            val currentPages = canvas.pageCount()
+            when (msg) {
+                is SyncMessage.StrokeBegin -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteWetBegin(
+                            pageIndex = msg.pageIndex,
+                            strokeId = msg.strokeId,
+                            tool = msg.tool.toInk(),
+                            color = msg.color,
+                            size = msg.size,
+                            point = msg.point.toWbPoint().toInk(),
+                        )
+                    }
+                }
+                is SyncMessage.StrokePoints -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteWetPoints(
+                            pageIndex = msg.pageIndex,
+                            strokeId = msg.strokeId,
+                            points = msg.points.map { it.toWbPoint().toInk() },
+                        )
+                    }
+                }
+                is SyncMessage.StrokeEnd -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        val committed = canvas.applyRemoteWetEnd(msg.pageIndex, msg.strokeId)
+                        if (committed != null) {
+                            viewModel.persistRemoteStroke(msg.sectionId, msg.pageIndex, committed)
+                        }
+                    }
+                }
+                is SyncMessage.AddStrokes -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteStrokes(
+                            pageIndex = msg.pageIndex,
+                            strokes = msg.strokes.map { it.toWbStroke().toInk() },
+                        )
+                    }
+                }
+                is SyncMessage.EraseStrokes -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteErase(msg.pageIndex, msg.strokeIds)
+                    }
+                }
+                is SyncMessage.AddPage -> {
+                    canvas.applyRemoteAddPage(msg.pageId, msg.background.toInk())
+                    refreshCanvasCounters(canvas)
+                }
+                is SyncMessage.DeletePage -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteDeletePage(msg.pageIndex)
+                        refreshCanvasCounters(canvas)
+                    }
+                }
+                is SyncMessage.SelectPage -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteSelectPage(msg.pageIndex)
+                        refreshCanvasCounters(canvas)
+                    }
+                }
+                is SyncMessage.ClearPage -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteClearPage(msg.pageIndex)
+                    }
+                }
+                is SyncMessage.SetBackground -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteSetBackground(msg.pageIndex, msg.background.toInk())
+                        refreshCanvasCounters(canvas)
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    LaunchedEffect(canvasViewRef, extendedColors, uiState.isDark) {
+        val canvas = canvasViewRef ?: return@LaunchedEffect
+        canvas.setThemeColors(
+            canvasBg = extendedColors.whiteboardCanvasBgArgb,
+            gridColor = extendedColors.whiteboardGridArgb,
+            defaultInkColor = extendedColors.whiteboardDefaultInkArgb,
+        )
+        canvas.activeColorHex = INK_PALETTE[activeSwatchIndex].hexFor(isLight = !uiState.isDark)
+    }
+
+    LaunchedEffect(canvasViewRef, penBindings, learningTarget) {
+        val canvas = canvasViewRef ?: return@LaunchedEffect
+        canvas.penBindings = penBindings
+        canvas.captureButtonLearnMode = learningTarget != null
+    }
+
+    val currentUiState by rememberUpdatedState(uiState)
+    val currentPenBindings by rememberUpdatedState(penBindings)
+    val currentLearningTarget by rememberUpdatedState(learningTarget)
+    val currentShowPenConfig by rememberUpdatedState(showPenConfigModal)
+    val currentShowDeleteConfirm by rememberUpdatedState(showDeletePageConfirm)
+
+    DisposableEffect(Unit) {
+        onRegisterPenKeyHandler { event ->
+            val keyCode = event.keyCode
+            if (isSystemReservedKey(keyCode)) {
+                return@onRegisterPenKeyHandler false
+            }
+
+            val learning = currentLearningTarget
+            if (currentShowPenConfig && learning != null) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    val action = when (learning.lowercase()) {
+                        "primary" -> currentPenBindings.primaryAction
+                        "secondary" -> currentPenBindings.secondaryAction
+                        else -> PenButtonAction.fromKey(learning)
+                    }
+                    val updatedCustom = LinkedHashMap(currentPenBindings.customKeyBindings)
+                    updatedCustom[keyCode] = action
+                    val nextBindings = currentPenBindings.copy(customKeyBindings = updatedCustom)
+                    penBindings = nextBindings
+                    penConfigStore.save(nextBindings)
+                    lastDetectedNote = "Mapped ${penConfigStore.describeKeyCode(keyCode)} -> ${action.label}"
+                    learningTarget = null
+                }
+                return@onRegisterPenKeyHandler true
+            }
+
+            val onCanvas = currentUiState.exportPreviewDocument == null &&
+                !currentUiState.showNotebooksDrawer &&
+                !currentUiState.showConnectModal &&
+                !currentShowPenConfig &&
+                !currentShowDeleteConfirm
+            if (!onCanvas) {
+                return@onRegisterPenKeyHandler false
+            }
+
+            val resolved = resolvePenButtonActionForKeyCode(currentPenBindings, keyCode)
+                ?: return@onRegisterPenKeyHandler false
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                executePenButtonAction(resolved)
+            }
+            true
+        }
+        onDispose {
+            onRegisterPenKeyHandler(null)
+            viewModel.activeDocumentProvider = null
+            viewModel.activeSyncDocumentProvider = null
+            viewModel.markDocumentApplied(null)
+        }
+    }
+
+    val anyOverlayOpen = showDeletePageConfirm ||
+        showPenConfigModal ||
+        uiState.exportPreviewDocument != null ||
+        uiState.showConnectModal ||
+        uiState.showNotebooksDrawer
+
+    PlatformBackHandler(enabled = anyOverlayOpen) {
+        when {
+            showDeletePageConfirm -> showDeletePageConfirm = false
+            showPenConfigModal -> {
+                learningTarget = null
+                showPenConfigModal = false
+            }
+            uiState.exportPreviewDocument != null -> viewModel.dismissExportModal()
+            uiState.showConnectModal -> viewModel.dismissConnectModal()
+            uiState.showNotebooksDrawer -> viewModel.dismissNotebooksDrawer()
+        }
+    }
+
+    val canvasFocused = !anyOverlayOpen
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        // Full-Screen 120 FPS InkCanvasView
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                InkCanvasView(ctx).apply {
+                    activeTool = InkTool.PEN
+                    activeSwatchIndex = 0
+                    activeColorHex = INK_PALETTE[0].hexFor(isLight = !uiState.isDark)
+                    activeSize = INK_SIZES[0].size
+                    penOnlyMode = true
+                    this.penBindings = penBindings
+                    setThemeColors(
+                        canvasBg = extendedColors.whiteboardCanvasBgArgb,
+                        gridColor = extendedColors.whiteboardGridArgb,
+                        defaultInkColor = extendedColors.whiteboardDefaultInkArgb,
+                    )
+
+                    // Non-blinking pen-mode toolbar: hide only while actively writing in pen-only mode
+                    onWritingStateChanged = { writing ->
+                        if (writing && penOnlyMode) {
+                            isToolbarVisible = false
+                        }
+                    }
+                    onPageChanged = { pageIdx, total, toast ->
+                        activePageIndex = pageIdx
+                        pageCount = total
+                        paperTemplate = activePaperTemplate()
+                        canUndo = canUndo()
+                        canRedo = canRedo()
+                        showPageToast(toast)
+                    }
+                    onUndoRedoStateChanged = { undoAvail, redoAvail ->
+                        canUndo = undoAvail
+                        canRedo = redoAvail
+                    }
+                    // 2-finger tap toggles toolbar; top-96dp finger tap reveals toolbar
+                    onToolbarToggleRequested = {
+                        isToolbarVisible = !isToolbarVisible
+                    }
+                    onTopBarTapRequested = {
+                        isToolbarVisible = true
+                    }
+                    onSwipeUpRequested = null
+                    onSwipeDownRequested = null
+                    onStylusButtonTriggered = { action ->
+                        executePenButtonAction(action)
+                    }
+                    onStylusMotionButtonDetected = { isPrimary ->
+                        val label = if (isPrimary) "Stylus Primary" else "Stylus Secondary"
+                        lastDetectedNote = "Detected $label button"
+                        learningTarget = null
+                    }
+
+                    // Outbound real-time sync hooks
+                    onWetStrokeBegin = { pageIdx, strokeId, tool, color, size, point ->
+                        viewModel.sendWetStrokeBegin(pageIdx, strokeId, tool, color, size, point)
+                    }
+                    onWetStrokePoints = { pageIdx, strokeId, points ->
+                        viewModel.sendWetStrokePoints(pageIdx, strokeId, points)
+                    }
+                    onWetStrokeEnd = { pageIdx, strokeId ->
+                        viewModel.sendWetStrokeEnd(pageIdx, strokeId)
+                    }
+                    onStrokeCommitted = { pageIdx, stroke ->
+                        viewModel.sendStrokeCommitted(pageIdx, stroke)
+                    }
+                    onStrokesErased = { pageIdx, strokeIds ->
+                        viewModel.sendStrokesErased(pageIdx, strokeIds)
+                    }
+                    onUndoRedoDelta = { pageIdx, added, removedIds ->
+                        viewModel.sendUndoRedoDelta(pageIdx, added, removedIds)
+                    }
+                    onPageAdded = { pageId, bg ->
+                        viewModel.sendPageAdded(pageId, bg)
+                    }
+                    onPageDeleted = { pageIdx ->
+                        viewModel.sendPageDeleted(pageIdx)
+                    }
+                    onPageSelectedByUser = { pageIdx ->
+                        viewModel.sendPageSelected(pageIdx)
+                    }
+                    onPageCleared = { pageIdx ->
+                        viewModel.sendPageCleared(pageIdx)
+                    }
+                    onPaperTemplateChanged = { pageIdx, bg ->
+                        viewModel.sendPaperTemplateChanged(pageIdx, bg)
+                    }
+
+                    canvasViewRef = this
+                    viewModel.activeDocumentProvider = { exportDocument() }
+                    viewModel.activeSyncDocumentProvider = { exportSyncDocument() }
+                }
+            },
+        )
+
+        // Side-edge system gesture exclusion strips
+        if (canvasFocused) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(24.dp)
+                    .height(190.dp)
+                    .systemGestureExclusion(),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(24.dp)
+                    .height(190.dp)
+                    .systemGestureExclusion(),
+            )
+        }
+
+        // Top Floating Canvas Toolbar
+        CanvasToolbar(
+            notebookSectionLabel = uiState.notebookSectionLabel,
+            isVisible = isToolbarVisible && canvasFocused,
+            activeTool = activeTool.toWb(),
+            activeSwatchIndex = activeSwatchIndex,
+            activeSizeIndex = activeSizeIndex,
+            paperTemplate = paperTemplate.toWb(),
+            activePageIndex = activePageIndex,
+            pageCount = pageCount,
+            canUndo = canUndo,
+            canRedo = canRedo,
+            showStylusControls = true,
+            penOnlyMode = penOnlyMode,
+            isDark = uiState.isDark,
+            isExporting = uiState.isExporting,
+            syncState = syncState,
+            onOpenNotebooks = viewModel::openNotebooksDrawer,
+            onSelectTool = { tool -> applyTool(tool.toInk()) },
+            onSelectSwatch = { idx ->
+                val clamped = idx.coerceIn(0, INK_PALETTE.lastIndex)
+                activeSwatchIndex = clamped
+                canvasViewRef?.let { canvas ->
+                    canvas.activeSwatchIndex = clamped
+                    canvas.activeColorHex = INK_PALETTE[clamped].hexFor(isLight = !uiState.isDark)
+                }
+            },
+            onCycleSize = {
+                val next = (activeSizeIndex + 1) % INK_SIZES.size
+                activeSizeIndex = next
+                canvasViewRef?.activeSize = INK_SIZES[next].size
+            },
+            onUndo = {
+                canvasViewRef?.let { canvas ->
+                    if (canvas.undo()) {
+                        canUndo = canvas.canUndo()
+                        canRedo = canvas.canRedo()
+                    }
+                }
+            },
+            onRedo = {
+                canvasViewRef?.let { canvas ->
+                    if (canvas.redo()) {
+                        canUndo = canvas.canUndo()
+                        canRedo = canvas.canRedo()
+                    }
+                }
+            },
+            onCyclePaper = {
+                canvasViewRef?.let { canvas ->
+                    paperTemplate = canvas.cyclePaperTemplate()
+                }
+            },
+            onPrevPage = {
+                canvasViewRef?.let { canvas ->
+                    if (canvas.activePageIndex() > 0) {
+                        val nextIdx = canvas.selectPage(canvas.activePageIndex() - 1)
+                        showPageToast("Page ${nextIdx + 1} / ${canvas.pageCount()}")
+                    }
+                }
+            },
+            onNextPage = {
+                canvasViewRef?.let { canvas ->
+                    val nextIdx = canvas.activePageIndex() + 1
+                    if (nextIdx < canvas.pageCount()) {
+                        val selected = canvas.selectPage(nextIdx)
+                        showPageToast("Page ${selected + 1} / ${canvas.pageCount()}")
+                    } else {
+                        val added = canvas.addPage("New page")
+                        activePageIndex = added
+                        pageCount = canvas.pageCount()
+                    }
+                }
+            },
+            onAddPage = {
+                canvasViewRef?.let { canvas ->
+                    val added = canvas.addPage("New page")
+                    activePageIndex = added
+                    pageCount = canvas.pageCount()
+                }
+            },
+            onRequestDeletePage = {
+                val canvas = canvasViewRef ?: return@CanvasToolbar
+                if (canvas.isCurrentPageEmpty()) {
+                    if (canvas.deletePage(canvas.activePageIndex(), "Removed empty page")) {
+                        activePageIndex = canvas.activePageIndex()
+                        pageCount = canvas.pageCount()
+                    } else {
+                        canvas.clearCurrentPage()
+                        showPageToast("Cleared page")
+                    }
+                } else {
+                    showDeletePageConfirm = true
+                }
+            },
+            onTogglePenOnly = {
+                penOnlyMode = !penOnlyMode
+                canvasViewRef?.penOnlyMode = penOnlyMode
+                showPageToast(if (penOnlyMode) "Pen-only mode ON" else "Finger drawing ON")
+            },
+            onOpenPenConfig = {
+                learningTarget = null
+                lastDetectedNote = null
+                showPenConfigModal = true
+            },
+            onExportPdf = viewModel::requestExportPdf,
+            onOpenConnect = viewModel::openConnectModal,
+            onToggleTheme = viewModel::toggleTheme,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 8.dp, start = 12.dp, end = 12.dp),
+        )
+
+        // Ephemeral Page Toast Pill
+        AnimatedVisibility(
+            visible = pageToastText != null && canvasFocused,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 24.dp),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.inverseSurface,
+                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                shape = RoundedCornerShape(20.dp),
+                tonalElevation = 4.dp,
+            ) {
+                Text(
+                    text = pageToastText.orEmpty(),
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        // Unified Notebooks & Sections Drawer Sheet
+        if (uiState.showNotebooksDrawer) {
+            NotebooksDrawerSheet(
+                notebooks = uiState.notebooks,
+                activeNotebookId = uiState.activeNotebookId,
+                activeSectionId = uiState.activeSectionId,
+                syncState = syncState,
+                onSelectSection = viewModel::selectSection,
+                onCreateNotebook = viewModel::createNotebook,
+                onDeleteNotebook = viewModel::deleteNotebook,
+                onCreateSection = viewModel::createSection,
+                onDeleteSection = viewModel::deleteSection,
+                onDismiss = viewModel::dismissNotebooksDrawer,
+            )
+        }
+
+        // Connect to Desktop Modal
+        if (uiState.showConnectModal) {
+            ConnectModal(
+                syncState = syncState,
+                mode = ConnectModalMode.AndroidClient(
+                    initialUrl = viewModel.savedSyncUrl(),
+                    onConnect = viewModel::connectToDesktop,
+                    onDisconnect = viewModel::disconnectFromDesktop,
+                ),
+                onDismiss = viewModel::dismissConnectModal,
+            )
+        }
+
+        // Export PDF Page Selection Modal
+        val exportDoc = uiState.exportPreviewDocument
+        if (exportDoc != null) {
+            PageSelectionModal(
+                document = exportDoc,
+                title = "Export PDF · ${uiState.notebookSectionLabel}",
+                confirmLabel = "Export PDF",
+                onConfirmSelectedIndices = { indices ->
+                    viewModel.confirmExportPdf(context, indices)
+                },
+                onDismiss = viewModel::dismissExportModal,
+            )
+        }
+
+        // Delete Page Confirmation Modal
+        if (showDeletePageConfirm) {
+            DeletePageConfirmModal(
+                pageNumber = activePageIndex + 1,
+                onConfirm = {
+                    showDeletePageConfirm = false
+                    canvasViewRef?.let { canvas ->
+                        if (canvas.deletePage(canvas.activePageIndex(), "Deleted page")) {
+                            activePageIndex = canvas.activePageIndex()
+                            pageCount = canvas.pageCount()
+                        }
+                    }
+                },
+                onDismiss = { showDeletePageConfirm = false },
+            )
+        }
+
+        // Stylus Button Settings Modal
+        if (showPenConfigModal) {
+            PenButtonLearnModal(
+                bindings = penBindings,
+                learningTarget = learningTarget,
+                lastDetectedNote = lastDetectedNote,
+                onSetPrimaryAction = { action ->
+                    val next = penBindings.copy(primaryAction = action)
+                    penBindings = next
+                    penConfigStore.save(next)
+                },
+                onSetSecondaryAction = { action ->
+                    val next = penBindings.copy(secondaryAction = action)
+                    penBindings = next
+                    penConfigStore.save(next)
+                },
+                onStartLearn = { target ->
+                    learningTarget = if (learningTarget == target) null else target
+                },
+                onResetDefaults = {
+                    val defaults = PenButtonBindings()
+                    penBindings = defaults
+                    penConfigStore.save(defaults)
+                    learningTarget = null
+                    lastDetectedNote = "Reset to defaults"
+                },
+                onDismiss = {
+                    learningTarget = null
+                    showPenConfigModal = false
+                },
+            )
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp),
+        )
+    }
+}
+
+private fun isSystemReservedKey(keyCode: Int): Boolean = when (keyCode) {
+    KeyEvent.KEYCODE_BACK,
+    KeyEvent.KEYCODE_HOME,
+    KeyEvent.KEYCODE_APP_SWITCH,
+    KeyEvent.KEYCODE_POWER,
+    KeyEvent.KEYCODE_VOLUME_UP,
+    KeyEvent.KEYCODE_VOLUME_DOWN,
+    KeyEvent.KEYCODE_VOLUME_MUTE,
+    -> true
+    else -> false
+}

@@ -1,0 +1,216 @@
+package com.whiteboard2.db
+
+import com.whiteboard2.ink.encodeWbPointsToBytes
+import com.whiteboard2.model.WbPaperTemplate
+import com.whiteboard2.model.WbPoint
+import com.whiteboard2.model.WbStroke
+import com.whiteboard2.model.WbTool
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import kotlin.io.encoding.Base64
+
+data class StrokeDbPayload(
+    val inputsBlob: ByteArray?,
+    val shapePointsJson: String?,
+)
+
+object WhiteboardSchema {
+    const val DB_NAME = "whiteboard.db"
+    const val DB_VERSION = 1
+    const val SOURCE_LOCAL = "local"
+    const val SOURCE_ANDROID = "android"
+
+    const val META_ACTIVE_NOTEBOOK_ID = "active_notebook_id"
+    const val META_ACTIVE_SECTION_ID = "active_section_id"
+    const val META_THEME = "theme"
+
+    const val PRAGMA_WAL = "PRAGMA journal_mode=WAL"
+    const val PRAGMA_FOREIGN_KEYS = "PRAGMA foreign_keys=ON"
+
+    const val CREATE_NOTEBOOKS = """
+        CREATE TABLE IF NOT EXISTS notebooks (
+            source TEXT NOT NULL DEFAULT 'local',
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            color TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (source, id)
+        )
+    """
+
+    const val CREATE_SECTIONS = """
+        CREATE TABLE IF NOT EXISTS sections (
+            source TEXT NOT NULL DEFAULT 'local',
+            id TEXT NOT NULL,
+            notebook_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            active_page INTEGER NOT NULL DEFAULT 0,
+            portrait_sheet_height REAL NOT NULL DEFAULT 1216.0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (source, id),
+            FOREIGN KEY (source, notebook_id) REFERENCES notebooks(source, id) ON DELETE CASCADE
+        )
+    """
+
+    const val CREATE_PAGES = """
+        CREATE TABLE IF NOT EXISTS pages (
+            source TEXT NOT NULL DEFAULT 'local',
+            section_id TEXT NOT NULL,
+            page_index INTEGER NOT NULL,
+            id TEXT NOT NULL,
+            background TEXT NOT NULL DEFAULT 'dots',
+            PRIMARY KEY (source, section_id, page_index),
+            FOREIGN KEY (source, section_id) REFERENCES sections(source, id) ON DELETE CASCADE
+        )
+    """
+
+    const val CREATE_STROKES = """
+        CREATE TABLE IF NOT EXISTS strokes (
+            source TEXT NOT NULL DEFAULT 'local',
+            section_id TEXT NOT NULL,
+            page_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            z_order INTEGER NOT NULL,
+            tool TEXT NOT NULL,
+            color TEXT NOT NULL,
+            size REAL NOT NULL,
+            inputs_blob BLOB,
+            shape_points_json TEXT,
+            PRIMARY KEY (source, section_id, id)
+        )
+    """
+
+    const val CREATE_IDX_STROKES_PAGE = """
+        CREATE INDEX IF NOT EXISTS idx_strokes_page
+            ON strokes(source, section_id, page_id, z_order)
+    """
+
+    const val CREATE_APP_META = """
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """
+
+    val ALL_DDL: List<String> = listOf(
+        CREATE_NOTEBOOKS,
+        CREATE_SECTIONS,
+        CREATE_PAGES,
+        CREATE_STROKES,
+        CREATE_IDX_STROKES_PAGE,
+        CREATE_APP_META,
+    )
+
+    private val CompactJson: Json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    private val PointsListSerializer = ListSerializer(WbPoint.serializer())
+
+    fun wbToolToDb(tool: WbTool): String = when (tool) {
+        WbTool.PEN -> "pen"
+        WbTool.HIGHLIGHTER -> "highlighter"
+        WbTool.ERASER -> "eraser"
+        WbTool.LINE -> "line"
+        WbTool.ARROW -> "arrow"
+        WbTool.RECT -> "rect"
+        WbTool.CIRCLE -> "circle"
+    }
+
+    fun wbToolFromDb(raw: String): WbTool = when (raw) {
+        "pen" -> WbTool.PEN
+        "highlighter" -> WbTool.HIGHLIGHTER
+        "eraser" -> WbTool.ERASER
+        "line" -> WbTool.LINE
+        "arrow" -> WbTool.ARROW
+        "rect" -> WbTool.RECT
+        "circle" -> WbTool.CIRCLE
+        else -> error("Unknown ink tool in SQLite: '$raw'")
+    }
+
+    fun paperTemplateToDb(template: WbPaperTemplate): String = when (template) {
+        WbPaperTemplate.BLANK -> "blank"
+        WbPaperTemplate.DOTS -> "dots"
+        WbPaperTemplate.GRID -> "grid"
+        WbPaperTemplate.RULED -> "ruled"
+        WbPaperTemplate.AXES -> "axes"
+    }
+
+    fun paperTemplateFromDb(raw: String): WbPaperTemplate = when (raw) {
+        "blank" -> WbPaperTemplate.BLANK
+        "dots" -> WbPaperTemplate.DOTS
+        "grid" -> WbPaperTemplate.GRID
+        "ruled" -> WbPaperTemplate.RULED
+        "axes" -> WbPaperTemplate.AXES
+        else -> error("Unknown paper template in SQLite: '$raw'")
+    }
+
+    fun strokeToDbPayload(
+        stroke: WbStroke,
+        pointsEncoder: (List<WbPoint>) -> ByteArray? = ::encodeWbPointsToBytes,
+    ): StrokeDbPayload {
+        val isFreehand = stroke.tool == WbTool.PEN || stroke.tool == WbTool.HIGHLIGHTER
+        if (isFreehand) {
+            val encoded = stroke.encodedInputs
+            if (encoded != null) {
+                return StrokeDbPayload(
+                    inputsBlob = Base64.decode(encoded),
+                    shapePointsJson = null,
+                )
+            }
+            if (stroke.points.isNotEmpty()) {
+                val blob = pointsEncoder(stroke.points)
+                if (blob != null) {
+                    return StrokeDbPayload(inputsBlob = blob, shapePointsJson = null)
+                }
+                return StrokeDbPayload(
+                    inputsBlob = null,
+                    shapePointsJson = CompactJson.encodeToString(PointsListSerializer, stroke.points),
+                )
+            }
+            return StrokeDbPayload(inputsBlob = null, shapePointsJson = null)
+        }
+        return StrokeDbPayload(
+            inputsBlob = null,
+            shapePointsJson = CompactJson.encodeToString(PointsListSerializer, stroke.points),
+        )
+    }
+
+    fun dbRowToWbStroke(
+        id: String,
+        toolRaw: String,
+        color: String,
+        size: Float,
+        inputsBlob: ByteArray?,
+        shapePointsJson: String?,
+    ): WbStroke {
+        val tool = wbToolFromDb(toolRaw)
+        if (inputsBlob != null && inputsBlob.isNotEmpty()) {
+            return WbStroke(
+                id = id,
+                color = color,
+                size = size,
+                tool = tool,
+                points = emptyList(),
+                encodedInputs = Base64.encode(inputsBlob),
+            )
+        }
+        val pts = if (shapePointsJson.isNullOrBlank()) {
+            emptyList()
+        } else {
+            CompactJson.decodeFromString(PointsListSerializer, shapePointsJson)
+        }
+        return WbStroke(
+            id = id,
+            color = color,
+            size = size,
+            tool = tool,
+            points = pts,
+            encodedInputs = null,
+        )
+    }
+}

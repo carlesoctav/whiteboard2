@@ -1,0 +1,226 @@
+package com.whiteboard2.desktop
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.application
+import androidx.compose.ui.window.rememberWindowState
+import com.whiteboard2.desktop.ui.DesktopInkCanvas
+import com.whiteboard2.desktop.ui.PageStyle
+import com.whiteboard2.desktop.ui.StrokeRenderCache
+import com.whiteboard2.desktop.ui.exportActivePagePng
+import com.whiteboard2.model.WbTool
+import com.whiteboard2.ui.canvas.CanvasToolbar
+import com.whiteboard2.ui.canvas.DeletePageConfirmModal
+import com.whiteboard2.ui.connect.ConnectModal
+import com.whiteboard2.ui.connect.ConnectModalMode
+import com.whiteboard2.ui.notebook.NotebooksDrawerSheet
+import com.whiteboard2.ui.theme.LocalWhiteboardColors
+import com.whiteboard2.ui.theme.WhiteboardTheme
+import java.io.File
+import javax.swing.JFileChooser
+import javax.swing.filechooser.FileNameExtensionFilter
+
+fun main() = application {
+    val vm = remember { DesktopWhiteboardViewModel() }
+    val cache = remember { StrokeRenderCache() }
+    var showNotebooks by remember { mutableStateOf(false) }
+    var showConnect by remember { mutableStateOf(false) }
+    var showDeletePageConfirm by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose { vm.shutdown() } }
+
+    Window(
+        onCloseRequest = {
+            vm.shutdown()
+            exitApplication()
+        },
+        title = "Whiteboard 2",
+        state = rememberWindowState(size = DpSize(1280.dp, 860.dp)),
+        onPreviewKeyEvent = { ev ->
+            if (ev.type != KeyEventType.KeyDown || showNotebooks || showConnect || showDeletePageConfirm) {
+                return@Window false
+            }
+            when {
+                ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Z -> {
+                    vm.redo(); true
+                }
+                ev.isCtrlPressed && ev.key == Key.Z -> {
+                    vm.undo(); true
+                }
+                !ev.isCtrlPressed && ev.key == Key.One -> {
+                    vm.tool = WbTool.PEN; true
+                }
+                !ev.isCtrlPressed && ev.key == Key.Two -> {
+                    vm.tool = WbTool.HIGHLIGHTER; true
+                }
+                !ev.isCtrlPressed && ev.key == Key.Three -> {
+                    vm.tool = WbTool.ERASER; true
+                }
+                ev.key == Key.PageUp -> {
+                    vm.setActivePage(vm.activePageIndex - 1); true
+                }
+                ev.key == Key.PageDown -> {
+                    vm.setActivePage(vm.activePageIndex + 1); true
+                }
+                else -> false
+            }
+        },
+    ) {
+        WhiteboardTheme(darkTheme = vm.isDark) {
+            DesktopWhiteboardApp(
+                vm = vm,
+                cache = cache,
+                showNotebooks = showNotebooks,
+                onShowNotebooksChange = { showNotebooks = it },
+                showConnect = showConnect,
+                onShowConnectChange = { showConnect = it },
+                showDeletePageConfirm = showDeletePageConfirm,
+                onShowDeletePageConfirmChange = { showDeletePageConfirm = it },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DesktopWhiteboardApp(
+    vm: DesktopWhiteboardViewModel,
+    cache: StrokeRenderCache,
+    showNotebooks: Boolean,
+    onShowNotebooksChange: (Boolean) -> Unit,
+    showConnect: Boolean,
+    onShowConnectChange: (Boolean) -> Unit,
+    showDeletePageConfirm: Boolean,
+    onShowDeletePageConfirmChange: (Boolean) -> Unit,
+) {
+
+    val ext = LocalWhiteboardColors.current
+    val clipboard = LocalClipboardManager.current
+
+    fun saveActivePagePng() {
+        val chooser = JFileChooser().apply {
+            dialogTitle = "Export Page as PNG"
+            fileFilter = FileNameExtensionFilter("PNG Image", "png")
+            selectedFile = File("whiteboard-page-${vm.activePageIndex + 1}.png")
+        }
+        if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
+            val f = chooser.selectedFile.let { if (it.name.endsWith(".png", ignoreCase = true)) it else File("${it.path}.png") }
+            val style = PageStyle(
+                ext.whiteboardCanvasBgArgb,
+                ext.whiteboardGridArgb,
+                ext.borderDivider.toArgb(),
+                ext.whiteboardDefaultInkArgb,
+                isLight = !vm.isDark,
+            )
+            exportActivePagePng(vm, cache, style, f)
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        DesktopInkCanvas(
+            vm = vm,
+            cache = cache,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        CanvasToolbar(
+            notebookSectionLabel = vm.sectionLabel,
+            isVisible = true,
+            activeTool = vm.tool,
+            activeSwatchIndex = vm.swatchIndex,
+            activeSizeIndex = vm.sizeIndex,
+            paperTemplate = vm.activePage.background,
+            activePageIndex = vm.activePageIndex,
+            pageCount = vm.document.pages.size,
+            canUndo = vm.canUndo,
+            canRedo = vm.canRedo,
+            isDark = vm.isDark,
+            isExporting = false,
+            syncState = vm.syncState,
+            onOpenNotebooks = { onShowNotebooksChange(true) },
+            onSelectTool = { vm.tool = it },
+            onSelectSwatch = { vm.swatchIndex = it },
+            onCycleSize = { vm.cycleSize() },
+            onUndo = { vm.undo() },
+            onRedo = { vm.redo() },
+            onCyclePaper = { vm.cyclePaper() },
+            onPrevPage = { vm.setActivePage(vm.activePageIndex - 1) },
+            onNextPage = { vm.setActivePage(vm.activePageIndex + 1) },
+            onAddPage = { vm.addPage() },
+            onRequestDeletePage = { onShowDeletePageConfirmChange(true) },
+            onExportPdf = ::saveActivePagePng,
+            onExportPng = ::saveActivePagePng,
+            onOpenConnect = { onShowConnectChange(true) },
+            onToggleTheme = { vm.isDark = !vm.isDark },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp, start = 16.dp, end = 16.dp),
+        )
+
+        if (showNotebooks) {
+            NotebooksDrawerSheet(
+                notebooks = vm.manifest.notebooks,
+                activeNotebookId = vm.activeNotebookId,
+                activeSectionId = vm.activeSectionId,
+                syncState = vm.syncState,
+                onSelectSection = { nbId, secId ->
+                    vm.selectSection(nbId, secId)
+                    onShowNotebooksChange(false)
+                },
+                onCreateNotebook = { name, color -> vm.createNotebook(name, color) },
+                onDeleteNotebook = { vm.deleteNotebook(it) },
+                onCreateSection = { nbId, name -> vm.createSection(nbId, name) },
+                onDeleteSection = { nbId, secId -> vm.deleteSection(nbId, secId) },
+                onDismiss = { onShowNotebooksChange(false) },
+                showSourceSwitcher = true,
+                selectedSource = vm.activeSource,
+                onSelectSource = { vm.selectSource(it) },
+            )
+        }
+
+        if (showConnect) {
+            ConnectModal(
+                syncState = vm.syncState,
+                mode = ConnectModalMode.DesktopServer(
+                    lanUrls = vm.lanUrls,
+                    qrMatrix = vm.qr,
+                    adbReverseStatus = vm.adbStatus,
+                    isRunningAdbReverse = vm.isRunningAdb,
+                    onRunAdbReverse = { vm.runAdb() },
+                    onCopyUrl = { clipboard.setText(AnnotatedString(it)) },
+                ),
+                onDismiss = { onShowConnectChange(false) },
+            )
+        }
+
+        if (showDeletePageConfirm) {
+            DeletePageConfirmModal(
+                pageNumber = vm.activePageIndex + 1,
+                onConfirm = {
+                    vm.deleteActivePage()
+                    onShowDeletePageConfirmChange(false)
+                },
+                onDismiss = { onShowDeletePageConfirmChange(false) },
+            )
+        }
+    }
+}

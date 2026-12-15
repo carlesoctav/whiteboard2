@@ -1,0 +1,64 @@
+plugins {
+  alias(libs.plugins.android.application)
+  alias(libs.plugins.compose.compiler)
+  alias(libs.plugins.kotlin.serialization)
+}
+
+android {
+  namespace = "com.whiteboard2.app"
+  compileSdk = 36
+
+  defaultConfig {
+    applicationId = "com.whiteboard2.app"
+    minSdk = 26
+    targetSdk = 36
+    versionCode = 1
+    versionName = "0.1.0"
+  }
+
+  buildTypes {
+    release {
+      isMinifyEnabled = false
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+  }
+
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+  }
+
+  buildFeatures {
+    compose = true
+  }
+
+  packaging {
+    resources {
+      excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    }
+  }
+}
+
+kotlin {
+  compilerOptions {
+    jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+  }
+}
+
+dependencies {
+  implementation(project(":shared"))
+
+  implementation("androidx.ink:ink-authoring:1.0.0")
+  implementation("androidx.ink:ink-rendering:1.0.0")
+  implementation("androidx.input:input-motionprediction:1.0.1")
+
+  implementation(libs.androidx.core.ktx)
+  implementation(libs.androidx.activity.compose)
+  implementation(libs.androidx.lifecycle.runtime.ktx)
+  implementation(libs.androidx.lifecycle.viewmodel.compose)
+  implementation("androidx.lifecycle:lifecycle-runtime-compose:${libs.versions.androidxLifecycle.get()}")
+
+  implementation(libs.kotlinx.serialization.json)
+  implementation(libs.kotlinx.coroutines.android)
+  implementation(libs.okhttp)
+}
