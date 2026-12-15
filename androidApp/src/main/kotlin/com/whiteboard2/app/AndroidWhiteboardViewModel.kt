@@ -188,6 +188,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             val manifest = withContext(dbDispatcher) { store.renameNotebook(notebookId, name) }
             applyManifestToState(manifest)
             pushWorkspaceSync(manifest)
+            syncClient.sendDatabaseSnapshot()
         }
     }
 
@@ -204,6 +205,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             val manifest = withContext(dbDispatcher) { store.renameSection(notebookId, sectionId, name) }
             applyManifestToState(manifest)
             pushWorkspaceSync(manifest)
+            syncClient.sendDatabaseSnapshot()
         }
     }
 
@@ -214,6 +216,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         viewModelScope.launch {
             val prevKey = currentSectionKey()
             applyHierarchyMutation(withContext(dbDispatcher) { mutation() }, prevKey)
+            syncClient.sendDatabaseSnapshot()
         }
     }
 

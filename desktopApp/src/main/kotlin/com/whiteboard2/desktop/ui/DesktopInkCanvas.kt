@@ -220,6 +220,8 @@ private fun PageCanvas(
     val pageNow by rememberUpdatedState(page)
     val colorNow by rememberUpdatedState(colorHex)
     val sizeNow by rememberUpdatedState(size)
+    val onCommitNow by rememberUpdatedState(onCommit)
+    val onEraseNow by rememberUpdatedState(onErase)
 
     // Strokes committed by the erase gesture are already gone from the page once the VM updates.
     LaunchedEffect(page.strokes) { hidden = emptySet() }
@@ -273,12 +275,12 @@ private fun PageCanvas(
                     }
 
                     if (tool == WbTool.ERASER) {
-                        if (erased.isNotEmpty()) onErase(erased) else hidden = emptySet()
+                        if (erased.isNotEmpty()) onEraseNow(erased) else hidden = emptySet()
                     } else if (livePoints.isNotEmpty()) {
                         val points = livePoints.toList()
                         livePoints.clear()
                         liveVersion++
-                        onCommit(WbStroke(WorkspaceDb.newId("s"), colorNow, sizeNow, tool, points))
+                        onCommitNow(WbStroke(WorkspaceDb.newId("s"), colorNow, sizeNow, tool, points))
                     }
                 }
             },
@@ -303,13 +305,33 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
         isLight = !vm.isDark,
     )
     val listState = rememberLazyListState()
+    var programmaticScroll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(vm.activeSectionId, vm.activeSource) { listState.scrollToItem(vm.activePageIndex) }
+    LaunchedEffect(vm.activeSectionId, vm.activeSource) {
+        programmaticScroll = true
+        try {
+            listState.scrollToItem(vm.activePageIndex)
+        } finally {
+            programmaticScroll = false
+        }
+    }
     LaunchedEffect(vm.activePageIndex) {
-        if (listState.firstVisibleItemIndex != vm.activePageIndex) listState.scrollToItem(vm.activePageIndex)
+        if (listState.firstVisibleItemIndex != vm.activePageIndex) {
+            programmaticScroll = true
+            try {
+                listState.scrollToItem(vm.activePageIndex)
+            } finally {
+                programmaticScroll = false
+            }
+        }
     }
     LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex }.collect { vm.setActivePage(it) }
+        snapshotFlow { listState.isScrollInProgress to listState.firstVisibleItemIndex }
+            .collect { (scrolling, index) ->
+                if (scrolling && !programmaticScroll && index != vm.activePageIndex) {
+                    vm.setActivePage(index)
+                }
+            }
     }
 
     BoxWithConstraints(modifier.background(MaterialTheme.colorScheme.background)) {

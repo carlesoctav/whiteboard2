@@ -78,8 +78,10 @@ class DesktopWhiteboardViewModel {
 
     private val server = DesktopSyncServer(
         onDatabase = { id, name, bytes ->
-            store.replaceDeviceDatabaseAtomically(id, name, bytes)
-            SwingUtilities.invokeLater { onDeviceDatabaseLoaded(name) }
+            SwingUtilities.invokeLater {
+                store.replaceDeviceDatabaseAtomically(id, name, bytes)
+                onDeviceDatabaseLoaded(name)
+            }
         },
         onSyncMessage = { msg -> SwingUtilities.invokeLater { onRemoteMessage(msg) } },
         onState = { st -> SwingUtilities.invokeLater { syncState = st } },
@@ -204,8 +206,10 @@ class DesktopWhiteboardViewModel {
     }
 
     private fun applyAddPage(source: NotebookSource, sectionId: String, pageId: String, background: WbPaperTemplate) {
-        db(source).addPage(sectionId, pageId, background)
+        val db = db(source)
+        db.addPage(sectionId, pageId, background)
         if (viewing(source, sectionId)) document = document.copy(pages = document.pages + WbPage(pageId, background))
+        if (activeSource == source) manifest = db.manifest()
     }
 
     private fun applyDeletePage(source: NotebookSource, sectionId: String, pageIndex: Int) {
@@ -217,6 +221,7 @@ class DesktopWhiteboardViewModel {
             document = document.copy(pages = pages, activePage = active)
             db.setActivePage(sectionId, active)
         }
+        if (activeSource == source) manifest = db.manifest()
     }
 
     private fun applyClearPage(source: NotebookSource, sectionId: String, pageIndex: Int) {

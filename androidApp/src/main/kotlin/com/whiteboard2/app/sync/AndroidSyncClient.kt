@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -144,6 +145,13 @@ class AndroidSyncClient(
     fun send(message: SyncMessage): Boolean {
         val socket = synchronized(lock) { activeSocket } ?: return false
         return socket.send(ProtocolJson.encodeToString(SyncMessage.serializer(), message))
+    }
+
+    suspend fun sendDatabaseSnapshot(): Boolean {
+        if (!isConnected()) return false
+        val bytes = withContext(Dispatchers.IO) { dbBytesProvider() }
+        val socket = synchronized(lock) { if (isConnected()) activeSocket else null } ?: return false
+        return socket.send(ByteString.of(*bytes))
     }
 
     fun sendStrokeBegin(

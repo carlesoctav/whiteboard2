@@ -1113,6 +1113,7 @@ class InkCanvasView @JvmOverloads constructor(
         onPageChanged?.invoke(activePageIndex, pages.size, toast)
         onUndoRedoStateChanged?.invoke(canUndo, canRedo)
         onPageAdded?.invoke(newPage.id, newPage.background)
+        onPageSelectedByUser?.invoke(activePageIndex)
         onDocumentMutated?.invoke()
         return activePageIndex
     }
