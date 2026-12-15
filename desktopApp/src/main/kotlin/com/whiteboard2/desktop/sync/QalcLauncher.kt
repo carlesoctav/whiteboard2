@@ -13,6 +13,26 @@ object QalcLauncher {
     fun sanitize(raw: String): String =
         raw.replace(UNSAFE_CHARS, "_").trim('_').ifBlank { "default" }
 
+    internal fun legacySessionName(dir: File): String =
+        dir.absolutePath.trimEnd('/').split('/').takeLast(2).joinToString("_").replace('.', '_')
+
+    fun sessionNameFor(dir: File): String {
+        var ancestor: File? = dir.absoluteFile.normalize()
+        while (ancestor != null && ancestor.parentFile != null) {
+            val parent = ancestor.parentFile
+            if (parent.name.endsWith("__worktrees")) {
+                val project = parent.name.removeSuffix("__worktrees")
+                val projectRoot = File(parent.parentFile, project)
+                if (projectRoot.isDirectory) {
+                    return "${legacySessionName(projectRoot)}_${ancestor.name}"
+                }
+                break
+            }
+            ancestor = parent
+        }
+        return legacySessionName(dir.absoluteFile.normalize())
+    }
+
     fun expandHome(path: String): String {
         val trimmed = path.trim()
         val home = System.getProperty("user.home")
@@ -40,17 +60,17 @@ object QalcLauncher {
 
         thread(isDaemon = true, name = "qalc-launcher") {
             synchronized(lock) {
-                val session = sanitize(deviceName)
-                val notebook = sanitize(notebookName)
+                val session = sessionNameFor(rootDir)
+                val target = "=$session"
                 val section = sanitize(sectionName)
                 val pageNumber = pageIndex + 1
 
                 val parentDir = File(File(rootDir, "wb2"), "qalc")
                 parentDir.mkdirs()
                 val targetFile = File(parentDir, "$pageNumber.qalc")
-                val winName = "${notebook}_${section}_p$pageNumber"
+                val winName = "qalc_${section}_p$pageNumber"
 
-                val hasSession = runProcess("tmux", "has-session", "-t", session).exitCode == 0
+                val hasSession = runProcess("tmux", "has-session", "-t", target).exitCode == 0
                 if (!hasSession) {
                     runProcess(
                         "tmux", "new-session", "-d",
@@ -60,14 +80,14 @@ object QalcLauncher {
                         "nvim", targetFile.absolutePath,
                     )
                 } else {
-                    val windows = runProcess("tmux", "list-windows", "-t", session, "-F", "#{window_name}")
+                    val windows = runProcess("tmux", "list-windows", "-t", target, "-F", "#{window_name}")
                         .stdout.lineSequence().map(String::trim).filter(String::isNotEmpty).toSet()
                     if (winName in windows) {
-                        runProcess("tmux", "select-window", "-t", "$session:$winName")
+                        runProcess("tmux", "select-window", "-t", "$target:$winName")
                     } else {
                         runProcess(
                             "tmux", "new-window",
-                            "-t", session,
+                            "-t", target,
                             "-n", winName,
                             "-c", rootDir.absolutePath,
                             "nvim", targetFile.absolutePath,
@@ -75,10 +95,16 @@ object QalcLauncher {
                     }
                 }
 
-                val clients = runProcess("tmux", "list-clients", "-t", session).stdout
-                if (clients.isBlank()) {
-                    ProcessBuilder("ghostty", "--title=wb2-$session", "-e", "tmux", "attach-session", "-t", session).start()
-                    Thread.sleep(250)
+                val sessionClients = runProcess("tmux", "list-clients", "-t", target).stdout
+                if (sessionClients.isBlank()) {
+                    val firstClientTty = runProcess("tmux", "list-clients", "-F", "#{client_tty}")
+                        .stdout.lineSequence().map(String::trim).firstOrNull(String::isNotEmpty)
+                    if (firstClientTty != null) {
+                        runProcess("tmux", "switch-client", "-c", firstClientTty, "-t", target)
+                    } else {
+                        ProcessBuilder("ghostty", "--title=wb2-$session", "-e", "tmux", "attach-session", "-t", target).start()
+                        Thread.sleep(250)
+                    }
                 }
                 focusGhosttyWindow(session)
             }

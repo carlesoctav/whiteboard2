@@ -52,7 +52,9 @@ import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardTheme
 import java.io.File
 import javax.swing.JFileChooser
+import javax.swing.SwingUtilities
 import javax.swing.filechooser.FileNameExtensionFilter
+import kotlin.concurrent.thread
 import kotlinx.coroutines.delay
 
 fun main() = application {
@@ -158,12 +160,18 @@ private fun DesktopWhiteboardApp(
             personal.isDirectory -> personal
             else -> home
         }
-        val chooser = JFileChooser(startDir).apply {
-            dialogTitle = "Select Notebook Folder"
-            fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
-        }
-        if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-            onPicked(chooser.selectedFile.absolutePath)
+        thread(isDaemon = true, name = "kdialog-folder-picker") {
+            val process = ProcessBuilder(
+                "/usr/bin/kdialog",
+                "--getexistingdirectory",
+                startDir.absolutePath,
+                "--title",
+                "Select Notebook Folder",
+            ).start()
+            val pickedPath = process.inputStream.bufferedReader().readText().trim()
+            if (process.waitFor() == 0 && pickedPath.isNotEmpty()) {
+                SwingUtilities.invokeLater { onPicked(pickedPath) }
+            }
         }
     }
 
