@@ -49,18 +49,33 @@ class AndroidWhiteboardStore(context: Context) {
     fun createNotebook(
         name: String,
         color: String = DEFAULT_NOTEBOOK_COLOR,
+        workDir: String = "",
         id: String = newId("nb"),
         initialSectionId: String = newId("sec"),
     ): NotebookManifest = synchronized(dbLock) {
         val db = readyDb()
         val now = System.currentTimeMillis()
         db.transaction {
-            insertNotebook(db, id, name.trim(), color, nextSort(db, "notebooks", null), now)
+            insertNotebook(db, id, name.trim(), color, workDir.trim(), nextSort(db, "notebooks", null), now)
             insertSection(db, initialSectionId, id, DEFAULT_SECTION_NAME, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, 0, now)
             insertPage(db, initialSectionId, 0, "page-1", WbPaperTemplate.DOTS)
             setActiveMeta(db, id, initialSectionId)
             readManifest(db)
         }
+    }
+
+    fun setNotebookPath(notebookId: String, workDir: String): NotebookManifest = synchronized(dbLock) {
+        val db = readyDb()
+        db.update(
+            "notebooks",
+            ContentValues().apply {
+                put("work_dir", workDir.trim())
+                put("updated_at", System.currentTimeMillis())
+            },
+            "source = ? AND id = ?",
+            arrayOf(LOCAL, notebookId),
+        )
+        readManifest(db)
     }
 
     fun renameNotebook(notebookId: String, name: String): NotebookManifest = synchronized(dbLock) {
@@ -271,7 +286,13 @@ class AndroidWhiteboardStore(context: Context) {
                     c.moveToFirst()
                     c.getInt(0)
                 }
-                insertPage(db, sectionId, nextIdx, pageId, background)
+                val sectionBackground = db.rawQuery(
+                    "SELECT background FROM pages WHERE source = ? AND section_id = ? ORDER BY page_index ASC LIMIT 1",
+                    arrayOf(LOCAL, sectionId),
+                ).use { c ->
+                    if (c.moveToFirst()) WhiteboardSchema.paperTemplateFromDb(c.getString(0)) else background
+                }
+                insertPage(db, sectionId, nextIdx, pageId, sectionBackground)
                 db.update(
                     "sections",
                     ContentValues().apply {
@@ -337,8 +358,8 @@ class AndroidWhiteboardStore(context: Context) {
                 db.update(
                     "pages",
                     ContentValues().apply { put("background", WhiteboardSchema.paperTemplateToDb(background)) },
-                    "source = ? AND section_id = ? AND page_index = ?",
-                    arrayOf(LOCAL, sectionId, pageIndex.toString()),
+                    "source = ? AND section_id = ?",
+                    arrayOf(LOCAL, sectionId),
                 )
                 touchSection(db, sectionId, System.currentTimeMillis())
             }
@@ -393,7 +414,7 @@ class AndroidWhiteboardStore(context: Context) {
 
     private fun seedDefault(db: SQLiteDatabase) {
         val now = System.currentTimeMillis()
-        insertNotebook(db, DEFAULT_NOTEBOOK_ID, DEFAULT_NOTEBOOK_NAME, DEFAULT_NOTEBOOK_COLOR, 0, now)
+        insertNotebook(db, DEFAULT_NOTEBOOK_ID, DEFAULT_NOTEBOOK_NAME, DEFAULT_NOTEBOOK_COLOR, "", 0, now)
         insertSection(db, DEFAULT_SECTION_ID, DEFAULT_NOTEBOOK_ID, DEFAULT_SECTION_NAME, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, 0, now)
         insertPage(db, DEFAULT_SECTION_ID, 0, "page-1", WbPaperTemplate.DOTS)
         setActiveMeta(db, DEFAULT_NOTEBOOK_ID, DEFAULT_SECTION_ID)
@@ -420,7 +441,7 @@ class AndroidWhiteboardStore(context: Context) {
         }
 
         val notebooks = db.rawQuery(
-            "SELECT id, name, color, updated_at FROM notebooks WHERE source = ? ORDER BY sort_order ASC, id ASC",
+            "SELECT id, name, color, updated_at, work_dir FROM notebooks WHERE source = ? ORDER BY sort_order ASC, id ASC",
             arrayOf(LOCAL),
         ).use { c ->
             buildList {
@@ -433,6 +454,7 @@ class AndroidWhiteboardStore(context: Context) {
                             color = c.getString(2),
                             updatedAt = c.getLong(3),
                             sections = sectionsByNotebook[id].orEmpty(),
+                            workDir = c.getString(4),
                         ),
                     )
                 }
@@ -452,12 +474,21 @@ class AndroidWhiteboardStore(context: Context) {
         return manifest
     }
 
-    private fun insertNotebook(db: SQLiteDatabase, id: String, name: String, color: String, sortOrder: Int, updatedAt: Long) {
+    private fun insertNotebook(
+        db: SQLiteDatabase,
+        id: String,
+        name: String,
+        color: String,
+        workDir: String,
+        sortOrder: Int,
+        updatedAt: Long,
+    ) {
         val values = ContentValues().apply {
             put("source", LOCAL)
             put("id", id)
             put("name", name)
             put("color", color)
+            put("work_dir", workDir)
             put("sort_order", sortOrder)
             put("updated_at", updatedAt)
         }

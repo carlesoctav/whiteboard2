@@ -142,6 +142,8 @@ data class NotebookMeta(
     @SerialName("updated_at")
     val updatedAt: Long = 0L,
     val sections: List<SectionMeta> = emptyList(),
+    @SerialName("work_dir")
+    val workDir: String = "",
 )
 
 @Serializable

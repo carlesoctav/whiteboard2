@@ -1080,18 +1080,16 @@ class InkCanvasView @JvmOverloads constructor(
     }
 
     fun setPaperTemplate(template: PaperTemplate) {
-        val page = currentPage()
-        if (page.background == template) return
-        page.background = template
+        if (pages.all { it.background == template }) return
+        for (p in pages) p.background = template
         dryInkView.invalidate()
         onPaperTemplateChanged?.invoke(activePageIndex, template)
         onDocumentMutated?.invoke()
     }
 
     fun cyclePaperTemplate(): PaperTemplate {
-        val page = currentPage()
-        val nextTemplate = page.background.next()
-        page.background = nextTemplate
+        val nextTemplate = currentPage().background.next()
+        for (p in pages) p.background = nextTemplate
         dryInkView.invalidate()
         onPaperTemplateChanged?.invoke(activePageIndex, nextTemplate)
         onDocumentMutated?.invoke()
@@ -1275,7 +1273,8 @@ class InkCanvasView @JvmOverloads constructor(
     fun applyRemoteAddPage(pageId: String, background: PaperTemplate) {
         val id = pageId.ifBlank { "page-${pages.size + 1}" }
         if (pages.any { it.id == id }) return
-        pages.add(MutablePage(id = id, background = background, strokes = mutableListOf()))
+        val bg = if (pages.isNotEmpty()) currentPage().background else background
+        pages.add(MutablePage(id = id, background = bg, strokes = mutableListOf()))
         onPageChanged?.invoke(activePageIndex, pages.size, null)
     }
 
@@ -1328,13 +1327,9 @@ class InkCanvasView @JvmOverloads constructor(
     }
 
     fun applyRemoteSetBackground(pageIndex: Int, background: PaperTemplate) {
-        if (pageIndex !in pages.indices) return
-        val page = pages[pageIndex]
-        if (page.background == background) return
-        page.background = background
-        if (pageIndex == activePageIndex) {
-            dryInkView.invalidate()
-        }
+        if (pages.all { it.background == background }) return
+        for (p in pages) p.background = background
+        dryInkView.invalidate()
     }
 
     // -----------------------------------------------------------------------

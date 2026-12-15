@@ -33,6 +33,7 @@ object WhiteboardSchema {
             id TEXT NOT NULL,
             name TEXT NOT NULL,
             color TEXT NOT NULL,
+            work_dir TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (source, id)

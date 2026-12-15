@@ -142,16 +142,24 @@ class DesktopWhiteboardViewModel {
 
     // ---- notebooks --------------------------------------------------------------------------
 
-    fun createNotebook(name: String, color: String) {
+    fun createNotebook(name: String, color: String, workDir: String = "") {
         val nbId = WorkspaceDb.newId("nb")
         val secId = WorkspaceDb.newId("sec")
-        store.active.createNotebook(nbId, name, color)
+        val trimmed = workDir.trim()
+        store.active.createNotebook(nbId, name, color, trimmed)
         store.active.createSection(secId, nbId, "Quick Notes")
         if (activeSource == NotebookSource.ANDROID) {
-            server.broadcast(SyncMessage.CreateNotebook(nbId, name, color))
+            server.broadcast(SyncMessage.CreateNotebook(nbId, name, color, trimmed))
             server.broadcast(SyncMessage.CreateSection(secId, nbId, "Quick Notes"))
         }
         selectSection(nbId, secId)
+    }
+
+    fun setNotebookPath(notebookId: String, workDir: String) {
+        val trimmed = workDir.trim()
+        store.active.setNotebookPath(notebookId, trimmed)
+        manifest = store.active.manifest()
+        sendIfAndroid(SyncMessage.SetNotebookPath(notebookId, trimmed))
     }
 
     fun createSection(notebookId: String, name: String) {
@@ -232,7 +240,9 @@ class DesktopWhiteboardViewModel {
 
     private fun applySetBackground(source: NotebookSource, sectionId: String, pageIndex: Int, bg: WbPaperTemplate) {
         db(source).setPageBackground(sectionId, pageIndex, bg)
-        if (viewing(source, sectionId)) updatePage(pageIndex) { it.copy(background = bg) }
+        if (viewing(source, sectionId)) {
+            document = document.copy(pages = document.pages.map { it.copy(background = bg) })
+        }
     }
 
     private fun applySelectPage(source: NotebookSource, sectionId: String, pageIndex: Int) {
@@ -382,8 +392,12 @@ class DesktopWhiteboardViewModel {
             is SyncMessage.SelectPage -> applySelectPage(src, msg.sectionId, msg.pageIndex)
             is SyncMessage.ClearPage -> applyClearPage(src, msg.sectionId, msg.pageIndex)
             is SyncMessage.SetBackground -> applySetBackground(src, msg.sectionId, msg.pageIndex, msg.background)
+            is SyncMessage.SetNotebookPath -> {
+                store.device!!.setNotebookPath(msg.notebookId, msg.workDir)
+                if (activeSource == src) manifest = store.device!!.manifest()
+            }
             is SyncMessage.SetTheme -> isDark = msg.theme == "dark"
-            is SyncMessage.OpenQalc -> QalcLauncher.open(deviceLabel, msg.notebookName, msg.sectionName, msg.pageIndex)
+            is SyncMessage.OpenQalc -> QalcLauncher.open(deviceLabel, msg.notebookName, msg.sectionName, msg.pageIndex, msg.notebookPath)
             // Notebook/section structure changes arrive with the next full database presync.
             else -> Unit
         }

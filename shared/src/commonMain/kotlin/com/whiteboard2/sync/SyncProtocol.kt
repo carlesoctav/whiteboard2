@@ -173,6 +173,17 @@ sealed interface SyncMessage {
         val id: String,
         val name: String,
         val color: String,
+        @SerialName("work_dir")
+        val workDir: String = "",
+    ) : SyncMessage
+
+    @Serializable
+    @SerialName("set_notebook_path")
+    data class SetNotebookPath(
+        @SerialName("notebook_id")
+        val notebookId: String,
+        @SerialName("work_dir")
+        val workDir: String,
     ) : SyncMessage
 
     @Serializable
@@ -348,6 +359,8 @@ sealed interface SyncMessage {
         val sectionName: String,
         @SerialName("page_index")
         val pageIndex: Int,
+        @SerialName("notebook_path")
+        val notebookPath: String = "",
     ) : SyncMessage
 }
 

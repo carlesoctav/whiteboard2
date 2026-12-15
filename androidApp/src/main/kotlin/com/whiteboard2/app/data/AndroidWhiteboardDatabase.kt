@@ -23,5 +23,22 @@ class AndroidWhiteboardDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        val hasWorkDir = db.rawQuery("PRAGMA table_info(notebooks)", null).use { c ->
+            var found = false
+            while (c.moveToNext()) {
+                if (c.getString(1) == "work_dir") {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+        if (!hasWorkDir) {
+            db.execSQL("ALTER TABLE notebooks ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''")
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 }

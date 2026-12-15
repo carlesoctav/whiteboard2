@@ -38,6 +38,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -96,9 +99,11 @@ fun AndroidWhiteboardScreen(
     var canRedo by remember { mutableStateOf(false) }
     var penOnlyMode by remember { mutableStateOf(true) }
     var isToolbarVisible by remember { mutableStateOf(true) }
+    var showQuickUtils by remember { mutableStateOf(false) }
 
     var pageToastText by remember { mutableStateOf<String?>(null) }
     var pageToastNonce by remember { mutableLongStateOf(0L) }
+    var pageToastDurationMs by remember { mutableLongStateOf(1600L) }
 
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     var showPenConfigModal by remember { mutableStateOf(false) }
@@ -107,16 +112,23 @@ fun AndroidWhiteboardScreen(
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    fun showPageToast(msg: String?) {
+    fun showPageToast(msg: String?, durationMs: Long = 1600L) {
         if (msg.isNullOrBlank()) return
+        pageToastDurationMs = durationMs
         pageToastText = msg
         pageToastNonce += 1L
     }
 
     LaunchedEffect(pageToastNonce) {
         if (pageToastText != null) {
-            delay(1600L)
+            delay(pageToastDurationMs)
             pageToastText = null
+        }
+    }
+
+    LaunchedEffect(syncState) {
+        if (syncState !is SyncConnectionState.Connected) {
+            showQuickUtils = false
         }
     }
 
@@ -398,8 +410,11 @@ fun AndroidWhiteboardScreen(
 
                     // Non-blinking pen-mode toolbar: hide only while actively writing in pen-only mode
                     onWritingStateChanged = { writing ->
-                        if (writing && penOnlyMode) {
-                            isToolbarVisible = false
+                        if (writing) {
+                            showQuickUtils = false
+                            if (penOnlyMode) {
+                                isToolbarVisible = false
+                            }
                         }
                     }
                     onPageChanged = { pageIdx, total, toast ->
@@ -417,9 +432,11 @@ fun AndroidWhiteboardScreen(
                     // 2-finger tap toggles toolbar; top-96dp finger tap reveals toolbar
                     onToolbarToggleRequested = {
                         isToolbarVisible = !isToolbarVisible
+                        showQuickUtils = isToolbarVisible
                     }
                     onTopBarTapRequested = {
                         isToolbarVisible = true
+                        showQuickUtils = true
                     }
                     onSwipeUpRequested = null
                     onSwipeDownRequested = null
@@ -434,6 +451,7 @@ fun AndroidWhiteboardScreen(
 
                     // Outbound real-time sync hooks
                     onWetStrokeBegin = { pageIdx, strokeId, tool, color, size, point ->
+                        showQuickUtils = false
                         viewModel.sendWetStrokeBegin(pageIdx, strokeId, tool, color, size, point)
                     }
                     onWetStrokePoints = { pageIdx, strokeId, points ->
@@ -509,7 +527,10 @@ fun AndroidWhiteboardScreen(
             isDark = uiState.isDark,
             isExporting = uiState.isExporting,
             syncState = syncState,
-            onOpenNotebooks = viewModel::openNotebooksDrawer,
+            onOpenNotebooks = {
+                showQuickUtils = true
+                viewModel.openNotebooksDrawer()
+            },
             onSelectTool = { tool -> applyTool(tool.toInk()) },
             onSelectSwatch = { idx ->
                 val clamped = idx.coerceIn(0, INK_PALETTE.lastIndex)
@@ -603,12 +624,22 @@ fun AndroidWhiteboardScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 8.dp, start = 12.dp, end = 12.dp),
+                .padding(top = 8.dp, start = 12.dp, end = 12.dp)
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.type == PointerEventType.Press) {
+                                showQuickUtils = true
+                            }
+                        }
+                    }
+                },
         )
 
         // Floating Quick-Actions Pill (top-right, directly below top navbar)
         AnimatedVisibility(
-            visible = syncState is SyncConnectionState.Connected && canvasFocused,
+            visible = syncState is SyncConnectionState.Connected && showQuickUtils && canvasFocused,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -628,7 +659,10 @@ fun AndroidWhiteboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     IconButton(
-                        onClick = { viewModel.openQalcOnDesktop(activePageIndex) },
+                        onClick = {
+                            showPageToast("Qalc · Page ${activePageIndex + 1}", durationMs = 1200L)
+                            viewModel.openQalcOnDesktop(activePageIndex)
+                        },
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Calculate,
@@ -673,6 +707,7 @@ fun AndroidWhiteboardScreen(
                 syncState = syncState,
                 onSelectSection = viewModel::selectSection,
                 onCreateNotebook = viewModel::createNotebook,
+                onSetNotebookPath = viewModel::setNotebookPath,
                 onDeleteNotebook = viewModel::deleteNotebook,
                 onCreateSection = viewModel::createSection,
                 onDeleteSection = viewModel::deleteSection,

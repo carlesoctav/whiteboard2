@@ -1,17 +1,36 @@
 package com.whiteboard2.desktop.sync
 
 import java.io.File
+import java.nio.file.Files
 import kotlin.concurrent.thread
 
 object QalcLauncher {
     val ROOT_DIR = File("/home/carlesoctav/personal/wb2")
+    private const val QDBUS = "/usr/bin/qdbus-qt6"
+    private const val KWIN_SCRIPT_NAME = "wb2_focus"
     private val UNSAFE_CHARS = Regex("[^a-zA-Z0-9._-]+")
     private val lock = Any()
 
     fun sanitize(raw: String): String =
         raw.replace(UNSAFE_CHARS, "_").trim('_').ifBlank { "default" }
 
-    fun open(deviceName: String, notebookName: String, sectionName: String, pageIndex: Int) {
+    fun expandHome(path: String): String {
+        val trimmed = path.trim()
+        val home = System.getProperty("user.home")
+        return when {
+            trimmed == "~" -> home
+            trimmed.startsWith("~/") -> home + trimmed.substring(1)
+            else -> trimmed
+        }
+    }
+
+    fun open(
+        deviceName: String,
+        notebookName: String,
+        sectionName: String,
+        pageIndex: Int,
+        notebookPath: String = "",
+    ) {
         thread(isDaemon = true, name = "qalc-launcher") {
             synchronized(lock) {
                 val session = sanitize(deviceName)
@@ -19,7 +38,11 @@ object QalcLauncher {
                 val section = sanitize(sectionName)
                 val pageNumber = pageIndex + 1
 
-                val parentDir = File(File(File(ROOT_DIR, session), notebook), section)
+                val parentDir = if (notebookPath.isNotBlank()) {
+                    File(File(File(expandHome(notebookPath)), "wb2"), "qalc")
+                } else {
+                    File(File(File(ROOT_DIR, session), notebook), section)
+                }
                 parentDir.mkdirs()
                 val targetFile = File(parentDir, "$pageNumber.qalc")
                 val winName = "${notebook}_${section}_p$pageNumber"
@@ -51,8 +74,48 @@ object QalcLauncher {
 
                 val clients = runProcess("tmux", "list-clients", "-t", session).stdout
                 if (clients.isBlank()) {
-                    ProcessBuilder("ghostty", "-e", "tmux", "attach-session", "-t", session).start()
+                    ProcessBuilder("ghostty", "--title=wb2-$session", "-e", "tmux", "attach-session", "-t", session).start()
+                    Thread.sleep(250)
                 }
+                focusGhosttyWindow(session)
+            }
+        }
+    }
+
+    private fun focusGhosttyWindow(session: String) {
+        runCatching {
+            val tmpJs = Files.createTempFile("wb2-focus-", ".js")
+            try {
+                Files.writeString(
+                    tmpJs,
+                    """
+                    var wins = workspace.windowList();
+                    var fallback = null;
+                    var preferred = null;
+                    for (var i = 0; i < wins.length; i++) {
+                        var w = wins[i];
+                        var cls = String(w.resourceClass || "").toLowerCase();
+                        if (cls.indexOf("ghostty") === -1) continue;
+                        if (!fallback) fallback = w;
+                        var cap = String(w.caption || "");
+                        if (cap.indexOf("$session") !== -1 || cap.indexOf("wb2") !== -1) {
+                            preferred = w;
+                            break;
+                        }
+                    }
+                    var target = preferred || fallback;
+                    if (target) {
+                        if (target.minimized) target.minimized = false;
+                        workspace.activeWindow = target;
+                    }
+                    """.trimIndent(),
+                )
+                runProcess(QDBUS, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", KWIN_SCRIPT_NAME)
+                runProcess(QDBUS, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", tmpJs.toAbsolutePath().toString(), KWIN_SCRIPT_NAME)
+                runProcess(QDBUS, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start")
+                runProcess(QDBUS, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", KWIN_SCRIPT_NAME)
+            } finally {
+                Files.deleteIfExists(tmpJs)
             }
         }
     }

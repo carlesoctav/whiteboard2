@@ -186,7 +186,8 @@ private fun DesktopWhiteboardApp(
                     vm.selectSection(nbId, secId)
                     onShowNotebooksChange(false)
                 },
-                onCreateNotebook = { name, color -> vm.createNotebook(name, color) },
+                onCreateNotebook = { name, color, workDir -> vm.createNotebook(name, color, workDir) },
+                onSetNotebookPath = { nbId, workDir -> vm.setNotebookPath(nbId, workDir) },
                 onDeleteNotebook = { vm.deleteNotebook(it) },
                 onCreateSection = { nbId, name -> vm.createSection(nbId, name) },
                 onDeleteSection = { nbId, secId -> vm.deleteSection(nbId, secId) },

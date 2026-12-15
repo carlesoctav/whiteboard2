@@ -155,17 +155,19 @@ private fun runContext(args: List<String>) {
             }
         }
 
-        val qalcRoot = QalcLauncher.ROOT_DIR
-        println("other folder: ${qalcRoot.absolutePath}")
-        val qalcFiles = if (qalcRoot.isDirectory) {
-            qalcRoot.walkTopDown()
-                .filter { it.isFile && it.extension == "qalc" }
-                .sortedByDescending { it.lastModified() }
-                .take(10)
-                .toList()
-        } else {
-            emptyList()
-        }
+        val extraDirs = db.manifest().notebooks
+            .map { it.workDir.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .map { File(File(File(QalcLauncher.expandHome(it)), "wb2"), "qalc") }
+        val qalcDirs = (listOf(QalcLauncher.ROOT_DIR) + extraDirs).distinctBy { it.absolutePath }
+        println("other folder: ${qalcDirs.joinToString(", ") { it.absolutePath }}")
+        val qalcFiles = qalcDirs
+            .filter { it.isDirectory }
+            .flatMap { dir -> dir.walkTopDown().filter { it.isFile && it.extension == "qalc" } }
+            .sortedByDescending { it.lastModified() }
+            .take(10)
+            .toList()
         if (qalcFiles.isEmpty()) {
             println("  (empty)")
         } else {

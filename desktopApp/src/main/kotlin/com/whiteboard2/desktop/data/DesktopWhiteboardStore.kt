@@ -42,6 +42,12 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             st.execute(WhiteboardSchema.PRAGMA_WAL)
             st.execute(WhiteboardSchema.PRAGMA_FOREIGN_KEYS)
             WhiteboardSchema.ALL_DDL.forEach { st.execute(it) }
+            val cols = st.executeQuery("PRAGMA table_info(notebooks)").use { rs ->
+                buildSet { while (rs.next()) add(rs.getString("name")) }
+            }
+            if ("work_dir" !in cols) {
+                st.execute("ALTER TABLE notebooks ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''")
+            }
         }
     }
 
@@ -88,9 +94,18 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         ) { SectionMeta(it.getString(1), it.getString(2), it.getString(3), it.getInt(5), it.getLong(4)) }
             .groupBy { it.notebookId }
         val notebooks = query(
-            "SELECT id, name, color, updated_at FROM notebooks WHERE source = ? ORDER BY sort_order, updated_at",
+            "SELECT id, name, color, updated_at, work_dir FROM notebooks WHERE source = ? ORDER BY sort_order, updated_at",
             source,
-        ) { NotebookMeta(it.getString(1), it.getString(2), it.getString(3), it.getLong(4), sections[it.getString(1)].orEmpty()) }
+        ) {
+            NotebookMeta(
+                id = it.getString(1),
+                name = it.getString(2),
+                color = it.getString(3),
+                updatedAt = it.getLong(4),
+                sections = sections[it.getString(1)].orEmpty(),
+                workDir = it.getString(5),
+            )
+        }
         val activeSection = meta(WhiteboardSchema.META_ACTIVE_SECTION_ID)
             ?: notebooks.first().sections.first().id
         val activeNotebook = meta(WhiteboardSchema.META_ACTIVE_NOTEBOOK_ID)
@@ -173,11 +188,19 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         ) { it.getString(1) }.single()
 
     @Synchronized
-    fun createNotebook(id: String, name: String, color: String) {
+    fun createNotebook(id: String, name: String, color: String, workDir: String = "") {
         val sort = query("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM notebooks WHERE source = ?", source) { it.getInt(1) }.single()
         exec(
-            "INSERT INTO notebooks(source, id, name, color, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            source, id, name, color, sort, now(),
+            "INSERT INTO notebooks(source, id, name, color, work_dir, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            source, id, name, color, workDir.trim(), sort, now(),
+        )
+    }
+
+    @Synchronized
+    fun setNotebookPath(notebookId: String, workDir: String) {
+        exec(
+            "UPDATE notebooks SET work_dir = ?, updated_at = ? WHERE source = ? AND id = ?",
+            workDir.trim(), now(), source, notebookId,
         )
     }
 
@@ -264,8 +287,8 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     @Synchronized
     fun setPageBackground(sectionId: String, pageIndex: Int, background: WbPaperTemplate) {
         exec(
-            "UPDATE pages SET background = ? WHERE source = ? AND section_id = ? AND page_index = ?",
-            WhiteboardSchema.paperTemplateToDb(background), source, sectionId, pageIndex,
+            "UPDATE pages SET background = ? WHERE source = ? AND section_id = ?",
+            WhiteboardSchema.paperTemplateToDb(background), source, sectionId,
         )
         touch(sectionId)
     }

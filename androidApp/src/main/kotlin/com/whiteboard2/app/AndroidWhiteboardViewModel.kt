@@ -177,9 +177,18 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         viewModelScope.launch { activateSection(withContext(dbDispatcher) { store.setActiveSection(notebookId, sectionId) }) }
     }
 
-    fun createNotebook(name: String, color: String) {
+    fun createNotebook(name: String, color: String, workDir: String = "") {
         if (name.isBlank()) return
-        mutateHierarchy { store.createNotebook(name = name, color = color) }
+        mutateHierarchy { store.createNotebook(name = name, color = color, workDir = workDir) }
+    }
+
+    fun setNotebookPath(notebookId: String, workDir: String) {
+        viewModelScope.launch {
+            val manifest = withContext(dbDispatcher) { store.setNotebookPath(notebookId, workDir) }
+            applyManifestToState(manifest)
+            pushWorkspaceSync(manifest)
+            syncClient.sendDatabaseSnapshot()
+        }
     }
 
     fun renameNotebook(notebookId: String, name: String) {
@@ -347,6 +356,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 notebookName = notebook.name,
                 sectionName = section.name,
                 pageIndex = pageIndex,
+                notebookPath = notebook.workDir,
             ),
         )
     }
@@ -447,9 +457,19 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             is SyncMessage.CreateNotebook -> {
                 val prevKey = currentSectionKey()
                 val manifest = withContext(dbDispatcher) {
-                    store.createNotebook(name = message.name, color = message.color, id = message.id)
+                    store.createNotebook(
+                        name = message.name,
+                        color = message.color,
+                        workDir = message.workDir,
+                        id = message.id,
+                    )
                 }
                 applyHierarchyMutation(manifest, prevKey)
+            }
+            is SyncMessage.SetNotebookPath -> {
+                val manifest = withContext(dbDispatcher) { store.setNotebookPath(message.notebookId, message.workDir) }
+                applyManifestToState(manifest)
+                pushWorkspaceSync(manifest)
             }
             is SyncMessage.RenameNotebook -> {
                 val manifest = withContext(dbDispatcher) { store.renameNotebook(message.notebookId, message.name) }
