@@ -160,17 +160,19 @@ private fun DesktopWhiteboardApp(
             personal.isDirectory -> personal
             else -> home
         }
-        thread(isDaemon = true, name = "kdialog-folder-picker") {
+        thread(isDaemon = true, name = "portal-folder-picker") {
             val process = ProcessBuilder(
-                "/usr/bin/kdialog",
-                "--getexistingdirectory",
-                startDir.absolutePath,
-                "--title",
-                "Select Notebook Folder",
-            ).start()
-            val pickedPath = process.inputStream.bufferedReader().readText().trim()
-            if (process.waitFor() == 0 && pickedPath.isNotEmpty()) {
-                SwingUtilities.invokeLater { onPicked(pickedPath) }
+                "zenity",
+                "--file-selection",
+                "--directory",
+                "--title=Select Notebook Folder",
+                "--filename=${startDir.absolutePath}/",
+            ).apply {
+                environment()["GTK_USE_PORTAL"] = "1"
+            }.start()
+            val picked = process.inputStream.bufferedReader().readText().trim()
+            if (process.waitFor() == 0 && picked.isNotBlank()) {
+                SwingUtilities.invokeLater { onPicked(picked) }
             }
         }
     }
