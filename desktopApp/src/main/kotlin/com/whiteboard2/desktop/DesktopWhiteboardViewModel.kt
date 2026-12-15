@@ -70,6 +70,12 @@ class DesktopWhiteboardViewModel {
         private set
     var isRunningAdb by mutableStateOf(false)
         private set
+    var qalcError by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissQalcError() {
+        qalcError = null
+    }
 
     val lanUrls = lanSyncUrls()
     val qr = lanUrls.firstOrNull()?.let(::qrMatrix)
@@ -397,7 +403,20 @@ class DesktopWhiteboardViewModel {
                 if (activeSource == src) manifest = store.device!!.manifest()
             }
             is SyncMessage.SetTheme -> isDark = msg.theme == "dark"
-            is SyncMessage.OpenQalc -> QalcLauncher.open(deviceLabel, msg.notebookName, msg.sectionName, msg.pageIndex, msg.notebookPath)
+            is SyncMessage.OpenQalc -> {
+                val notebooks = (store.device?.manifest() ?: manifest).notebooks
+                val matched = notebooks.firstOrNull { it.name == msg.notebookName }
+                val resolvedPath = msg.notebookPath.ifBlank {
+                    (matched ?: notebooks.firstOrNull { it.id == activeNotebookId })?.workDir.orEmpty()
+                }
+                val error = QalcLauncher.open(deviceLabel, msg.notebookName, msg.sectionName, msg.pageIndex, resolvedPath)
+                if (error != null) {
+                    qalcError = error
+                    server.broadcast(SyncMessage.QalcError(error))
+                } else {
+                    qalcError = null
+                }
+            }
             // Notebook/section structure changes arrive with the next full database presync.
             else -> Unit
         }

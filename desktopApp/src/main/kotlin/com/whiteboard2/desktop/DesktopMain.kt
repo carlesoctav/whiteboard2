@@ -1,10 +1,22 @@
 package com.whiteboard2.desktop
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.desktop.ui.DesktopInkCanvas
 import com.whiteboard2.desktop.ui.PageStyle
 import com.whiteboard2.desktop.ui.StrokeRenderCache
@@ -40,6 +53,7 @@ import com.whiteboard2.ui.theme.WhiteboardTheme
 import java.io.File
 import javax.swing.JFileChooser
 import javax.swing.filechooser.FileNameExtensionFilter
+import kotlinx.coroutines.delay
 
 fun main() = application {
     val vm = remember { DesktopWhiteboardViewModel() }
@@ -135,6 +149,31 @@ private fun DesktopWhiteboardApp(
         }
     }
 
+    fun pickNotebookFolder(currentPath: String, onPicked: (String) -> Unit) {
+        val home = File(System.getProperty("user.home"))
+        val personal = File(home, "personal")
+        val current = currentPath.takeIf { it.isNotBlank() }?.let { File(QalcLauncher.expandHome(it)) }
+        val startDir = when {
+            current != null && current.isDirectory -> current
+            personal.isDirectory -> personal
+            else -> home
+        }
+        val chooser = JFileChooser(startDir).apply {
+            dialogTitle = "Select Notebook Folder"
+            fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
+        }
+        if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
+            onPicked(chooser.selectedFile.absolutePath)
+        }
+    }
+
+    LaunchedEffect(vm.qalcError) {
+        if (vm.qalcError != null) {
+            delay(5000)
+            vm.dismissQalcError()
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         DesktopInkCanvas(
             vm = vm,
@@ -195,6 +234,7 @@ private fun DesktopWhiteboardApp(
                 showSourceSwitcher = true,
                 selectedSource = vm.activeSource,
                 onSelectSource = { vm.selectSource(it) },
+                onPickPath = ::pickNotebookFolder,
             )
         }
 
@@ -222,6 +262,39 @@ private fun DesktopWhiteboardApp(
                 },
                 onDismiss = { onShowDeletePageConfirmChange(false) },
             )
+        }
+
+        vm.qalcError?.let { error ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 20.dp, start = 16.dp, end = 16.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                ) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    IconButton(
+                        onClick = { vm.dismissQalcError() },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss",
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

@@ -37,6 +37,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -89,6 +90,7 @@ fun NotebooksDrawerSheet(
     showSourceSwitcher: Boolean = false,
     selectedSource: NotebookSource = NotebookSource.LOCAL,
     onSelectSource: (NotebookSource) -> Unit = {},
+    onPickPath: ((currentPath: String, onPicked: (String) -> Unit) -> Unit)? = null,
 ) {
     var promptState by remember { mutableStateOf<NamePromptState>(NamePromptState.None) }
     val extendedColors = LocalWhiteboardColors.current
@@ -203,8 +205,8 @@ fun NotebooksDrawerSheet(
                             onSelectSection = { sectionId ->
                                 onSelectSection(notebook.id, sectionId)
                             },
-                            onRequestEditPath = {
-                                promptState = NamePromptState.EditNotebookPath(notebook)
+                            onRequestEditPath = onPickPath?.let {
+                                { promptState = NamePromptState.EditNotebookPath(notebook) }
                             },
                             onRequestNewSection = {
                                 promptState = NamePromptState.NewSection(notebook)
@@ -241,7 +243,7 @@ fun NotebooksDrawerSheet(
                     label = "Notebook name",
                     placeholder = "e.g. Linear Algebra",
                     showColorPicker = true,
-                    showWorkDirField = true,
+                    onPickPath = onPickPath,
                     onConfirm = { name, color, workDir ->
                         onCreateNotebook(name, color, workDir)
                         promptState = NamePromptState.None
@@ -256,7 +258,6 @@ fun NotebooksDrawerSheet(
                     label = "Section name",
                     placeholder = "e.g. Lecture 1",
                     showColorPicker = false,
-                    showWorkDirField = false,
                     onConfirm = { name, _, _ ->
                         onCreateSection(prompt.notebook.id, name)
                         promptState = NamePromptState.None
@@ -268,6 +269,7 @@ fun NotebooksDrawerSheet(
                 NotebookPathModal(
                     notebookName = prompt.notebook.name,
                     initialWorkDir = prompt.notebook.workDir,
+                    onPickPath = onPickPath!!,
                     onConfirm = { workDir ->
                         onSetNotebookPath(prompt.notebook.id, workDir)
                         promptState = NamePromptState.None
@@ -358,7 +360,7 @@ private fun NotebookCard(
     activeSectionId: String,
     canDeleteNotebook: Boolean,
     onSelectSection: (sectionId: String) -> Unit,
-    onRequestEditPath: () -> Unit,
+    onRequestEditPath: (() -> Unit)?,
     onRequestNewSection: () -> Unit,
     onDeleteNotebook: () -> Unit,
     onDeleteSection: (sectionId: String) -> Unit,
@@ -417,20 +419,22 @@ private fun NotebookCard(
                     }
                 }
 
-                IconButton(
-                    onClick = onRequestEditPath,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FolderOpen,
-                        contentDescription = "Set path for ${notebook.name}",
-                        tint = if (notebook.workDir.isNotBlank()) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(18.dp),
-                    )
+                if (onRequestEditPath != null) {
+                    IconButton(
+                        onClick = onRequestEditPath,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = "Set path for ${notebook.name}",
+                            tint = if (notebook.workDir.isNotBlank()) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
 
                 IconButton(
@@ -562,7 +566,7 @@ private fun NamePromptModal(
     label: String,
     placeholder: String,
     showColorPicker: Boolean,
-    showWorkDirField: Boolean,
+    onPickPath: ((currentPath: String, onPicked: (String) -> Unit) -> Unit)? = null,
     subtitle: String? = null,
     onConfirm: (name: String, color: String, workDir: String) -> Unit,
     onDismiss: () -> Unit,
@@ -626,16 +630,11 @@ private fun NamePromptModal(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (showWorkDirField) {
-                    OutlinedTextField(
+                if (onPickPath != null) {
+                    WorkDirField(
                         value = workDirText,
                         onValueChange = { workDirText = it },
-                        label = { Text("Path (optional)") },
-                        placeholder = { Text("/home/carlesoctav/personal/myproject") },
-                        supportingText = { Text("Qalc saves to <path>/wb2/qalc/<page>.qalc") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                        onBrowse = { onPickPath(workDirText) { workDirText = it } },
                     )
                 }
 
@@ -696,6 +695,7 @@ private fun NamePromptModal(
 private fun NotebookPathModal(
     notebookName: String,
     initialWorkDir: String,
+    onPickPath: (currentPath: String, onPicked: (String) -> Unit) -> Unit,
     onConfirm: (workDir: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -744,15 +744,10 @@ private fun NotebookPathModal(
                     )
                 }
 
-                OutlinedTextField(
+                WorkDirField(
                     value = workDirText,
                     onValueChange = { workDirText = it },
-                    label = { Text("Path (optional)") },
-                    placeholder = { Text("/home/carlesoctav/personal/myproject") },
-                    supportingText = { Text("Qalc saves to <path>/wb2/qalc/<page>.qalc") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    onBrowse = { onPickPath(workDirText) { workDirText = it } },
                 )
 
                 Row(
@@ -776,6 +771,51 @@ private fun NotebookPathModal(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun WorkDirField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onBrowse: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                label = { Text("Path (optional)") },
+                placeholder = { Text("/home/carlesoctav/personal/myproject") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(
+                onClick = onBrowse,
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                modifier = Modifier.padding(top = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FolderOpen,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Browse")
+            }
+        }
+        Text(
+            text = "Qalc saves to <path>/wb2/qalc/<page>.qalc",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
     }
 }
 

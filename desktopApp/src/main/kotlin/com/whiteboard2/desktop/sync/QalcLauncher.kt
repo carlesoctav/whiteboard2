@@ -5,7 +5,6 @@ import java.nio.file.Files
 import kotlin.concurrent.thread
 
 object QalcLauncher {
-    val ROOT_DIR = File("/home/carlesoctav/personal/wb2")
     private const val QDBUS = "/usr/bin/qdbus-qt6"
     private const val KWIN_SCRIPT_NAME = "wb2_focus"
     private val UNSAFE_CHARS = Regex("[^a-zA-Z0-9._-]+")
@@ -30,7 +29,15 @@ object QalcLauncher {
         sectionName: String,
         pageIndex: Int,
         notebookPath: String = "",
-    ) {
+    ): String? {
+        if (notebookPath.isBlank()) {
+            return "No folder set for notebook '$notebookName' — set it in Desktop sidebar"
+        }
+        val rootDir = File(expandHome(notebookPath))
+        if (!rootDir.isDirectory) {
+            return "Folder not found on Desktop: ${rootDir.path}"
+        }
+
         thread(isDaemon = true, name = "qalc-launcher") {
             synchronized(lock) {
                 val session = sanitize(deviceName)
@@ -38,11 +45,7 @@ object QalcLauncher {
                 val section = sanitize(sectionName)
                 val pageNumber = pageIndex + 1
 
-                val parentDir = if (notebookPath.isNotBlank()) {
-                    File(File(File(expandHome(notebookPath)), "wb2"), "qalc")
-                } else {
-                    File(File(File(ROOT_DIR, session), notebook), section)
-                }
+                val parentDir = File(File(rootDir, "wb2"), "qalc")
                 parentDir.mkdirs()
                 val targetFile = File(parentDir, "$pageNumber.qalc")
                 val winName = "${notebook}_${section}_p$pageNumber"
@@ -53,7 +56,7 @@ object QalcLauncher {
                         "tmux", "new-session", "-d",
                         "-s", session,
                         "-n", winName,
-                        "-c", parentDir.absolutePath,
+                        "-c", rootDir.absolutePath,
                         "nvim", targetFile.absolutePath,
                     )
                 } else {
@@ -66,7 +69,7 @@ object QalcLauncher {
                             "tmux", "new-window",
                             "-t", session,
                             "-n", winName,
-                            "-c", parentDir.absolutePath,
+                            "-c", rootDir.absolutePath,
                             "nvim", targetFile.absolutePath,
                         )
                     }
@@ -80,6 +83,7 @@ object QalcLauncher {
                 focusGhosttyWindow(session)
             }
         }
+        return null
     }
 
     private fun focusGhosttyWindow(session: String) {

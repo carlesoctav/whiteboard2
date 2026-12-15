@@ -138,6 +138,12 @@ fun AndroidWhiteboardScreen(
         viewModel.clearSnackbar()
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.qalcErrors.collect { errorMsg ->
+            showPageToast(errorMsg, durationMs = 2500L)
+        }
+    }
+
     fun applyTool(tool: InkTool) {
         if (tool != InkTool.ERASER) {
             previousNonEraserTool = tool

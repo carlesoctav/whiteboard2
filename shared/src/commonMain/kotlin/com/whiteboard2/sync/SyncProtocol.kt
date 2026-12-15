@@ -362,6 +362,12 @@ sealed interface SyncMessage {
         @SerialName("notebook_path")
         val notebookPath: String = "",
     ) : SyncMessage
+
+    @Serializable
+    @SerialName("qalc_error")
+    data class QalcError(
+        val message: String,
+    ) : SyncMessage
 }
 
 sealed interface SyncConnectionState {

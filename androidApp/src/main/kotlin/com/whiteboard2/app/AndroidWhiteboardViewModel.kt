@@ -87,6 +87,9 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private val _remoteCanvasEvents = MutableSharedFlow<SyncMessage>(extraBufferCapacity = 256)
     val remoteCanvasEvents: SharedFlow<SyncMessage> = _remoteCanvasEvents.asSharedFlow()
 
+    private val _qalcErrors = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val qalcErrors: SharedFlow<String> = _qalcErrors.asSharedFlow()
+
     private val docVersionCounter = AtomicLong(0L)
     private val snapshotRevCounter = AtomicLong(0L)
     private var appliedSectionKey: SectionKey? = null
@@ -547,6 +550,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 withContext(dbDispatcher) { store.setPageBackground(message.sectionId, message.pageIndex, message.background) }
                 emitIfActiveSection(message.sectionId, message)
             }
+            is SyncMessage.QalcError -> _qalcErrors.emit(message.message)
             // Android is authoritative: never overwrite local state from these.
             is SyncMessage.WorkspaceSync,
             is SyncMessage.SectionSnapshot,
