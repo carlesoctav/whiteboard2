@@ -1,0 +1,286 @@
+package com.whiteboard2.desktop.cli
+
+import androidx.ink.geometry.MutableVec
+import com.whiteboard2.desktop.data.DesktopWhiteboardStore
+import com.whiteboard2.desktop.data.WorkspaceDb
+import com.whiteboard2.ink.buildWbInkStroke
+import com.whiteboard2.ink.resolveWbBrushColorArgb
+import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
+import com.whiteboard2.model.WbPage
+import com.whiteboard2.model.WbPaperTemplate
+import com.whiteboard2.ui.theme.DarkWhiteboardExtendedColors
+import com.whiteboard2.ui.theme.LightWhiteboardExtendedColors
+import com.whiteboard2.ui.theme.WhiteboardExtendedColors
+import java.awt.BasicStroke
+import java.awt.Color
+import java.awt.Graphics2D
+import java.awt.RenderingHints
+import java.awt.geom.Ellipse2D
+import java.awt.geom.Line2D
+import java.awt.geom.Path2D
+import java.awt.geom.Rectangle2D
+import java.awt.image.BufferedImage
+import java.io.File
+import javax.imageio.ImageIO
+import kotlin.system.exitProcess
+
+private const val RENDER_SCALE = 2.0
+private const val PAPER_STEP = 32f
+private const val DEFAULT_OUTPUT = "/tmp/wb2-page.png"
+
+private val USAGE = """
+Usage:
+  wb2 ls [--source android|local]
+  wb2 render [--source android|local] [--notebook <name|id>] [--section <name|id>] [--page <1-based>] [--theme dark|light] [-o <path.png>]
+""".trimIndent()
+
+fun main(args: Array<String>) {
+    System.setProperty("java.awt.headless", "true")
+    if (args.isEmpty()) die(USAGE)
+    when (args[0]) {
+        "-h", "--help" -> println(USAGE)
+        "ls" -> runLs(args.drop(1))
+        "render" -> runRender(args.drop(1))
+        else -> die("Unknown command: ${args[0]}\n\n$USAGE")
+    }
+}
+
+private fun runLs(args: List<String>) {
+    var sourceFilter: String? = null
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> { println(USAGE); return }
+            "--source" -> { sourceFilter = requireArg(args, ++i, "--source"); i++ }
+            else -> die("Unknown option: $a\n\n$USAGE")
+        }
+    }
+
+    val store = DesktopWhiteboardStore()
+    try {
+        val sources = when (sourceFilter) {
+            null -> buildList {
+                if (store.device != null) add("android" to store.device!!)
+                add("local" to store.local)
+            }
+            "android" -> listOf("android" to (store.device ?: die("No synced android device database found.")))
+            "local" -> listOf("local" to store.local)
+            else -> die("Invalid --source: $sourceFilter (expected android or local)")
+        }
+
+        val deviceId = store.local.meta("last_device_id")
+        for ((name, db) in sources) {
+            val header = if (name == "android") {
+                val label = store.deviceLabel
+                val details = listOfNotNull(
+                    label.takeIf { it.isNotBlank() },
+                    deviceId?.let { "id=$it" },
+                ).joinToString(", ")
+                if (details.isNotEmpty()) "android ($details)" else "android"
+            } else {
+                "local"
+            }
+            println(header)
+            printManifest(db)
+        }
+    } finally {
+        store.device?.close()
+        store.local.close()
+    }
+}
+
+private fun printManifest(db: WorkspaceDb) {
+    val manifest = db.manifest()
+    for (nb in manifest.notebooks) {
+        val nbMark = if (nb.id == manifest.activeNotebookId) "*" else " "
+        println("  $nbMark ${nb.name} [${nb.id}]")
+        for (sec in nb.sections) {
+            val secMark = if (sec.id == manifest.activeSectionId) "*" else " "
+            val doc = db.document(sec.id)
+            val activePage = doc.activePage + 1
+            val pageCount = doc.pages.size
+            val pageWord = if (pageCount == 1) "page" else "pages"
+            println("    $secMark ${sec.name} [${sec.id}] ($pageCount $pageWord, active: *$activePage)")
+        }
+    }
+}
+
+private fun runRender(args: List<String>) {
+    var sourceOpt: String? = null
+    var notebookOpt: String? = null
+    var sectionOpt: String? = null
+    var pageOpt: Int? = null
+    var themeOpt = "dark"
+    var outPath = DEFAULT_OUTPUT
+
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> { println(USAGE); return }
+            "--source" -> { sourceOpt = requireArg(args, ++i, "--source"); i++ }
+            "--notebook" -> { notebookOpt = requireArg(args, ++i, "--notebook"); i++ }
+            "--section" -> { sectionOpt = requireArg(args, ++i, "--section"); i++ }
+            "--page" -> {
+                val raw = requireArg(args, ++i, "--page")
+                pageOpt = raw.toIntOrNull() ?: die("Invalid --page: $raw")
+                i++
+            }
+            "--theme" -> { themeOpt = requireArg(args, ++i, "--theme"); i++ }
+            "-o", "--output" -> { outPath = requireArg(args, ++i, a); i++ }
+            else -> die("Unknown option: $a\n\n$USAGE")
+        }
+    }
+
+    val ext = when (themeOpt.lowercase()) {
+        "dark" -> DarkWhiteboardExtendedColors
+        "light" -> LightWhiteboardExtendedColors
+        else -> die("Invalid --theme: $themeOpt (expected dark or light)")
+    }
+
+    val store = DesktopWhiteboardStore()
+    try {
+        val db = when (sourceOpt) {
+            null -> store.device ?: store.local
+            "android" -> store.device ?: die("No synced android device database found.")
+            "local" -> store.local
+            else -> die("Invalid --source: $sourceOpt (expected android or local)")
+        }
+
+        val manifest = db.manifest()
+        val notebook = if (notebookOpt != null) {
+            manifest.notebooks.firstOrNull { it.id == notebookOpt || it.name.equals(notebookOpt, ignoreCase = true) }
+                ?: die("Notebook not found: $notebookOpt")
+        } else {
+            manifest.notebooks.first { it.id == manifest.activeNotebookId }
+        }
+
+        val section = when {
+            sectionOpt != null -> {
+                val pool = if (notebookOpt != null) notebook.sections else notebook.sections + manifest.notebooks.flatMap { it.sections }
+                pool.firstOrNull { it.id == sectionOpt || it.name.equals(sectionOpt, ignoreCase = true) }
+                    ?: die("Section not found: $sectionOpt")
+            }
+            notebookOpt != null -> notebook.sections.firstOrNull { it.id == manifest.activeSectionId }
+                ?: notebook.sections.firstOrNull()
+                ?: die("Notebook '${notebook.name}' has no sections.")
+            else -> notebook.sections.first { it.id == manifest.activeSectionId }
+        }
+
+        val doc = db.document(section.id)
+        val pageIndex = if (pageOpt != null) {
+            if (pageOpt !in 1..doc.pages.size) die("Page $pageOpt out of range (1..${doc.pages.size})")
+            pageOpt - 1
+        } else {
+            doc.activePage
+        }
+
+        val image = renderPage(doc.pages[pageIndex], doc.canvasHeight, ext)
+        val outFile = File(outPath)
+        outFile.parentFile?.mkdirs()
+        ImageIO.write(image, "png", outFile)
+        println(outFile.absolutePath)
+    } finally {
+        store.device?.close()
+        store.local.close()
+    }
+}
+
+private fun renderPage(page: WbPage, canvasHeight: Float, ext: WhiteboardExtendedColors): BufferedImage {
+    val w = PORTRAIT_SHEET_WIDTH
+    val h = canvasHeight
+    val img = BufferedImage((w * RENDER_SCALE).toInt(), (h * RENDER_SCALE).toInt(), BufferedImage.TYPE_INT_ARGB)
+    val g2 = img.createGraphics()
+    try {
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+        g2.scale(RENDER_SCALE, RENDER_SCALE)
+
+        g2.color = Color(ext.whiteboardCanvasBgArgb, true)
+        g2.fill(Rectangle2D.Float(0f, 0f, w, h))
+
+        drawPaper(g2, page.background, w, h, ext.whiteboardGridArgb)
+
+        val isLight = !ext.isDark
+        val vec = MutableVec()
+        for (stroke in page.strokes) {
+            val ink = buildWbInkStroke(stroke, isLightSurface = isLight, defaultInkArgb = ext.whiteboardDefaultInkArgb) ?: continue
+            val shape = ink.shape
+            g2.color = Color(resolveWbBrushColorArgb(stroke.tool, stroke.color, isLight, ext.whiteboardDefaultInkArgb), true)
+            for (g in 0 until shape.getRenderGroupCount()) {
+                val path = Path2D.Float(Path2D.WIND_NON_ZERO)
+                for (o in 0 until shape.getOutlineCount(g)) {
+                    val n = shape.getOutlineVertexCount(g, o)
+                    if (n < 3) continue
+                    shape.populateOutlinePosition(g, o, 0, vec)
+                    path.moveTo(vec.x, vec.y)
+                    for (v in 1 until n) {
+                        shape.populateOutlinePosition(g, o, v, vec)
+                        path.lineTo(vec.x, vec.y)
+                    }
+                    path.closePath()
+                }
+                g2.fill(path)
+            }
+        }
+    } finally {
+        g2.dispose()
+    }
+    return img
+}
+
+private fun drawPaper(g2: Graphics2D, template: WbPaperTemplate, w: Float, h: Float, gridArgb: Int) {
+    val gridColor = Color(gridArgb, true)
+    when (template) {
+        WbPaperTemplate.BLANK -> Unit
+        WbPaperTemplate.DOTS -> {
+            g2.color = gridColor
+            val r = 1.6f
+            var y = PAPER_STEP
+            while (y < h) {
+                var x = PAPER_STEP
+                while (x < w) {
+                    g2.fill(Ellipse2D.Float(x - r, y - r, r * 2f, r * 2f))
+                    x += PAPER_STEP
+                }
+                y += PAPER_STEP
+            }
+        }
+        WbPaperTemplate.GRID -> {
+            g2.color = gridColor
+            g2.stroke = BasicStroke(1f)
+            var x = PAPER_STEP
+            while (x < w) { g2.draw(Line2D.Float(x, 0f, x, h)); x += PAPER_STEP }
+            var y = PAPER_STEP
+            while (y < h) { g2.draw(Line2D.Float(0f, y, w, y)); y += PAPER_STEP }
+        }
+        WbPaperTemplate.RULED -> {
+            g2.color = gridColor
+            g2.stroke = BasicStroke(1.2f)
+            var y = 64f
+            while (y < h) { g2.draw(Line2D.Float(0f, y, w, y)); y += 40f }
+        }
+        WbPaperTemplate.AXES -> {
+            val cx = w / 2f
+            val cy = h / 2f
+            val faintAlpha = (((gridArgb ushr 24) and 0xFF) * 0.4f).toInt()
+            g2.color = Color((faintAlpha shl 24) or (gridArgb and 0x00FFFFFF), true)
+            g2.stroke = BasicStroke(1f)
+            var x = cx % PAPER_STEP
+            while (x < w) { g2.draw(Line2D.Float(x, 0f, x, h)); x += PAPER_STEP }
+            var y = cy % PAPER_STEP
+            while (y < h) { g2.draw(Line2D.Float(0f, y, w, y)); y += PAPER_STEP }
+            g2.color = gridColor
+            g2.stroke = BasicStroke(2.4f)
+            g2.draw(Line2D.Float(0f, cy, w, cy))
+            g2.draw(Line2D.Float(cx, 0f, cx, h))
+        }
+    }
+}
+
+private fun requireArg(args: List<String>, index: Int, flag: String): String =
+    args.getOrNull(index) ?: die("Missing value for $flag\n\n$USAGE")
+
+private fun die(message: String): Nothing {
+    System.err.println(message)
+    exitProcess(1)
+}
