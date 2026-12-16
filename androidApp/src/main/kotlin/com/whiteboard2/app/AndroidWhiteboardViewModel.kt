@@ -11,9 +11,11 @@ import com.whiteboard2.app.export.cleanupStaleExports
 import com.whiteboard2.app.export.exportWhiteboardToPdf
 import com.whiteboard2.app.export.shareWhiteboardPdf
 import com.whiteboard2.app.sync.AndroidSyncClient
+import com.whiteboard2.app.sync.LanDiscoveryClient
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.NotebookMeta
 import com.whiteboard2.model.WbDocument
+import com.whiteboard2.sync.DiscoveredHost
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.sync.SyncPage
@@ -81,6 +83,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         deviceName = Build.MODEL,
         dbBytesProvider = store::exportDatabaseBytes,
     )
+    private val lanDiscovery = LanDiscoveryClient(application)
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val dbDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -89,6 +92,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     val uiState: StateFlow<AndroidWhiteboardUiState> = _uiState.asStateFlow()
 
     val syncState: StateFlow<SyncConnectionState> = syncClient.connectionState
+    val discoveredHosts: StateFlow<List<DiscoveredHost>> = lanDiscovery.discoveredHosts
 
     private val _documentLoadEvent = MutableStateFlow<DocumentLoadEvent?>(null)
     val documentLoadEvent: StateFlow<DocumentLoadEvent?> = _documentLoadEvent.asStateFlow()
@@ -163,6 +167,10 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun disconnectFromDesktop() = syncClient.disconnect()
+
+    fun startDiscovery() = lanDiscovery.start()
+
+    fun stopDiscovery() = lanDiscovery.stop()
 
     fun onAppBackgrounded() {
         flushActiveDocument()
@@ -764,6 +772,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     override fun onCleared() {
+        lanDiscovery.stop()
         syncClient.close()
         store.close()
         super.onCleared()

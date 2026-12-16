@@ -25,7 +25,10 @@ import kotlinx.serialization.json.JsonClassDiscriminator
 const val WHITEBOARD_PROTOCOL_VERSION = 4
 const val DEFAULT_SYNC_PORT = 9876
 const val DEFAULT_PDF_HTTP_PORT = 9877
+const val DEFAULT_DISCOVERY_PORT = 9878
 const val DEFAULT_USB_SYNC_URL = "ws://127.0.0.1:$DEFAULT_SYNC_PORT"
+const val DISCOVERY_MAGIC = "WB2_BEACON"
+const val DISCOVERY_PROBE = "WB2_PROBE"
 
 val ProtocolJson: Json = Json {
     ignoreUnknownKeys = true
@@ -436,6 +439,11 @@ sealed interface SyncMessage {
         val pdfSha256: String,
     ) : SyncMessage
 }
+
+data class DiscoveredHost(
+    val name: String,
+    val url: String,
+)
 
 sealed interface SyncConnectionState {
     data class Disconnected(val error: String? = null) : SyncConnectionState

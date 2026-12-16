@@ -5,7 +5,6 @@ import androidx.core.content.edit
 import com.whiteboard2.model.WbPoint
 import com.whiteboard2.model.WbTool
 import com.whiteboard2.sync.DEFAULT_PDF_HTTP_PORT
-import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
 import com.whiteboard2.sync.ProtocolJson
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
@@ -91,10 +90,11 @@ class AndroidSyncClient(
     private var reconnectAttempt = 0
     private var pendingPoints: PendingPointBatch? = null
 
-    fun savedUrl(): String = prefs.getString(KEY_LAST_URL, DEFAULT_USB_SYNC_URL)!!
+    fun savedUrl(): String = prefs.getString(KEY_LAST_URL, "")!!
 
     fun currentHttpBaseUrl(): String? {
         val raw = synchronized(lock) { desiredUrl } ?: savedUrl()
+        if (raw.isBlank()) return null
         val host = URI(raw).host ?: return null
         return "http://$host:$DEFAULT_PDF_HTTP_PORT"
     }

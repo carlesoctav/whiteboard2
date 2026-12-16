@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.WorkspaceDb
 import com.whiteboard2.desktop.sync.DesktopSyncServer
+import com.whiteboard2.desktop.sync.LanDiscoveryBeacon
 import com.whiteboard2.desktop.sync.PdfHttpServer
 import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.desktop.sync.lanSyncUrls
@@ -126,6 +127,8 @@ class DesktopWhiteboardViewModel {
         },
     )
 
+    private val beacon = LanDiscoveryBeacon()
+
     val activeNotebookId get() = manifest.activeNotebookId
     val activeSectionId get() = manifest.activeSectionId
     val activePageIndex get() = document.activePage
@@ -143,11 +146,13 @@ class DesktopWhiteboardViewModel {
     init {
         server.start()
         pdfHttpServer.start()
+        beacon.start()
         store.device?.let { deviceLabel = store.deviceLabel }
         reload()
     }
 
     fun shutdown() {
+        beacon.stop()
         pdfHttpServer.stop()
         server.stop(200)
     }

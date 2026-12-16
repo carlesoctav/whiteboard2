@@ -51,6 +51,7 @@ import com.whiteboard2.app.toWb
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
 import com.whiteboard2.app.ui.export.PageSelectionModal
 import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
+import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.ui.canvas.CanvasToolbar
@@ -80,6 +81,7 @@ fun AndroidWhiteboardScreen(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+    val discoveredHosts by viewModel.discoveredHosts.collectAsStateWithLifecycle()
     val docLoadEvent by viewModel.documentLoadEvent.collectAsStateWithLifecycle()
     val extendedColors = LocalWhiteboardColors.current
 
@@ -399,6 +401,17 @@ fun AndroidWhiteboardScreen(
             viewModel.activeDocumentProvider = null
             viewModel.activeSyncDocumentProvider = null
             viewModel.markDocumentApplied(null)
+        }
+    }
+
+    DisposableEffect(uiState.showConnectModal) {
+        if (uiState.showConnectModal) {
+            viewModel.startDiscovery()
+        }
+        onDispose {
+            if (uiState.showConnectModal) {
+                viewModel.stopDiscovery()
+            }
         }
     }
 
@@ -765,12 +778,19 @@ fun AndroidWhiteboardScreen(
 
         // Connect to Desktop Modal
         if (uiState.showConnectModal) {
+            var modalInitialUrl by remember { mutableStateOf(viewModel.savedSyncUrl()) }
+            LaunchedEffect(discoveredHosts) {
+                if ((modalInitialUrl.isBlank() || modalInitialUrl == DEFAULT_USB_SYNC_URL) && discoveredHosts.isNotEmpty()) {
+                    modalInitialUrl = discoveredHosts.first().url
+                }
+            }
             ConnectModal(
                 syncState = syncState,
                 mode = ConnectModalMode.AndroidClient(
-                    initialUrl = viewModel.savedSyncUrl(),
+                    initialUrl = modalInitialUrl,
                     onConnect = viewModel::connectToDesktop,
                     onDisconnect = viewModel::disconnectFromDesktop,
+                    discoveredHosts = discoveredHosts,
                 ),
                 onDismiss = viewModel::dismissConnectModal,
             )
