@@ -36,13 +36,13 @@ wb2 ls [--source android|local]
   all notebooks and sections with their IDs, page counts, and active markers (`*`,
   1-based page numbers).
 
-### 3. Render a page to PNG
+### 3. Render page(s) to PNG
 
 ```bash
 wb2 render [--source android|local] \
            [--notebook <name|id>] \
            [--section <name|id>] \
-           [--page <1-based>] \
+           [--page <N|start-end|a,b-c>] \
            [--theme dark|light] \
            [-o <path.png>]
 ```
@@ -53,7 +53,11 @@ wb2 render [--source android|local] \
   - `--page`: active page (1-based)
   - `--theme`: `dark`
   - `-o`: `/tmp/wb2-page.png`
-- Prints the absolute path of the rendered PNG to stdout.
+- Multi-page `--page` specs:
+  - Single page: `--page 5` (writes to `-o`, e.g. `/tmp/wb2-page.png`)
+  - Inclusive range: `--page 10-13`
+  - Comma-separated mix: `--page 2,5-7,12` (deduplicated in order)
+  - When rendering multiple pages, numbered filenames are derived from `-o` (e.g. `/tmp/wb2-page-p10.png`, `/tmp/wb2-page-p11.png`, ...) and each absolute path is printed on its own line to stdout.
 
 ### 4. Print or install this skill
 
@@ -69,7 +73,7 @@ wb2 skill [--install]
    ```bash
    wb2 context
    ```
-   Then run the printed `wb2 render ...` command, inspect any synced notebook PDF directly with `read_file` on its printed `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` path (using the printed last 5 PDF pages for context), or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`.
+   Then run the printed `wb2 render ...` command (or a range like `wb2 render --page 10-13` or `--page 2,5-7`), inspect any synced notebook PDF directly with `read_file` on its printed `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` path (using the printed last 5 PDF pages for context), or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`.
 2. If the user asks about "my whiteboard" or "current page", render directly:
    ```bash
    wb2 render -o /tmp/wb2-page.png

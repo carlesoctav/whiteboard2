@@ -36,7 +36,7 @@ private val USAGE = """
 Usage:
   wb2 ls [--source android|local]
   wb2 context [--source android|local]
-  wb2 render [--source android|local] [--notebook <name|id>] [--section <name|id>] [--page <1-based>] [--theme dark|light] [-o <path.png>]
+  wb2 render [--source android|local] [--notebook <name|id>] [--section <name|id>] [--page <N|start-end|a,b-c>] [--theme dark|light] [-o <path.png>]
   wb2 skill [--install]
 """.trimIndent()
 
@@ -195,6 +195,9 @@ private fun runContext(args: List<String>) {
         } else {
             for (f in qalcFiles) println("  ${f.absolutePath}")
         }
+
+        println("tips:")
+        println("  multi-page: wb2 render --page 10-13  (or --page 2,5-7,12)")
     } finally {
         store.device?.close()
         store.local.close()
@@ -235,7 +238,7 @@ private fun runRender(args: List<String>) {
     var sourceOpt: String? = null
     var notebookOpt: String? = null
     var sectionOpt: String? = null
-    var pageOpt: Int? = null
+    var pageSpec: String? = null
     var themeOpt = "dark"
     var outPath = DEFAULT_OUTPUT
 
@@ -246,11 +249,7 @@ private fun runRender(args: List<String>) {
             "--source" -> { sourceOpt = requireArg(args, ++i, "--source"); i++ }
             "--notebook" -> { notebookOpt = requireArg(args, ++i, "--notebook"); i++ }
             "--section" -> { sectionOpt = requireArg(args, ++i, "--section"); i++ }
-            "--page" -> {
-                val raw = requireArg(args, ++i, "--page")
-                pageOpt = raw.toIntOrNull() ?: die("Invalid --page: $raw")
-                i++
-            }
+            "--page" -> { pageSpec = requireArg(args, ++i, "--page"); i++ }
             "--theme" -> { themeOpt = requireArg(args, ++i, "--theme"); i++ }
             "-o", "--output" -> { outPath = requireArg(args, ++i, a); i++ }
             else -> die("Unknown option: $a\n\n$USAGE")
@@ -293,22 +292,54 @@ private fun runRender(args: List<String>) {
         }
 
         val doc = db.document(section.id)
-        val pageIndex = if (pageOpt != null) {
-            if (pageOpt !in 1..doc.pages.size) die("Page $pageOpt out of range (1..${doc.pages.size})")
-            pageOpt - 1
+        val pages = if (pageSpec != null) {
+            parsePageSpec(pageSpec, doc.pages.size)
         } else {
-            doc.activePage
+            listOf(doc.activePage + 1)
         }
-
-        val image = renderPage(doc.pages[pageIndex], doc.canvasHeight, ext)
-        val outFile = File(outPath)
-        outFile.parentFile?.mkdirs()
-        ImageIO.write(image, "png", outFile)
-        println(outFile.absolutePath)
+        val multi = pages.size > 1
+        for (p in pages) {
+            val image = renderPage(doc.pages[p - 1], doc.canvasHeight, ext)
+            val outFile = pageOutFile(outPath, p, multi)
+            outFile.parentFile?.mkdirs()
+            ImageIO.write(image, "png", outFile)
+            println(outFile.absolutePath)
+        }
     } finally {
         store.device?.close()
         store.local.close()
     }
+}
+
+internal fun parsePageSpec(spec: String, maxPage: Int): List<Int> {
+    val result = LinkedHashSet<Int>()
+    for (part in spec.split(",")) {
+        val token = part.trim()
+        if (token.isEmpty()) die("Invalid --page: $spec")
+        val dash = token.indexOf('-')
+        if (dash >= 0) {
+            val start = token.substring(0, dash).toIntOrNull() ?: die("Invalid --page range: $token")
+            val end = token.substring(dash + 1).toIntOrNull() ?: die("Invalid --page range: $token")
+            if (start < 1 || end < start || end > maxPage) {
+                die("Page range $start-$end out of range (1..$maxPage)")
+            }
+            for (p in start..end) result.add(p)
+        } else {
+            val p = token.toIntOrNull() ?: die("Invalid --page: $token")
+            if (p !in 1..maxPage) die("Page $p out of range (1..$maxPage)")
+            result.add(p)
+        }
+    }
+    return result.toList()
+}
+
+private fun pageOutFile(outPath: String, pageNum: Int, multi: Boolean): File {
+    if (!multi) return File(outPath)
+    val f = File(outPath)
+    val ext = f.extension
+    val stem = f.nameWithoutExtension
+    val name = if (ext.isNotEmpty()) "$stem-p$pageNum.$ext" else "$stem-p$pageNum"
+    return if (f.parentFile != null) File(f.parentFile, name) else File(name)
 }
 
 private fun renderPage(page: WbPage, canvasHeight: Float, ext: WhiteboardExtendedColors): BufferedImage {
