@@ -35,13 +35,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
-import java.io.FileInputStream
-import java.security.MessageDigest
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 
 data class SectionKey(val notebookId: String, val sectionId: String)
 
@@ -96,6 +98,15 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     private val _qalcErrors = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val qalcErrors: SharedFlow<String> = _qalcErrors.asSharedFlow()
+
+    private val _pdfTransferToasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val pdfTransferToasts: SharedFlow<String> = _pdfTransferToasts.asSharedFlow()
+
+    private val pdfHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
 
     private val docVersionCounter = AtomicLong(0L)
     private val snapshotRevCounter = AtomicLong(0L)
@@ -379,12 +390,15 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         syncClient.send(SyncMessage.EraseStrokes(section, pageIndex, strokeIds))
     }
 
-    fun sendStrokesReplaced(pageIndex: Int, strokes: List<InkStroke>) {
-        if (strokes.isEmpty()) return
+    fun sendImageMovedAcrossPages(fromPageIndex: Int, toPageIndex: Int, image: InkImage) {
         val section = sectionId()
-        val wb = strokes.map { it.toWb() }
-        viewModelScope.launch(dbDispatcher) { store.replaceStrokesAtPageIndex(section, pageIndex, wb) }
-        syncClient.send(SyncMessage.ReplaceStrokes(section, pageIndex, wb.map(SyncStroke::fromWbStroke)))
+        val wb = image.toWb()
+        viewModelScope.launch(dbDispatcher) {
+            store.deletePageImage(section, image.id)
+            store.insertPageImage(section, toPageIndex, wb)
+        }
+        syncClient.send(SyncMessage.DeleteImage(section, fromPageIndex, image.id))
+        syncClient.send(SyncMessage.AddImage(section, toPageIndex, wb))
     }
 
     fun sendImageUpdated(pageIndex: Int, image: InkImage) {
@@ -633,12 +647,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 withContext(dbDispatcher) { store.deleteStrokes(message.sectionId, message.strokeIds) }
                 emitIfActiveSection(message.sectionId, message)
             }
-            is SyncMessage.ReplaceStrokes -> {
-                withContext(dbDispatcher) {
-                    store.replaceStrokesAtPageIndex(message.sectionId, message.pageIndex, message.strokes.map { it.toWbStroke() })
-                }
-                emitIfActiveSection(message.sectionId, message)
-            }
             is SyncMessage.AddPage -> {
                 val manifest = withContext(dbDispatcher) {
                     store.addPage(message.sectionId, message.pageId, message.background, selectNewPage = false)
@@ -707,48 +715,33 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             is SyncMessage.Ping,
             is SyncMessage.Pong,
             is SyncMessage.OpenQalc,
-            is SyncMessage.PdfChunk,
             -> Unit
         }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
-    private fun streamPdfToDesktop(notebookId: String, expectedSha256: String) {
-        val pdfFile = File(File(getApplication<Application>().filesDir, "pdfs"), "$notebookId.pdf")
-        if (!pdfFile.exists()) return
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(pdfFile).use { input ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val read = input.read(buf)
-                if (read <= 0) break
-                digest.update(buf, 0, read)
-            }
-        }
-        val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-        if (actualSha256 != expectedSha256) return
+    private fun pdfFileFor(notebookId: String, sha256: String): File {
+        val pdfsDir = File(getApplication<Application>().filesDir, "pdfs")
+        val bySha = File(pdfsDir, "$sha256.pdf")
+        return if (bySha.isFile) bySha else File(pdfsDir, "$notebookId.pdf")
+    }
 
-        val fileSize = pdfFile.length()
-        val totalChunks = maxOf(1, ((fileSize + PDF_CHUNK_BYTES - 1) / PDF_CHUNK_BYTES).toInt())
-        FileInputStream(pdfFile).use { input ->
-            val buf = ByteArray(PDF_CHUNK_BYTES)
-            for (idx in 0 until totalChunks) {
-                var offset = 0
-                while (offset < PDF_CHUNK_BYTES) {
-                    val read = input.read(buf, offset, PDF_CHUNK_BYTES - offset)
-                    if (read <= 0) break
-                    offset += read
-                }
-                val chunk = if (offset == PDF_CHUNK_BYTES) buf else buf.copyOf(offset)
-                syncClient.send(
-                    SyncMessage.PdfChunk(
-                        pdfSha256 = expectedSha256,
-                        chunkIndex = idx,
-                        totalChunks = totalChunks,
-                        dataBase64 = Base64.encode(chunk),
-                    ),
+    private fun streamPdfToDesktop(notebookId: String, expectedSha256: String) {
+        val pdfFile = pdfFileFor(notebookId, expectedSha256)
+        if (!pdfFile.isFile) return
+        val baseUrl = syncClient.currentHttpBaseUrl() ?: return
+        _pdfTransferToasts.tryEmit("Syncing PDF to Desktop...")
+        val request = Request.Builder()
+            .url("$baseUrl/pdf/$expectedSha256")
+            .put(pdfFile.asRequestBody("application/pdf".toMediaType()))
+            .build()
+        try {
+            pdfHttpClient.newCall(request).execute().use { response ->
+                _pdfTransferToasts.tryEmit(
+                    if (response.isSuccessful) "PDF synced to Desktop" else "PDF sync failed",
                 )
             }
+        } catch (_: IOException) {
+            _pdfTransferToasts.tryEmit("PDF sync failed")
         }
     }
 
@@ -779,6 +772,5 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private companion object {
         const val PREFS_NAME = "whiteboard2_app_prefs"
         const val KEY_IS_DARK = "is_dark"
-        const val PDF_CHUNK_BYTES = 256 * 1024
     }
 }

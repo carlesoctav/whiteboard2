@@ -3,6 +3,7 @@ package com.whiteboard2.desktop.sync
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import com.whiteboard2.sync.DEFAULT_PDF_HTTP_PORT
 import com.whiteboard2.sync.DEFAULT_SYNC_PORT
 import com.whiteboard2.sync.ProtocolJson
 import com.whiteboard2.sync.SyncConnectionState
@@ -81,12 +82,13 @@ fun qrMatrix(text: String): List<BooleanArray> {
     return List(m.height) { y -> BooleanArray(m.width) { x -> m[x, y] } }
 }
 
-/** Runs `adb reverse tcp:9876 tcp:9876` on the first attached device and returns its output. */
+/** Runs `adb reverse` for WS (:9876) and PDF HTTP (:9877) on the first attached device. */
 fun runAdbReverse(): String {
     val serial = exec("adb", "devices").lines().drop(1)
         .map { it.split("\t") }.firstOrNull { it.size == 2 && it[1] == "device" }?.get(0)
         ?: return "No USB device attached (adb devices is empty)"
     exec("adb", "-s", serial, "reverse", "tcp:$DEFAULT_SYNC_PORT", "tcp:$DEFAULT_SYNC_PORT")
+    exec("adb", "-s", serial, "reverse", "tcp:$DEFAULT_PDF_HTTP_PORT", "tcp:$DEFAULT_PDF_HTTP_PORT")
     return "adb reverse active for $serial: connect tablet to ws://127.0.0.1:$DEFAULT_SYNC_PORT"
 }
 

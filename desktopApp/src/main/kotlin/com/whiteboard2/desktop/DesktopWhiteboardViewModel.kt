@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.WorkspaceDb
 import com.whiteboard2.desktop.sync.DesktopSyncServer
+import com.whiteboard2.desktop.sync.PdfHttpServer
 import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.desktop.sync.lanSyncUrls
 import com.whiteboard2.desktop.sync.qrMatrix
@@ -27,11 +28,8 @@ import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.sync.SyncPoint
 import com.whiteboard2.sync.SyncStroke
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import javax.swing.SwingUtilities
 import kotlin.concurrent.thread
-import kotlin.io.encoding.Base64
 
 /** A tablet stroke that is still being drawn (StrokeBegin/StrokePoints, not yet StrokeEnd). */
 data class RemoteStroke(
@@ -51,15 +49,7 @@ private class PageHistory {
     val redo = ArrayDeque<Edit>()
 }
 
-private class PdfTransfer(
-    val tempFile: File,
-    val totalChunks: Int,
-    val receivedChunks: HashMap<Int, ByteArray> = HashMap(),
-)
-
-class DesktopWhiteboardViewModel(
-    private val onEvictStrokes: (Collection<String>) -> Unit = {},
-) {
+class DesktopWhiteboardViewModel {
     val store = DesktopWhiteboardStore()
 
     var manifest by mutableStateOf(NotebookManifest())
@@ -85,9 +75,15 @@ class DesktopWhiteboardViewModel(
         private set
     var qalcError by mutableStateOf<String?>(null)
         private set
+    var pdfSyncStatus by mutableStateOf<String?>(null)
+        private set
 
     fun dismissQalcError() {
         qalcError = null
+    }
+
+    fun dismissPdfSyncStatus() {
+        pdfSyncStatus = null
     }
 
     val lanUrls = lanSyncUrls()
@@ -97,7 +93,6 @@ class DesktopWhiteboardViewModel(
     private var historyTick by mutableIntStateOf(0)
 
     private val pdfsDir = File(System.getProperty("user.home"), ".local/share/whiteboard2/pdfs")
-    private val pdfTransfers = HashMap<String, PdfTransfer>()
     private val inFlightPdfRequests = HashSet<String>()
 
     private val server = DesktopSyncServer(
@@ -108,7 +103,27 @@ class DesktopWhiteboardViewModel(
             }
         },
         onSyncMessage = { msg -> SwingUtilities.invokeLater { onRemoteMessage(msg) } },
-        onState = { st -> SwingUtilities.invokeLater { syncState = st } },
+        onState = { st ->
+            SwingUtilities.invokeLater {
+                syncState = st
+                if (st is SyncConnectionState.Disconnected) {
+                    inFlightPdfRequests.clear()
+                }
+            }
+        },
+    )
+
+    private val pdfHttpServer = PdfHttpServer(
+        pdfsDir = pdfsDir,
+        onPdfTransferStarted = {
+            SwingUtilities.invokeLater { pdfSyncStatus = "Syncing PDF..." }
+        },
+        onPdfReceived = { sha256 ->
+            SwingUtilities.invokeLater {
+                inFlightPdfRequests.remove(sha256)
+                pdfSyncStatus = "PDF synced"
+            }
+        },
     )
 
     val activeNotebookId get() = manifest.activeNotebookId
@@ -127,11 +142,13 @@ class DesktopWhiteboardViewModel(
 
     init {
         server.start()
+        pdfHttpServer.start()
         store.device?.let { deviceLabel = store.deviceLabel }
         reload()
     }
 
     fun shutdown() {
+        pdfHttpServer.stop()
         server.stop(200)
     }
 
@@ -235,19 +252,6 @@ class DesktopWhiteboardViewModel(
     private fun applyEraseStrokes(source: NotebookSource, sectionId: String, pageIndex: Int, ids: Set<String>) {
         db(source).deleteStrokes(sectionId, ids)
         if (viewing(source, sectionId)) updatePage(pageIndex) { p -> p.copy(strokes = p.strokes.filter { it.id !in ids }) }
-    }
-
-    private fun applyReplaceStrokes(source: NotebookSource, sectionId: String, pageIndex: Int, strokes: List<WbStroke>) {
-        if (strokes.isEmpty()) return
-        val db = db(source)
-        db.replaceStrokes(sectionId, db.pageId(sectionId, pageIndex), strokes)
-        val byId = strokes.associateBy { it.id }
-        onEvictStrokes(byId.keys)
-        if (viewing(source, sectionId)) {
-            updatePage(pageIndex) { p ->
-                p.copy(strokes = p.strokes.map { s -> byId[s.id] ?: s })
-            }
-        }
     }
 
     private fun applyAddPage(source: NotebookSource, sectionId: String, pageId: String, background: WbPaperTemplate) {
@@ -438,8 +442,6 @@ class DesktopWhiteboardViewModel(
         deviceLabel = deviceName
         store.activeSource = NotebookSource.ANDROID
         reload()
-        pdfTransfers.values.forEach { it.tempFile.delete() }
-        pdfTransfers.clear()
         inFlightPdfRequests.clear()
         requestMissingPdfs()
     }
@@ -455,33 +457,6 @@ class DesktopWhiteboardViewModel(
                 inFlightPdfRequests.add(sha)
                 server.broadcast(SyncMessage.RequestPdf(nb.id, sha))
             }
-        }
-    }
-
-    private fun onPdfChunk(msg: SyncMessage.PdfChunk) {
-        pdfsDir.mkdirs()
-        val transfer = pdfTransfers.getOrPut(msg.pdfSha256) {
-            PdfTransfer(
-                tempFile = File(pdfsDir, "${msg.pdfSha256}.pdf.tmp"),
-                totalChunks = msg.totalChunks,
-            )
-        }
-        transfer.receivedChunks[msg.chunkIndex] = Base64.decode(msg.dataBase64)
-        if (transfer.receivedChunks.size == transfer.totalChunks) {
-            pdfTransfers.remove(msg.pdfSha256)
-            inFlightPdfRequests.remove(msg.pdfSha256)
-            val target = File(pdfsDir, "${msg.pdfSha256}.pdf")
-            transfer.tempFile.outputStream().buffered().use { out ->
-                for (i in 0 until transfer.totalChunks) {
-                    out.write(transfer.receivedChunks[i]!!)
-                }
-            }
-            Files.move(
-                transfer.tempFile.toPath(),
-                target.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING,
-            )
         }
     }
 
@@ -505,7 +480,6 @@ class DesktopWhiteboardViewModel(
                 remoteStrokes = remoteStrokes.filterKeys { it !in msg.strokes.map(SyncStroke::id) }
             }
             is SyncMessage.EraseStrokes -> applyEraseStrokes(src, msg.sectionId, msg.pageIndex, msg.strokeIds.toSet())
-            is SyncMessage.ReplaceStrokes -> applyReplaceStrokes(src, msg.sectionId, msg.pageIndex, msg.strokes.map(SyncStroke::toWbStroke))
             is SyncMessage.AddPage -> applyAddPage(src, msg.sectionId, msg.pageId, msg.background)
             is SyncMessage.DeletePage -> applyDeletePage(src, msg.sectionId, msg.pageIndex)
             is SyncMessage.SelectPage -> applySelectPage(src, msg.sectionId, msg.pageIndex)
@@ -532,7 +506,6 @@ class DesktopWhiteboardViewModel(
                 if (activeSource == src) manifest = store.device!!.manifest()
                 requestMissingPdfs()
             }
-            is SyncMessage.PdfChunk -> onPdfChunk(msg)
             is SyncMessage.SetTheme -> isDark = msg.theme == "dark"
             is SyncMessage.OpenQalc -> {
                 val notebooks = (store.device?.manifest() ?: manifest).notebooks

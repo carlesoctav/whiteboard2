@@ -48,7 +48,6 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Remove
-import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UnfoldMore
@@ -225,17 +224,6 @@ fun CanvasToolbar(
                     Icon(
                         imageVector = Icons.Rounded.AutoFixOff,
                         contentDescription = "Eraser",
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                FilledIconToggleButton(
-                    checked = activeTool == WbTool.LASSO,
-                    onCheckedChange = { onSelectTool(WbTool.LASSO) },
-                    colors = toolToggleColors,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.SelectAll,
-                        contentDescription = "Lasso",
                         modifier = Modifier.size(20.dp),
                     )
                 }

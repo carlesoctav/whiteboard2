@@ -137,30 +137,6 @@ private fun scaleStrokeInputBatch(
     return scaled
 }
 
-internal fun translateStrokeInputBatch(
-    inputs: StrokeInputBatch,
-    dx: Float,
-    dy: Float,
-): StrokeInputBatch {
-    val moved = MutableStrokeInputBatch()
-    val scratch = StrokeInput()
-    val hasUnitLength = inputs.hasStrokeUnitLength()
-    for (i in 0 until inputs.size) {
-        inputs.populate(i, scratch)
-        moved.add(
-            type = scratch.toolType,
-            x = scratch.x + dx,
-            y = scratch.y + dy,
-            elapsedTimeMillis = scratch.elapsedTimeMillis,
-            strokeUnitLengthCm = if (hasUnitLength) scratch.strokeUnitLengthCm else StrokeInput.NO_STROKE_UNIT_LENGTH,
-            pressure = if (scratch.hasPressure) scratch.pressure else StrokeInput.NO_PRESSURE,
-            tiltRadians = if (scratch.hasTilt) scratch.tiltRadians else StrokeInput.NO_TILT,
-            orientationRadians = if (scratch.hasOrientation) scratch.orientationRadians else StrokeInput.NO_ORIENTATION,
-        )
-    }
-    return moved
-}
-
 internal fun buildInkStroke(
     inkStroke: InkStroke,
     isLightSurface: Boolean,

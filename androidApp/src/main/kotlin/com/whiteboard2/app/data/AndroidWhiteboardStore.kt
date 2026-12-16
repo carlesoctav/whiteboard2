@@ -342,45 +342,6 @@ class AndroidWhiteboardStore(context: Context) {
             }
         }
 
-    fun replaceStrokesAtPageIndex(sectionId: String, pageIndex: Int, strokes: List<WbStroke>) =
-        synchronized(dbLock) {
-            if (strokes.isEmpty()) return@synchronized
-            val db = readyDb()
-            db.transaction {
-                val pageId = pageIdAt(db, sectionId, pageIndex)
-                var nextZ = -1
-                for (stroke in strokes) {
-                    val payload = WhiteboardSchema.strokeToDbPayload(stroke)
-                    val values = ContentValues().apply {
-                        put("tool", WhiteboardSchema.wbToolToDb(stroke.tool))
-                        put("color", stroke.color)
-                        put("size", stroke.size)
-                        put("inputs_blob", payload.inputsBlob)
-                        put("shape_points_json", payload.shapePointsJson)
-                    }
-                    val updated = db.update(
-                        "strokes",
-                        values,
-                        "source = ? AND section_id = ? AND id = ?",
-                        arrayOf(LOCAL, sectionId, stroke.id),
-                    )
-                    if (updated == 0) {
-                        if (nextZ < 0) {
-                            nextZ = db.rawQuery(
-                                "SELECT COALESCE(MAX(z_order), -1) + 1 FROM strokes WHERE source = ? AND section_id = ? AND page_id = ?",
-                                arrayOf(LOCAL, sectionId, pageId),
-                            ).use { c ->
-                                c.moveToFirst()
-                                c.getInt(0)
-                            }
-                        }
-                        insertStrokeRow(db, sectionId, pageId, nextZ++, stroke)
-                    }
-                }
-                touchSection(db, sectionId, System.currentTimeMillis())
-            }
-        }
-
     @OptIn(ExperimentalEncodingApi::class)
     fun insertPageImage(sectionId: String, pageIndex: Int, image: WbImage) = synchronized(dbLock) {
         val db = readyDb()

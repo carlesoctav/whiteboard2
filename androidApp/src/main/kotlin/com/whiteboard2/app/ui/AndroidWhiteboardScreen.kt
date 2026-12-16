@@ -146,6 +146,12 @@ fun AndroidWhiteboardScreen(
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.pdfTransferToasts.collect { msg ->
+            showPageToast(msg, durationMs = 2000L)
+        }
+    }
+
     fun applyTool(tool: InkTool) {
         if (tool != InkTool.ERASER) {
             previousNonEraserTool = tool
@@ -259,16 +265,6 @@ fun AndroidWhiteboardScreen(
                         viewModel.requestActiveSectionResync()
                     } else {
                         canvas.applyRemoteErase(msg.pageIndex, msg.strokeIds)
-                    }
-                }
-                is SyncMessage.ReplaceStrokes -> {
-                    if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
-                    } else {
-                        canvas.applyRemoteReplaceStrokes(
-                            pageIndex = msg.pageIndex,
-                            strokes = msg.strokes.map { it.toWbStroke().toInk() },
-                        )
                     }
                 }
                 is SyncMessage.AddPage -> {
@@ -533,8 +529,8 @@ fun AndroidWhiteboardScreen(
                     onImageDeleted = { pageIdx, imageId ->
                         viewModel.sendImageDeleted(pageIdx, imageId)
                     }
-                    onStrokesReplaced = { pageIdx, strokes ->
-                        viewModel.sendStrokesReplaced(pageIdx, strokes)
+                    onImageMovedAcrossPages = { fromIdx, toIdx, image ->
+                        viewModel.sendImageMovedAcrossPages(fromIdx, toIdx, image)
                     }
 
                     canvasViewRef = this

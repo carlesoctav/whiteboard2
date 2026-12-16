@@ -144,7 +144,6 @@ object WhiteboardSchema {
         WbTool.PEN -> "pen"
         WbTool.HIGHLIGHTER -> "highlighter"
         WbTool.ERASER -> "eraser"
-        WbTool.LASSO -> "lasso"
         WbTool.LINE -> "line"
         WbTool.ARROW -> "arrow"
         WbTool.RECT -> "rect"
@@ -155,7 +154,6 @@ object WhiteboardSchema {
         "pen" -> WbTool.PEN
         "highlighter" -> WbTool.HIGHLIGHTER
         "eraser" -> WbTool.ERASER
-        "lasso" -> WbTool.LASSO
         "line" -> WbTool.LINE
         "arrow" -> WbTool.ARROW
         "rect" -> WbTool.RECT

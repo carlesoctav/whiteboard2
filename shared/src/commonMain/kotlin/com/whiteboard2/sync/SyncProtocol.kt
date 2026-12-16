@@ -24,6 +24,7 @@ import kotlinx.serialization.json.JsonClassDiscriminator
  */
 const val WHITEBOARD_PROTOCOL_VERSION = 4
 const val DEFAULT_SYNC_PORT = 9876
+const val DEFAULT_PDF_HTTP_PORT = 9877
 const val DEFAULT_USB_SYNC_URL = "ws://127.0.0.1:$DEFAULT_SYNC_PORT"
 
 val ProtocolJson: Json = Json {
@@ -302,16 +303,6 @@ sealed interface SyncMessage {
     ) : SyncMessage
 
     @Serializable
-    @SerialName("replace_strokes")
-    data class ReplaceStrokes(
-        @SerialName("section_id")
-        val sectionId: String,
-        @SerialName("page_index")
-        val pageIndex: Int,
-        val strokes: List<SyncStroke>,
-    ) : SyncMessage
-
-    @Serializable
     @SerialName("add_page")
     data class AddPage(
         @SerialName("section_id")
@@ -443,19 +434,6 @@ sealed interface SyncMessage {
         val notebookId: String,
         @SerialName("pdf_sha256")
         val pdfSha256: String,
-    ) : SyncMessage
-
-    @Serializable
-    @SerialName("pdf_chunk")
-    data class PdfChunk(
-        @SerialName("pdf_sha256")
-        val pdfSha256: String,
-        @SerialName("chunk_index")
-        val chunkIndex: Int,
-        @SerialName("total_chunks")
-        val totalChunks: Int,
-        @SerialName("data_base64")
-        val dataBase64: String,
     ) : SyncMessage
 }
 

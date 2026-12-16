@@ -12,7 +12,6 @@ import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PointF
 import android.graphics.RectF
 import android.os.Build
 import android.util.AttributeSet
@@ -29,7 +28,6 @@ import androidx.ink.geometry.MutableParallelogram
 import androidx.ink.geometry.MutableSegment
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
-import androidx.ink.strokes.StrokeInput
 import androidx.input.motionprediction.MotionEventPredictor
 import java.util.UUID
 import kotlin.math.PI
@@ -62,16 +60,16 @@ class InkCanvasView @JvmOverloads constructor(
         private const val MAX_LOCAL_HISTORY = 50
 
         private const val MIN_IMAGE_WIDTH = 60f
-        private const val SELECTION_PADDING = 8f
         private const val DELETE_BADGE_RADIUS = 15f
         private const val DELETE_BADGE_HIT_RADIUS = 24f
         private const val RESIZE_HANDLE_RADIUS = 12f
         private const val RESIZE_HANDLE_HIT_RADIUS = 24f
-        private const val LASSO_TAP_SLOP = 10f
-        private const val LASSO_MIN_POINT_DIST = 4f
-        private const val LASSO_ACCENT_COLOR = 0xFF3B82F6.toInt()
-        private const val LASSO_FILL_COLOR = 0x1A3B82F6
+        private const val SELECTION_ACCENT_COLOR = 0xFF3B82F6.toInt()
         private const val DELETE_BADGE_COLOR = 0xFFEF4444.toInt()
+        private const val EDGE_HOLD_ZONE_LOGICAL = 48f
+        private const val EDGE_HOLD_DURATION_MS = 650L
+        private const val EDGE_GLOW_OUTER_COLOR = 0x443B82F6
+        private const val EDGE_GLOW_INNER_COLOR = 0xBB3B82F6.toInt()
 
         private const val FINGER_SWIPE_TOUCH_SLOP_DP = 24f
         private const val FINGER_SWIPE_PREVIEW_MIN_DP = 16f
@@ -131,7 +129,7 @@ class InkCanvasView @JvmOverloads constructor(
             }
             for (i in 0 until strokeCount) {
                 val stroke = page.strokes[i]
-                if (stroke.tool == InkTool.ERASER || stroke.tool == InkTool.LASSO) continue
+                if (stroke.tool == InkTool.ERASER) continue
                 if (isFreehandInkTool(stroke.tool)) {
                     val inkStroke = buildInkStroke(
                         inkStroke = stroke,
@@ -185,7 +183,7 @@ class InkCanvasView @JvmOverloads constructor(
             var inLogicalMatrix = false
             for (i in 0 until strokeCount) {
                 val stroke = page.strokes[i]
-                if (stroke.tool == InkTool.ERASER || stroke.tool == InkTool.LASSO) continue
+                if (stroke.tool == InkTool.ERASER) continue
                 val inkStroke = decodedFreehand[i]
                 if (inkStroke != null) {
                     if (!inLogicalMatrix) {
@@ -361,7 +359,7 @@ class InkCanvasView @JvmOverloads constructor(
                     val bottom = max(sy, ey)
                     canvas.drawOval(left, top, max(right, left + 1f), max(bottom, top + 1f), paints.strokePaint)
                 }
-                InkTool.PEN, InkTool.HIGHLIGHTER, InkTool.ERASER, InkTool.LASSO -> Unit
+                InkTool.PEN, InkTool.HIGHLIGHTER, InkTool.ERASER -> Unit
             }
         }
     }
@@ -371,15 +369,6 @@ class InkCanvasView @JvmOverloads constructor(
     // -----------------------------------------------------------------------
 
     var activeTool: InkTool = InkTool.PEN
-        set(value) {
-            if (field != value) {
-                field = value
-                if (value != InkTool.LASSO && hasSelection()) {
-                    clearSelection()
-                    dryInkView.invalidate()
-                }
-            }
-        }
     var activeSwatchIndex: Int = 0
     var activeColorHex: String? = null
     var activeSize: Float = INK_SIZES[0].size // S = 3.0f
@@ -434,7 +423,7 @@ class InkCanvasView @JvmOverloads constructor(
     var onPaperTemplateChanged: ((pageIndex: Int, background: PaperTemplate) -> Unit)? = null
     var onImageUpdated: ((pageIndex: Int, image: InkImage) -> Unit)? = null
     var onImageDeleted: ((pageIndex: Int, imageId: String) -> Unit)? = null
-    var onStrokesReplaced: ((pageIndex: Int, strokes: List<InkStroke>) -> Unit)? = null
+    var onImageMovedAcrossPages: ((fromPageIndex: Int, toPageIndex: Int, image: InkImage) -> Unit)? = null
 
     // -----------------------------------------------------------------------
     // Internal Stroke, Page & Renderer State
@@ -518,11 +507,10 @@ class InkCanvasView @JvmOverloads constructor(
         data class Removed(val strokes: List<CanvasStroke>) : LocalUndoDelta
     }
 
-    private enum class LassoGestureMode {
+    private enum class ImageGestureMode {
         NONE,
-        DRAWING_LASSO,
-        DRAGGING_SELECTION,
-        RESIZING_IMAGE,
+        DRAGGING,
+        RESIZING,
     }
 
     private class RenderPaintSet {
@@ -549,17 +537,13 @@ class InkCanvasView @JvmOverloads constructor(
             strokeWidth = 2.5f
         }
         val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val lassoStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val selectionStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            color = LASSO_ACCENT_COLOR
+            color = SELECTION_ACCENT_COLOR
             strokeWidth = 2.5f
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
-        }
-        val lassoFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = LASSO_FILL_COLOR
         }
         val badgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -570,7 +554,6 @@ class InkCanvasView @JvmOverloads constructor(
         }
         val reusableImageRect = RectF()
         val reusableSelectionRect = RectF()
-        val reusableLassoPath = Path()
         val reusableHeadPath = Path()
         val reusableStrokePath = Path()
     }
@@ -586,12 +569,6 @@ class InkCanvasView @JvmOverloads constructor(
 
             canvas.drawBitmap(ensureBackgroundBitmap(w, h, page.background), 0f, 0f, null)
 
-            val hasDragOffset = dragOffsetX != 0f || dragOffsetY != 0f
-            if (hasDragOffset) {
-                dragLogicalToViewMatrix.setScale(scale, scale)
-                dragLogicalToViewMatrix.postTranslate(dragOffsetX * scale, dragOffsetY * scale)
-            }
-
             for (i in 0 until page.images.size) {
                 val img = page.images[i]
                 val bmp = getOrDecodeImageBitmap(img) ?: continue
@@ -599,14 +576,14 @@ class InkCanvasView @JvmOverloads constructor(
                 val drawY: Float
                 val drawW: Float
                 val drawH: Float
-                if (img.id == resizingImageId) {
+                if (img.id == selectedImageId && imageGestureMode == ImageGestureMode.RESIZING) {
                     drawX = img.x
                     drawY = img.y
                     drawW = resizeCurWidth
                     drawH = resizeCurHeight
-                } else if (hasDragOffset && img.id in selectedImageIds) {
-                    drawX = img.x + dragOffsetX
-                    drawY = img.y + dragOffsetY
+                } else if (img.id == selectedImageId && imageGestureMode == ImageGestureMode.DRAGGING) {
+                    drawX = img.x + imageDragOffsetX
+                    drawY = img.y + imageDragOffsetY
                     drawW = img.width
                     drawH = img.height
                 } else {
@@ -627,36 +604,20 @@ class InkCanvasView @JvmOverloads constructor(
             var inLogicalMatrix = false
             for (i in 0 until page.strokes.size) {
                 val item = page.strokes[i]
-                val isDragged = hasDragOffset && item.id in selectedStrokeIds
                 val inkStroke = item.inkStroke
                 if (inkStroke != null) {
-                    if (isDragged) {
-                        if (inLogicalMatrix) {
-                            canvas.restore()
-                            inLogicalMatrix = false
-                        }
+                    if (!inLogicalMatrix) {
                         canvas.save()
-                        canvas.concat(dragLogicalToViewMatrix)
-                        dryStrokeRenderer.draw(canvas, inkStroke, dragLogicalToViewMatrix)
-                        canvas.restore()
-                    } else {
-                        if (!inLogicalMatrix) {
-                            canvas.save()
-                            canvas.concat(logicalToViewMatrix)
-                            inLogicalMatrix = true
-                        }
-                        dryStrokeRenderer.draw(canvas, inkStroke, logicalToViewMatrix)
+                        canvas.concat(logicalToViewMatrix)
+                        inLogicalMatrix = true
                     }
+                    dryStrokeRenderer.draw(canvas, inkStroke, logicalToViewMatrix)
                 } else {
                     if (inLogicalMatrix) {
                         canvas.restore()
                         inLogicalMatrix = false
                     }
                     val argb = resolveStrokeColorArgb(item.color, isLightTheme, defaultInkColor)
-                    if (isDragged) {
-                        canvas.save()
-                        canvas.translate(dragOffsetX * scale, dragOffsetY * scale)
-                    }
                     drawShapePrimitives(
                         canvas = canvas,
                         scale = scale,
@@ -666,9 +627,6 @@ class InkCanvasView @JvmOverloads constructor(
                         pts = item.shapePoints.orEmpty(),
                         paints = uiPaints,
                     )
-                    if (isDragged) {
-                        canvas.restore()
-                    }
                 }
             }
             if (inLogicalMatrix) {
@@ -707,7 +665,7 @@ class InkCanvasView @JvmOverloads constructor(
                 )
             }
 
-            drawLassoOverlay(canvas, scale)
+            drawImageSelectionOverlay(canvas, scale, w.toFloat(), h.toFloat())
         }
     }
 
@@ -728,7 +686,6 @@ class InkCanvasView @JvmOverloads constructor(
     // Logical (860f sheet) <-> View (pixels) transforms
     private val identityMatrix = Matrix()
     private val logicalToViewMatrix = Matrix()
-    private val dragLogicalToViewMatrix = Matrix()
     private val viewToLogicalMatrix = Matrix()
     private var viewScale: Float = 1f
 
@@ -769,21 +726,22 @@ class InkCanvasView @JvmOverloads constructor(
     private var eraserPageId: String = "page-1"
     private val erasedInGesture: MutableList<CanvasStroke> = mutableListOf()
 
-    // Lasso & image selection/manipulation state (logical 860f coordinates)
-    private var selectedStrokeIds: Set<String> = emptySet()
-    private var selectedImageIds: Set<String> = emptySet()
-    private val lassoPolygon: MutableList<PointF> = mutableListOf()
-    private var selectionBounds: RectF? = null
-    private var dragOffsetX: Float = 0f
-    private var dragOffsetY: Float = 0f
-    private var resizingImageId: String? = null
-    private var lassoMode: LassoGestureMode = LassoGestureMode.NONE
-    private var lassoStartLogicalX: Float = 0f
-    private var lassoStartLogicalY: Float = 0f
+    // Direct finger image selection, manipulation & cross-page edge drag (logical 860f coordinates)
+    private var selectedImageId: String? = null
+    private var imagePointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var imageGestureMode: ImageGestureMode = ImageGestureMode.NONE
+    private var imageGestureStartLogicalX: Float = 0f
+    private var imageGestureStartLogicalY: Float = 0f
+    private var imageLastLogicalX: Float = 0f
+    private var imageLastLogicalY: Float = 0f
+    private var imageDragOffsetX: Float = 0f
+    private var imageDragOffsetY: Float = 0f
     private var resizeOrigWidth: Float = 0f
     private var resizeOrigHeight: Float = 0f
     private var resizeCurWidth: Float = 0f
     private var resizeCurHeight: Float = 0f
+    private var edgeHoldSide: Int = 0
+    private var edgeHoldRunnable: Runnable? = null
 
     // Stylus button rising-edge & palm-rejection hover/cooldown tracking
     private var lastStylusButtonState: Int = 0
@@ -897,6 +855,7 @@ class InkCanvasView @JvmOverloads constructor(
         if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
             cancelActiveGesture(event = null)
         }
+        cancelImageGesture()
         inProgressStrokesView.cancelUnfinishedStrokes()
         val staleFinished = inProgressStrokesView.getFinishedStrokes()
         if (staleFinished.isNotEmpty()) {
@@ -921,6 +880,7 @@ class InkCanvasView @JvmOverloads constructor(
             if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
                 cancelActiveGesture(event = null)
             }
+            cancelImageGesture()
             inProgressStrokesView.cancelUnfinishedStrokes()
             resetFingerNav()
             cancelPageSlideAnimation(resetOffset = true)
@@ -934,6 +894,7 @@ class InkCanvasView @JvmOverloads constructor(
             if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
                 cancelActiveGesture(event = null)
             }
+            cancelImageGesture()
             cancelPageSlideAnimation(resetOffset = true)
             updateTransformMatrices(w, h)
             dryInkView.invalidate()
@@ -976,7 +937,7 @@ class InkCanvasView @JvmOverloads constructor(
         lastEraserY = Float.NaN
         currentEraserX = Float.NaN
         currentEraserY = Float.NaN
-        clearSelection()
+        clearImageSelection()
 
         localUndoByPage.clear()
         localRedoByPage.clear()
@@ -1000,7 +961,7 @@ class InkCanvasView @JvmOverloads constructor(
                 val loadedStrokes = ArrayList<CanvasStroke>(page.strokes.size)
                 for (j in 0 until page.strokes.size) {
                     val src = page.strokes[j]
-                    if (src.tool == InkTool.ERASER || src.tool == InkTool.LASSO) continue
+                    if (src.tool == InkTool.ERASER) continue
                     if (isFreehandInkTool(src.tool)) {
                         val inkStroke = buildInkStroke(
                             inkStroke = src,
@@ -1202,7 +1163,7 @@ class InkCanvasView @JvmOverloads constructor(
         }
 
         if (changed) {
-            clearSelection()
+            clearImageSelection()
             dryInkView.invalidate()
             val (canUndo, canRedo) = undoRedoPair()
             onUndoRedoStateChanged?.invoke(canUndo, canRedo)
@@ -1235,7 +1196,7 @@ class InkCanvasView @JvmOverloads constructor(
             }
         }
 
-        clearSelection()
+        clearImageSelection()
         dryInkView.invalidate()
         val (canUndo, canRedo) = undoRedoPair()
         onUndoRedoStateChanged?.invoke(canUndo, canRedo)
@@ -1260,7 +1221,7 @@ class InkCanvasView @JvmOverloads constructor(
 
         pushUndoDelta(page, LocalUndoDelta.Removed(page.strokes.toList()))
         page.strokes.clear()
-        clearSelection()
+        clearImageSelection()
         dryInkView.invalidate()
 
         val (canUndo, canRedo) = undoRedoPair()
@@ -1287,7 +1248,9 @@ class InkCanvasView @JvmOverloads constructor(
         return nextTemplate
     }
 
-    fun addPage(toast: String? = null): Int {
+    fun addPage(toast: String? = null): Int = addPageInternal(toast = toast, clearSel = true)
+
+    private fun addPageInternal(toast: String? = null, clearSel: Boolean): Int {
         val nextIndex = pages.size
         val newPage = MutablePage(
             id = "page-${UUID.randomUUID().toString().take(8)}",
@@ -1296,7 +1259,7 @@ class InkCanvasView @JvmOverloads constructor(
         )
         pages.add(newPage)
         activePageIndex = nextIndex
-        clearSelection()
+        if (clearSel) clearImageSelection()
         dryInkView.invalidate()
 
         val (canUndo, canRedo) = undoRedoPair()
@@ -1312,7 +1275,7 @@ class InkCanvasView @JvmOverloads constructor(
         val clamped = index.coerceIn(0, pages.lastIndex)
         if (clamped != activePageIndex) {
             activePageIndex = clamped
-            clearSelection()
+            clearImageSelection()
             dryInkView.invalidate()
             val (canUndo, canRedo) = undoRedoPair()
             onPageChanged?.invoke(activePageIndex, pages.size, toast)
@@ -1339,7 +1302,7 @@ class InkCanvasView @JvmOverloads constructor(
             activePageIndex -= 1
         }
         activePageIndex = activePageIndex.coerceIn(0, pages.lastIndex)
-        clearSelection()
+        clearImageSelection()
         dryInkView.invalidate()
         if (canceledActive) {
             onWritingStateChanged?.invoke(false)
@@ -1365,7 +1328,7 @@ class InkCanvasView @JvmOverloads constructor(
         size: Float,
         point: InkPoint,
     ) {
-        if (pageIndex !in pages.indices || tool == InkTool.ERASER || tool == InkTool.LASSO) return
+        if (pageIndex !in pages.indices || tool == InkTool.ERASER) return
         val page = pages[pageIndex]
         remoteActiveStrokes[strokeId] = RemoteActiveStroke(
             id = strokeId,
@@ -1431,7 +1394,7 @@ class InkCanvasView @JvmOverloads constructor(
         var changed = false
         for (i in 0 until strokes.size) {
             val src = strokes[i]
-            if (src.tool == InkTool.ERASER || src.tool == InkTool.LASSO || !existingIds.add(src.id)) continue
+            if (src.tool == InkTool.ERASER || !existingIds.add(src.id)) continue
             remoteActiveStrokes.remove(src.id)
             if (addRemoteStrokeUnchecked(page, src) != null) {
                 changed = true
@@ -1456,38 +1419,11 @@ class InkCanvasView @JvmOverloads constructor(
             }
         }
         if ((removedFromPage || removedFromWet) && pageIndex == activePageIndex) {
-            if (removedFromPage && selectedStrokeIds.any { it in idSet }) {
-                selectedStrokeIds = selectedStrokeIds - idSet
-                recomputeSelectionBounds()
-            }
             dryInkView.invalidate()
             if (removedFromPage) {
                 val (canUndo, canRedo) = undoRedoPair()
                 onUndoRedoStateChanged?.invoke(canUndo, canRedo)
             }
-        }
-    }
-
-    fun applyRemoteReplaceStrokes(pageIndex: Int, strokes: List<InkStroke>) {
-        if (pageIndex !in pages.indices || strokes.isEmpty()) return
-        val page = pages[pageIndex]
-        val byId = HashMap<String, InkStroke>(strokes.size)
-        for (i in 0 until strokes.size) {
-            val s = strokes[i]
-            if (s.tool != InkTool.ERASER && s.tool != InkTool.LASSO) {
-                byId[s.id] = s
-            }
-        }
-        var changed = false
-        for (i in 0 until page.strokes.size) {
-            val src = byId[page.strokes[i].id] ?: continue
-            val rebuilt = buildCanvasStroke(src) ?: continue
-            page.strokes[i] = rebuilt
-            changed = true
-        }
-        if (changed && pageIndex == activePageIndex) {
-            if (hasSelection()) recomputeSelectionBounds()
-            dryInkView.invalidate()
         }
     }
 
@@ -1512,7 +1448,7 @@ class InkCanvasView @JvmOverloads constructor(
             activePageIndex -= 1
         }
         activePageIndex = activePageIndex.coerceIn(0, pages.lastIndex)
-        clearSelection()
+        clearImageSelection()
         dryInkView.invalidate()
         if (canceledActive) {
             onWritingStateChanged?.invoke(false)
@@ -1526,7 +1462,7 @@ class InkCanvasView @JvmOverloads constructor(
     fun applyRemoteSelectPage(pageIndex: Int) {
         if (pageIndex !in pages.indices || activePageIndex == pageIndex) return
         activePageIndex = pageIndex
-        clearSelection()
+        clearImageSelection()
         dryInkView.invalidate()
         val (canUndo, canRedo) = undoRedoPair()
         onPageChanged?.invoke(activePageIndex, pages.size, null)
@@ -1541,10 +1477,6 @@ class InkCanvasView @JvmOverloads constructor(
         if (!hadStrokes && !hadRemoteWet) return
         page.strokes.clear()
         if (pageIndex == activePageIndex) {
-            if (selectedStrokeIds.isNotEmpty()) {
-                selectedStrokeIds = emptySet()
-                recomputeSelectionBounds()
-            }
             dryInkView.invalidate()
             if (hadStrokes) {
                 val (canUndo, canRedo) = undoRedoPair()
@@ -1574,7 +1506,6 @@ class InkCanvasView @JvmOverloads constructor(
         if (idx < 0) return
         page.images[idx] = page.images[idx].copy(x = x, y = y, width = width, height = height)
         if (pageIndex == activePageIndex) {
-            if (imageId in selectedImageIds) recomputeSelectionBounds()
             dryInkView.invalidate()
         }
     }
@@ -1585,9 +1516,8 @@ class InkCanvasView @JvmOverloads constructor(
         if (page.images.removeAll { it.id == imageId }) {
             imageBitmapCache.remove(imageId)?.recycle()
             if (pageIndex == activePageIndex) {
-                if (imageId in selectedImageIds) {
-                    selectedImageIds = selectedImageIds - imageId
-                    recomputeSelectionBounds()
+                if (imageId == selectedImageId) {
+                    clearImageSelection()
                 }
                 dryInkView.invalidate()
             }
@@ -1639,6 +1569,25 @@ class InkCanvasView @JvmOverloads constructor(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val toolType = event.getToolType(0)
+                val isFinger = toolType == MotionEvent.TOOL_TYPE_FINGER
+                if (isFinger &&
+                    !isFingerNavSuppressed(event, 0) &&
+                    tryBeginImageGesture(event, 0, allowSelectUnselected = true)
+                ) {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    resetFingerNav()
+                    return true
+                }
+                if (!isFinger &&
+                    selectedImageId != null &&
+                    isToolAllowed(toolType) &&
+                    tryBeginImageGesture(event, 0, allowSelectUnselected = false)
+                ) {
+                    lastStylusEventTimeMs = event.eventTime
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    resetFingerNav()
+                    return true
+                }
                 if (!isToolAllowed(toolType)) {
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     resetFingerNav()
@@ -1663,12 +1612,21 @@ class InkCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (imagePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    return true
+                }
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
                     val idx = event.actionIndex
                     val toolType = event.getToolType(idx)
                     if (isToolAllowed(toolType)) {
                         lastStylusEventTimeMs = event.eventTime
                         resetFingerNav()
+                        if (toolType != MotionEvent.TOOL_TYPE_FINGER &&
+                            selectedImageId != null &&
+                            tryBeginImageGesture(event, idx, allowSelectUnselected = false)
+                        ) {
+                            return true
+                        }
                         startActivePointerGesture(event, idx, toolType)
                     } else if (penOnlyMode &&
                         toolType == MotionEvent.TOOL_TYPE_FINGER &&
@@ -1694,6 +1652,10 @@ class InkCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (imagePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    continueImageGesture(event)
+                    return true
+                }
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
                     if (twoFingerTapCandidate) {
                         val fIdx = event.findPointerIndex(fingerPointerId)
@@ -1783,17 +1745,6 @@ class InkCanvasView @JvmOverloads constructor(
                     return true
                 }
 
-                if (gestureTool == InkTool.LASSO) {
-                    val histCount = event.historySize
-                    if (lassoMode == LassoGestureMode.DRAWING_LASSO) {
-                        for (h in 0 until histCount) {
-                            continueLassoGesture(event.getHistoricalX(idx, h), event.getHistoricalY(idx, h))
-                        }
-                    }
-                    continueLassoGesture(event.getX(idx), event.getY(idx))
-                    return true
-                }
-
                 val wetStrokeId = activeInProgressStrokeId
                 if (wetStrokeId != null) {
                     val predicted = motionEventPredictor.predict()
@@ -1864,7 +1815,13 @@ class InkCanvasView @JvmOverloads constructor(
                 val liftedId = event.getPointerId(actionIndex)
                 val isCanceled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     (event.flags and MotionEvent.FLAG_CANCELED) == MotionEvent.FLAG_CANCELED
-                if (liftedId == activePointerId) {
+                if (liftedId == imagePointerId) {
+                    if (isCanceled) {
+                        cancelImageGesture()
+                    } else {
+                        finishImageGesture()
+                    }
+                } else if (liftedId == activePointerId) {
                     lastStylusEventTimeMs = event.eventTime
                     if (isCanceled) {
                         cancelActiveGesture(event)
@@ -1888,7 +1845,13 @@ class InkCanvasView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 val isCanceled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     (event.flags and MotionEvent.FLAG_CANCELED) == MotionEvent.FLAG_CANCELED
-                if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                if (imagePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    if (isCanceled) {
+                        cancelImageGesture()
+                    } else {
+                        finishImageGesture()
+                    }
+                } else if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
                     lastStylusEventTimeMs = event.eventTime
                     if (isCanceled) {
                         cancelActiveGesture(event)
@@ -1975,6 +1938,9 @@ class InkCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                if (imagePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    cancelImageGesture()
+                }
                 if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
                     cancelActiveGesture(event)
                 }
@@ -1989,6 +1955,10 @@ class InkCanvasView @JvmOverloads constructor(
 
     private fun startActivePointerGesture(event: MotionEvent, pointerIndex: Int, toolType: Int) {
         cancelPageSlideAnimation()
+        if (selectedImageId != null) {
+            clearImageSelection()
+            dryInkView.invalidate()
+        }
         onWritingStateChanged?.invoke(true)
         requestUnbufferedDispatch(event)
         activePointerId = event.getPointerId(pointerIndex)
@@ -1999,10 +1969,6 @@ class InkCanvasView @JvmOverloads constructor(
         when (gestureTool) {
             InkTool.ERASER -> {
                 beginEraserGesture(x, y)
-                dryInkView.invalidate()
-            }
-            InkTool.LASSO -> {
-                beginLassoGesture(x, y)
                 dryInkView.invalidate()
             }
             InkTool.PEN, InkTool.HIGHLIGHTER -> {
@@ -2350,12 +2316,6 @@ class InkCanvasView @JvmOverloads constructor(
         inFlightShape = null
         activePointerId = MotionEvent.INVALID_POINTER_ID
 
-        if (gestureTool == InkTool.LASSO) {
-            finishLassoGesture()
-            onWritingStateChanged?.invoke(false)
-            return
-        }
-
         if (wetStrokeId != null) {
             val wetMeta = pendingWetStrokes[wetStrokeId]
             inProgressStrokesView.finishStroke(event, pointerId, wetStrokeId)
@@ -2426,12 +2386,6 @@ class InkCanvasView @JvmOverloads constructor(
         activeInProgressStrokeId = null
         inFlightShape = null
         activePointerId = MotionEvent.INVALID_POINTER_ID
-
-        if (gestureTool == InkTool.LASSO) {
-            cancelLassoGesture()
-            onWritingStateChanged?.invoke(false)
-            return
-        }
 
         if (wetStrokeId != null) {
             val meta = pendingWetStrokes.remove(wetStrokeId)
@@ -2529,7 +2483,7 @@ class InkCanvasView @JvmOverloads constructor(
                 val radialDist = abs(normDist - 1f) * min(rx, ry)
                 radialDist <= threshold
             }
-            InkTool.PEN, InkTool.HIGHLIGHTER, InkTool.ERASER, InkTool.LASSO -> false
+            InkTool.PEN, InkTool.HIGHLIGHTER, InkTool.ERASER -> false
         }
     }
 
@@ -2606,7 +2560,7 @@ class InkCanvasView @JvmOverloads constructor(
     private fun pageIndexById(pageId: String): Int = pages.indexOfFirst { it.id == pageId }
 
     private fun addRemoteStrokeToPage(page: MutablePage, src: InkStroke): CanvasStroke? {
-        if (src.tool == InkTool.ERASER || src.tool == InkTool.LASSO) return null
+        if (src.tool == InkTool.ERASER) return null
         if (page.strokes.any { it.id == src.id }) return null
         return addRemoteStrokeUnchecked(page, src)
     }
@@ -2850,454 +2804,300 @@ class InkCanvasView @JvmOverloads constructor(
     }
 
     // -----------------------------------------------------------------------
-    // Lasso & Image Selection / Manipulation (Logical 860f Coordinates)
+    // Direct Finger Image Selection, Manipulation & Cross-Page Edge Drag
     // -----------------------------------------------------------------------
 
-    private fun hasSelection(): Boolean =
-        selectedStrokeIds.isNotEmpty() || selectedImageIds.isNotEmpty() || lassoPolygon.isNotEmpty()
-
-    private fun clearSelection() {
-        selectedStrokeIds = emptySet()
-        selectedImageIds = emptySet()
-        lassoPolygon.clear()
-        selectionBounds = null
-        dragOffsetX = 0f
-        dragOffsetY = 0f
-        resizingImageId = null
-        lassoMode = LassoGestureMode.NONE
+    private fun clearImageSelection() {
+        cancelEdgeHoldTimer()
+        selectedImageId = null
+        imagePointerId = MotionEvent.INVALID_POINTER_ID
+        imageGestureMode = ImageGestureMode.NONE
+        imageDragOffsetX = 0f
+        imageDragOffsetY = 0f
     }
 
-    private fun singleSelectedImage(page: MutablePage): InkImage? {
-        if (selectedStrokeIds.isNotEmpty() || selectedImageIds.size != 1) return null
-        val id = selectedImageIds.first()
-        return page.images.firstOrNull { it.id == id }
+    private fun cancelEdgeHoldTimer() {
+        edgeHoldRunnable?.let { removeCallbacks(it) }
+        edgeHoldRunnable = null
+        edgeHoldSide = 0
     }
 
-    private fun beginLassoGesture(xPx: Float, yPx: Float) {
+    private fun tryBeginImageGesture(
+        event: MotionEvent,
+        pointerIndex: Int,
+        allowSelectUnselected: Boolean,
+    ): Boolean {
         val invScale = 1f / viewScale
-        val lx = xPx * invScale
-        val ly = yPx * invScale
-        lassoStartLogicalX = lx
-        lassoStartLogicalY = ly
-        dragOffsetX = 0f
-        dragOffsetY = 0f
-        resizingImageId = null
-        lassoPolygon.clear()
-
+        val lx = event.getX(pointerIndex) * invScale
+        val ly = event.getY(pointerIndex) * invScale
         val page = currentPage()
-        val bounds = selectionBounds
 
-        // 1. Delete badge (top-right of selectionBounds)
-        if (bounds != null && hypot((lx - bounds.right).toDouble(), (ly - bounds.top).toDouble()) <= DELETE_BADGE_HIT_RADIUS) {
-            deleteCurrentSelection()
-            lassoMode = LassoGestureMode.NONE
-            return
-        }
+        val sel = selectedImageId?.let { id -> page.images.firstOrNull { it.id == id } }
+        if (sel != null) {
+            // 1. Delete × badge (top-right)
+            if (hypot((lx - (sel.x + sel.width)).toDouble(), (ly - sel.y).toDouble()) <= DELETE_BADGE_HIT_RADIUS) {
+                page.images.removeAll { it.id == sel.id }
+                imageBitmapCache.remove(sel.id)?.recycle()
+                clearImageSelection()
+                imagePointerId = event.getPointerId(pointerIndex)
+                onImageDeleted?.invoke(activePageIndex, sel.id)
+                onDocumentMutated?.invoke()
+                dryInkView.invalidate()
+                return true
+            }
 
-        // 2. Resize handle (bottom-right of a single selected InkImage)
-        val singleImg = singleSelectedImage(page)
-        if (singleImg != null) {
-            val handleX = singleImg.x + singleImg.width
-            val handleY = singleImg.y + singleImg.height
-            if (hypot((lx - handleX).toDouble(), (ly - handleY).toDouble()) <= RESIZE_HANDLE_HIT_RADIUS) {
-                resizingImageId = singleImg.id
-                resizeOrigWidth = singleImg.width
-                resizeOrigHeight = singleImg.height
-                resizeCurWidth = singleImg.width
-                resizeCurHeight = singleImg.height
-                lassoMode = LassoGestureMode.RESIZING_IMAGE
-                return
+            // 2. Aspect-ratio resize handle (bottom-right)
+            if (hypot((lx - (sel.x + sel.width)).toDouble(), (ly - (sel.y + sel.height)).toDouble()) <= RESIZE_HANDLE_HIT_RADIUS) {
+                cancelPageSlideAnimation()
+                imagePointerId = event.getPointerId(pointerIndex)
+                imageGestureMode = ImageGestureMode.RESIZING
+                imageGestureStartLogicalX = lx
+                imageGestureStartLogicalY = ly
+                resizeOrigWidth = sel.width
+                resizeOrigHeight = sel.height
+                resizeCurWidth = sel.width
+                resizeCurHeight = sel.height
+                dryInkView.invalidate()
+                return true
+            }
+
+            // 3. Drag the currently selected image (both finger and pen)
+            if (lx >= sel.x && lx <= sel.x + sel.width && ly >= sel.y && ly <= sel.y + sel.height) {
+                cancelPageSlideAnimation()
+                cancelEdgeHoldTimer()
+                imagePointerId = event.getPointerId(pointerIndex)
+                imageGestureMode = ImageGestureMode.DRAGGING
+                imageGestureStartLogicalX = lx
+                imageGestureStartLogicalY = ly
+                imageLastLogicalX = lx
+                imageLastLogicalY = ly
+                imageDragOffsetX = 0f
+                imageDragOffsetY = 0f
+                dryInkView.invalidate()
+                return true
             }
         }
 
-        // 3. Drag inside current selectionBounds
-        if (bounds != null && bounds.contains(lx, ly)) {
-            lassoMode = LassoGestureMode.DRAGGING_SELECTION
-            return
-        }
-
-        // 4. Tap directly on an InkImage (top-most first) -> select & allow immediate drag
-        for (i in page.images.lastIndex downTo 0) {
-            val img = page.images[i]
-            if (lx >= img.x && lx <= img.x + img.width && ly >= img.y && ly <= img.y + img.height) {
-                clearSelection()
-                selectedImageIds = setOf(img.id)
-                recomputeSelectionBounds()
-                lassoMode = LassoGestureMode.DRAGGING_SELECTION
-                return
-            }
-        }
-
-        // 5. Otherwise start a new lasso loop (and clear previous selection)
-        clearSelection()
-        lassoPolygon.add(PointF(lx, ly))
-        lassoMode = LassoGestureMode.DRAWING_LASSO
-    }
-
-    private fun continueLassoGesture(xPx: Float, yPx: Float) {
-        val invScale = 1f / viewScale
-        val lx = xPx * invScale
-        val ly = yPx * invScale
-
-        when (lassoMode) {
-            LassoGestureMode.DRAWING_LASSO -> {
-                val last = lassoPolygon.lastOrNull()
-                if (last == null || hypot((lx - last.x).toDouble(), (ly - last.y).toDouble()) >= LASSO_MIN_POINT_DIST) {
-                    lassoPolygon.add(PointF(lx, ly))
+        // 4. Finger-only touch on any unselected InkImage (top-most first) -> select & drag immediately
+        if (allowSelectUnselected) {
+            for (i in page.images.lastIndex downTo 0) {
+                val img = page.images[i]
+                if (lx >= img.x && lx <= img.x + img.width && ly >= img.y && ly <= img.y + img.height) {
+                    cancelPageSlideAnimation()
+                    cancelEdgeHoldTimer()
+                    selectedImageId = img.id
+                    imagePointerId = event.getPointerId(pointerIndex)
+                    imageGestureMode = ImageGestureMode.DRAGGING
+                    imageGestureStartLogicalX = lx
+                    imageGestureStartLogicalY = ly
+                    imageLastLogicalX = lx
+                    imageLastLogicalY = ly
+                    imageDragOffsetX = 0f
+                    imageDragOffsetY = 0f
                     dryInkView.invalidate()
+                    return true
                 }
             }
-            LassoGestureMode.DRAGGING_SELECTION -> {
-                dragOffsetX = lx - lassoStartLogicalX
-                dragOffsetY = ly - lassoStartLogicalY
+        }
+
+        // 5. Touch outside selected image & handles -> clear image selection cleanly
+        if (selectedImageId != null) {
+            clearImageSelection()
+            dryInkView.invalidate()
+        }
+        return false
+    }
+
+    private fun continueImageGesture(event: MotionEvent) {
+        val idx = event.findPointerIndex(imagePointerId)
+        if (idx < 0) return
+        if (event.getToolType(idx) != MotionEvent.TOOL_TYPE_FINGER) {
+            lastStylusEventTimeMs = event.eventTime
+        }
+        val invScale = 1f / viewScale
+        val lx = event.getX(idx) * invScale
+        val ly = event.getY(idx) * invScale
+
+        when (imageGestureMode) {
+            ImageGestureMode.DRAGGING -> {
+                imageLastLogicalX = lx
+                imageLastLogicalY = ly
+                imageDragOffsetX = lx - imageGestureStartLogicalX
+                imageDragOffsetY = ly - imageGestureStartLogicalY
+                updateCrossPageEdgeHold(lx)
                 dryInkView.invalidate()
             }
-            LassoGestureMode.RESIZING_IMAGE -> {
-                val imgId = resizingImageId ?: return
-                val img = currentPage().images.firstOrNull { it.id == imgId } ?: return
+            ImageGestureMode.RESIZING -> {
+                val img = currentPage().images.firstOrNull { it.id == selectedImageId } ?: return
                 val aspect = if (resizeOrigWidth > 0f) resizeOrigHeight / resizeOrigWidth else 1f
                 val newWidth = max(MIN_IMAGE_WIDTH, lx - img.x)
-                val newHeight = newWidth * aspect
                 resizeCurWidth = newWidth
-                resizeCurHeight = newHeight
-                selectionBounds = RectF(img.x, img.y, img.x + newWidth, img.y + newHeight)
+                resizeCurHeight = newWidth * aspect
                 dryInkView.invalidate()
             }
-            LassoGestureMode.NONE -> Unit
+            ImageGestureMode.NONE -> Unit
         }
     }
 
-    private fun finishLassoGesture() {
-        val mode = lassoMode
-        lassoMode = LassoGestureMode.NONE
+    private fun updateCrossPageEdgeHold(lx: Float) {
+        val targetSide = when {
+            lx <= EDGE_HOLD_ZONE_LOGICAL && activePageIndex > 0 -> -1
+            lx >= PORTRAIT_SHEET_WIDTH - EDGE_HOLD_ZONE_LOGICAL -> 1
+            else -> 0
+        }
+        if (targetSide == edgeHoldSide) return
+        cancelEdgeHoldTimer()
+        edgeHoldSide = targetSide
+        if (targetSide != 0) {
+            val side = targetSide
+            val runnable = Runnable {
+                edgeHoldRunnable = null
+                performCrossPageImageMove(side)
+            }
+            edgeHoldRunnable = runnable
+            postDelayed(runnable, EDGE_HOLD_DURATION_MS)
+        }
+    }
+
+    private fun performCrossPageImageMove(side: Int) {
+        if (imageGestureMode != ImageGestureMode.DRAGGING) return
+        val imgId = selectedImageId ?: return
+        val fromPageIndex = activePageIndex
+        val fromPage = pages[fromPageIndex]
+        val imgIdx = fromPage.images.indexOfFirst { it.id == imgId }
+        if (imgIdx < 0) {
+            cancelEdgeHoldTimer()
+            dryInkView.invalidate()
+            return
+        }
+        val toPageIndex = if (side < 0) {
+            if (fromPageIndex <= 0) {
+                cancelEdgeHoldTimer()
+                dryInkView.invalidate()
+                return
+            }
+            fromPageIndex - 1
+        } else {
+            fromPageIndex + 1
+        }
+
+        val movedImg = fromPage.images.removeAt(imgIdx).let {
+            it.copy(x = it.x + imageDragOffsetX, y = it.y + imageDragOffsetY)
+        }
+        imageGestureStartLogicalX = imageLastLogicalX
+        imageGestureStartLogicalY = imageLastLogicalY
+        imageDragOffsetX = 0f
+        imageDragOffsetY = 0f
+        edgeHoldSide = 0
+
+        if (toPageIndex >= pages.size) {
+            addPageInternal(toast = "Page ${pages.size + 1} / ${pages.size + 1}", clearSel = false)
+        } else {
+            activePageIndex = toPageIndex
+            val (canUndo, canRedo) = undoRedoPair()
+            onPageChanged?.invoke(activePageIndex, pages.size, "Page ${toPageIndex + 1} / ${pages.size}")
+            onUndoRedoStateChanged?.invoke(canUndo, canRedo)
+            onPageSelectedByUser?.invoke(activePageIndex)
+        }
+
+        pages[toPageIndex].images.add(movedImg)
+        onImageMovedAcrossPages?.invoke(fromPageIndex, toPageIndex, movedImg)
+        onDocumentMutated?.invoke()
+        dryInkView.invalidate()
+    }
+
+    private fun finishImageGesture() {
+        cancelEdgeHoldTimer()
+        val mode = imageGestureMode
+        imageGestureMode = ImageGestureMode.NONE
+        imagePointerId = MotionEvent.INVALID_POINTER_ID
+        val imgId = selectedImageId
 
         when (mode) {
-            LassoGestureMode.DRAWING_LASSO -> {
-                if (lassoPolygon.size >= 3) {
-                    var minX = Float.POSITIVE_INFINITY
-                    var maxX = Float.NEGATIVE_INFINITY
-                    var minY = Float.POSITIVE_INFINITY
-                    var maxY = Float.NEGATIVE_INFINITY
-                    for (pt in lassoPolygon) {
-                        if (pt.x < minX) minX = pt.x
-                        if (pt.x > maxX) maxX = pt.x
-                        if (pt.y < minY) minY = pt.y
-                        if (pt.y > maxY) maxY = pt.y
-                    }
-                    if (maxX - minX > LASSO_TAP_SLOP || maxY - minY > LASSO_TAP_SLOP) {
-                        selectItemsInLassoPolygon()
+            ImageGestureMode.DRAGGING -> {
+                val dx = imageDragOffsetX
+                val dy = imageDragOffsetY
+                imageDragOffsetX = 0f
+                imageDragOffsetY = 0f
+                if (imgId != null && hypot(dx.toDouble(), dy.toDouble()) > 0.5) {
+                    val page = currentPage()
+                    val idx = page.images.indexOfFirst { it.id == imgId }
+                    if (idx >= 0) {
+                        val updated = page.images[idx].let { it.copy(x = it.x + dx, y = it.y + dy) }
+                        page.images[idx] = updated
+                        onImageUpdated?.invoke(activePageIndex, updated)
+                        onDocumentMutated?.invoke()
                     }
                 }
-                lassoPolygon.clear()
-                dryInkView.invalidate()
             }
-            LassoGestureMode.DRAGGING_SELECTION -> {
-                val dx = dragOffsetX
-                val dy = dragOffsetY
-                dragOffsetX = 0f
-                dragOffsetY = 0f
-                if (hypot(dx.toDouble(), dy.toDouble()) > 0.5) {
-                    commitSelectionTranslation(dx, dy)
-                }
-                dryInkView.invalidate()
-            }
-            LassoGestureMode.RESIZING_IMAGE -> {
-                val imgId = resizingImageId
-                resizingImageId = null
+            ImageGestureMode.RESIZING -> {
                 if (imgId != null) {
                     val page = currentPage()
                     val idx = page.images.indexOfFirst { it.id == imgId }
                     if (idx >= 0) {
                         val updated = page.images[idx].copy(width = resizeCurWidth, height = resizeCurHeight)
                         page.images[idx] = updated
-                        recomputeSelectionBounds()
                         onImageUpdated?.invoke(activePageIndex, updated)
                         onDocumentMutated?.invoke()
                     }
                 }
-                dryInkView.invalidate()
             }
-            LassoGestureMode.NONE -> Unit
+            ImageGestureMode.NONE -> Unit
         }
-    }
-
-    private fun cancelLassoGesture() {
-        lassoPolygon.clear()
-        dragOffsetX = 0f
-        dragOffsetY = 0f
-        resizingImageId = null
-        lassoMode = LassoGestureMode.NONE
-        recomputeSelectionBounds()
         dryInkView.invalidate()
     }
 
-    private fun deleteCurrentSelection() {
-        val page = currentPage()
-        val pageIdx = activePageIndex
-        var mutated = false
-
-        if (selectedStrokeIds.isNotEmpty()) {
-            val removedStrokes = mutableListOf<CanvasStroke>()
-            val iter = page.strokes.iterator()
-            while (iter.hasNext()) {
-                val s = iter.next()
-                if (s.id in selectedStrokeIds) {
-                    removedStrokes.add(s)
-                    iter.remove()
-                }
-            }
-            if (removedStrokes.isNotEmpty()) {
-                pushUndoDelta(page, LocalUndoDelta.Removed(removedStrokes))
-                onStrokesErased?.invoke(pageIdx, removedStrokes.map { it.id })
-                mutated = true
-            }
-        }
-
-        if (selectedImageIds.isNotEmpty()) {
-            val deletedImageIds = selectedImageIds.toList()
-            for (imgId in deletedImageIds) {
-                if (page.images.removeAll { it.id == imgId }) {
-                    imageBitmapCache.remove(imgId)?.recycle()
-                    onImageDeleted?.invoke(pageIdx, imgId)
-                    mutated = true
-                }
-            }
-        }
-
-        clearSelection()
-        if (mutated) {
-            val (canUndo, canRedo) = undoRedoPair()
-            onUndoRedoStateChanged?.invoke(canUndo, canRedo)
-            onDocumentMutated?.invoke()
-        }
+    private fun cancelImageGesture() {
+        cancelEdgeHoldTimer()
+        imageGestureMode = ImageGestureMode.NONE
+        imagePointerId = MotionEvent.INVALID_POINTER_ID
+        imageDragOffsetX = 0f
+        imageDragOffsetY = 0f
+        dryInkView.invalidate()
     }
 
-    private fun commitSelectionTranslation(dx: Float, dy: Float) {
-        val page = currentPage()
-        val pageIdx = activePageIndex
-        var mutated = false
-
-        if (selectedStrokeIds.isNotEmpty()) {
-            val movedStrokes = mutableListOf<InkStroke>()
-            for (i in 0 until page.strokes.size) {
-                val item = page.strokes[i]
-                if (item.id !in selectedStrokeIds) continue
-                val freehand = item.inkStroke
-                val updated = if (freehand != null) {
-                    val movedBatch = translateStrokeInputBatch(freehand.inputs, dx, dy)
-                    val movedStroke = Stroke(freehand.brush, movedBatch)
-                    CanvasStroke(
-                        id = item.id,
-                        tool = item.tool,
-                        color = item.color,
-                        size = item.size,
-                        inkStroke = movedStroke,
-                        shapePoints = null,
-                        cachedEncodedInputs = encodeStrokeInputsBase64(movedBatch),
-                    )
-                } else {
-                    val movedPts = item.shapePoints.orEmpty().map { pt -> pt.copy(x = pt.x + dx, y = pt.y + dy) }
-                    CanvasStroke(
-                        id = item.id,
-                        tool = item.tool,
-                        color = item.color,
-                        size = item.size,
-                        inkStroke = null,
-                        shapePoints = movedPts,
-                    )
-                }
-                page.strokes[i] = updated
-                movedStrokes.add(updated.toInkStroke())
-            }
-            if (movedStrokes.isNotEmpty()) {
-                onStrokesReplaced?.invoke(pageIdx, movedStrokes)
-                mutated = true
-            }
-        }
-
-        if (selectedImageIds.isNotEmpty()) {
-            for (i in 0 until page.images.size) {
-                val img = page.images[i]
-                if (img.id !in selectedImageIds) continue
-                val updated = img.copy(x = img.x + dx, y = img.y + dy)
-                page.images[i] = updated
-                onImageUpdated?.invoke(pageIdx, updated)
-                mutated = true
-            }
-        }
-
-        recomputeSelectionBounds()
-        if (mutated) {
-            onDocumentMutated?.invoke()
-        }
-    }
-
-    private fun selectItemsInLassoPolygon() {
-        val page = currentPage()
-        val pickedStrokes = HashSet<String>()
-        val pickedImages = HashSet<String>()
-        val scratchInput = StrokeInput()
-
-        for (i in 0 until page.strokes.size) {
-            val item = page.strokes[i]
-            val freehand = item.inkStroke
-            var inside = false
-            if (freehand != null) {
-                val box = freehand.shape.computeBoundingBox()
-                if (box != null && pointInPolygon((box.xMin + box.xMax) * 0.5f, (box.yMin + box.yMax) * 0.5f, lassoPolygon)) {
-                    inside = true
-                } else {
-                    val inputs = freehand.inputs
-                    val step = max(1, inputs.size / 16)
-                    var idx = 0
-                    while (idx < inputs.size) {
-                        inputs.populate(idx, scratchInput)
-                        if (pointInPolygon(scratchInput.x, scratchInput.y, lassoPolygon)) {
-                            inside = true
-                            break
-                        }
-                        idx += step
-                    }
-                }
+    private fun drawImageSelectionOverlay(canvas: Canvas, scale: Float, viewW: Float, viewH: Float) {
+        if (edgeHoldSide != 0 && imageGestureMode == ImageGestureMode.DRAGGING) {
+            val outerW = 18f * scale
+            val innerW = 5f * scale
+            if (edgeHoldSide < 0) {
+                uiPaints.fillPaint.color = EDGE_GLOW_OUTER_COLOR
+                canvas.drawRect(0f, 0f, outerW, viewH, uiPaints.fillPaint)
+                uiPaints.fillPaint.color = EDGE_GLOW_INNER_COLOR
+                canvas.drawRect(0f, 0f, innerW, viewH, uiPaints.fillPaint)
             } else {
-                val pts = item.shapePoints
-                if (!pts.isNullOrEmpty()) {
-                    val first = pts.first()
-                    val last = pts.last()
-                    val cx = (first.x + last.x) * 0.5f
-                    val cy = (first.y + last.y) * 0.5f
-                    inside = pointInPolygon(cx, cy, lassoPolygon) ||
-                        pointInPolygon(first.x, first.y, lassoPolygon) ||
-                        pointInPolygon(last.x, last.y, lassoPolygon)
-                }
-            }
-            if (inside) pickedStrokes.add(item.id)
-        }
-
-        for (i in 0 until page.images.size) {
-            val img = page.images[i]
-            val cx = img.x + img.width * 0.5f
-            val cy = img.y + img.height * 0.5f
-            if (pointInPolygon(cx, cy, lassoPolygon)) {
-                pickedImages.add(img.id)
+                uiPaints.fillPaint.color = EDGE_GLOW_OUTER_COLOR
+                canvas.drawRect(viewW - outerW, 0f, viewW, viewH, uiPaints.fillPaint)
+                uiPaints.fillPaint.color = EDGE_GLOW_INNER_COLOR
+                canvas.drawRect(viewW - innerW, 0f, viewW, viewH, uiPaints.fillPaint)
             }
         }
 
-        selectedStrokeIds = pickedStrokes
-        selectedImageIds = pickedImages
-        recomputeSelectionBounds()
-    }
-
-    private fun pointInPolygon(px: Float, py: Float, polygon: List<PointF>): Boolean {
-        val n = polygon.size
-        if (n < 3) return false
-        var inside = false
-        var j = n - 1
-        for (i in 0 until n) {
-            val xi = polygon[i].x
-            val yi = polygon[i].y
-            val xj = polygon[j].x
-            val yj = polygon[j].y
-            val intersects = ((yi > py) != (yj > py)) &&
-                (px < (xj - xi) * (py - yi) / (yj - yi) + xi)
-            if (intersects) inside = !inside
-            j = i
-        }
-        return inside
-    }
-
-    private fun recomputeSelectionBounds() {
-        if (selectedStrokeIds.isEmpty() && selectedImageIds.isEmpty()) {
-            selectionBounds = null
-            return
-        }
-        val page = currentPage()
-        val singleImg = singleSelectedImage(page)
-        if (singleImg != null) {
-            selectionBounds = RectF(
-                singleImg.x,
-                singleImg.y,
-                singleImg.x + singleImg.width,
-                singleImg.y + singleImg.height,
-            )
-            return
-        }
-
-        var minX = Float.POSITIVE_INFINITY
-        var minY = Float.POSITIVE_INFINITY
-        var maxX = Float.NEGATIVE_INFINITY
-        var maxY = Float.NEGATIVE_INFINITY
-
-        for (i in 0 until page.strokes.size) {
-            val item = page.strokes[i]
-            if (item.id !in selectedStrokeIds) continue
-            val freehand = item.inkStroke
-            if (freehand != null) {
-                val box = freehand.shape.computeBoundingBox() ?: continue
-                if (box.xMin < minX) minX = box.xMin
-                if (box.yMin < minY) minY = box.yMin
-                if (box.xMax > maxX) maxX = box.xMax
-                if (box.yMax > maxY) maxY = box.yMax
-            } else {
-                val pts = item.shapePoints ?: continue
-                for (pt in pts) {
-                    if (pt.x < minX) minX = pt.x
-                    if (pt.y < minY) minY = pt.y
-                    if (pt.x > maxX) maxX = pt.x
-                    if (pt.y > maxY) maxY = pt.y
-                }
-            }
-        }
-
-        for (i in 0 until page.images.size) {
-            val img = page.images[i]
-            if (img.id !in selectedImageIds) continue
-            if (img.x < minX) minX = img.x
-            if (img.y < minY) minY = img.y
-            if (img.x + img.width > maxX) maxX = img.x + img.width
-            if (img.y + img.height > maxY) maxY = img.y + img.height
-        }
-
-        selectionBounds = if (minX.isFinite() && maxX.isFinite()) {
-            RectF(
-                minX - SELECTION_PADDING,
-                minY - SELECTION_PADDING,
-                maxX + SELECTION_PADDING,
-                maxY + SELECTION_PADDING,
-            )
-        } else {
-            null
-        }
-    }
-
-    private fun drawLassoOverlay(canvas: Canvas, scale: Float) {
-        if (lassoPolygon.size >= 2) {
-            val path = uiPaints.reusableLassoPath
-            path.reset()
-            val first = lassoPolygon[0]
-            path.moveTo(first.x * scale, first.y * scale)
-            for (i in 1 until lassoPolygon.size) {
-                val pt = lassoPolygon[i]
-                path.lineTo(pt.x * scale, pt.y * scale)
-            }
-            path.close()
-            canvas.drawPath(path, uiPaints.lassoFillPaint)
-            canvas.drawPath(path, uiPaints.lassoStrokePaint)
-        }
-
-        val bounds = selectionBounds ?: return
+        val sel = selectedImageId?.let { id -> currentPage().images.firstOrNull { it.id == id } } ?: return
         val rect = uiPaints.reusableSelectionRect
-        rect.set(
-            (bounds.left + dragOffsetX) * scale,
-            (bounds.top + dragOffsetY) * scale,
-            (bounds.right + dragOffsetX) * scale,
-            (bounds.bottom + dragOffsetY) * scale,
-        )
-        canvas.drawRect(rect, uiPaints.lassoStrokePaint)
-
-        if (lassoMode == LassoGestureMode.DRAGGING_SELECTION || lassoMode == LassoGestureMode.RESIZING_IMAGE) {
-            return
+        when (imageGestureMode) {
+            ImageGestureMode.RESIZING -> rect.set(
+                sel.x * scale,
+                sel.y * scale,
+                (sel.x + resizeCurWidth) * scale,
+                (sel.y + resizeCurHeight) * scale,
+            )
+            ImageGestureMode.DRAGGING -> rect.set(
+                (sel.x + imageDragOffsetX) * scale,
+                (sel.y + imageDragOffsetY) * scale,
+                (sel.x + imageDragOffsetX + sel.width) * scale,
+                (sel.y + imageDragOffsetY + sel.height) * scale,
+            )
+            ImageGestureMode.NONE -> rect.set(
+                sel.x * scale,
+                sel.y * scale,
+                (sel.x + sel.width) * scale,
+                (sel.y + sel.height) * scale,
+            )
         }
+        canvas.drawRect(rect, uiPaints.selectionStrokePaint)
+
+        if (imageGestureMode != ImageGestureMode.NONE) return
 
         // Delete badge (×) at top-right
         val delR = DELETE_BADGE_RADIUS * scale
@@ -3311,19 +3111,17 @@ class InkCanvasView @JvmOverloads constructor(
         canvas.drawLine(delX - cross, delY - cross, delX + cross, delY + cross, uiPaints.badgeStrokePaint)
         canvas.drawLine(delX + cross, delY - cross, delX - cross, delY + cross, uiPaints.badgeStrokePaint)
 
-        // Resize handle at bottom-right when a single InkImage is selected
-        if (selectedStrokeIds.isEmpty() && selectedImageIds.size == 1) {
-            val resR = RESIZE_HANDLE_RADIUS * scale
-            val resX = rect.right
-            val resY = rect.bottom
-            uiPaints.badgeFillPaint.color = Color.WHITE
-            canvas.drawCircle(resX, resY, resR, uiPaints.badgeFillPaint)
-            uiPaints.badgeStrokePaint.color = LASSO_ACCENT_COLOR
-            uiPaints.badgeStrokePaint.strokeWidth = max(2f, 2.4f * scale)
-            canvas.drawCircle(resX, resY, resR, uiPaints.badgeStrokePaint)
-            uiPaints.badgeFillPaint.color = LASSO_ACCENT_COLOR
-            canvas.drawCircle(resX, resY, resR * 0.36f, uiPaints.badgeFillPaint)
-        }
+        // Aspect-ratio resize handle at bottom-right
+        val resR = RESIZE_HANDLE_RADIUS * scale
+        val resX = rect.right
+        val resY = rect.bottom
+        uiPaints.badgeFillPaint.color = Color.WHITE
+        canvas.drawCircle(resX, resY, resR, uiPaints.badgeFillPaint)
+        uiPaints.badgeStrokePaint.color = SELECTION_ACCENT_COLOR
+        uiPaints.badgeStrokePaint.strokeWidth = max(2f, 2.4f * scale)
+        canvas.drawCircle(resX, resY, resR, uiPaints.badgeStrokePaint)
+        uiPaints.badgeFillPaint.color = SELECTION_ACCENT_COLOR
+        canvas.drawCircle(resX, resY, resR * 0.36f, uiPaints.badgeFillPaint)
     }
 }
 

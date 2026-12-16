@@ -327,29 +327,6 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     }
 
     @Synchronized
-    fun replaceStrokes(sectionId: String, pageId: String, strokes: List<WbStroke>) {
-        if (strokes.isEmpty()) return
-        var maxZ = query(
-            "SELECT COALESCE(MAX(z_order), -1) FROM strokes WHERE source = ? AND section_id = ? AND page_id = ?",
-            source, sectionId, pageId,
-        ) { it.getInt(1) }.single()
-        for (stroke in strokes) {
-            val payload = WhiteboardSchema.strokeToDbPayload(stroke)
-            val existingZ = query(
-                "SELECT z_order FROM strokes WHERE source = ? AND section_id = ? AND id = ?",
-                source, sectionId, stroke.id,
-            ) { it.getInt(1) }.firstOrNull()
-            val z = existingZ ?: ++maxZ
-            exec(
-                "INSERT OR REPLACE INTO strokes(source, section_id, page_id, id, z_order, tool, color, size, inputs_blob, shape_points_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                source, sectionId, pageId, stroke.id, z, WhiteboardSchema.wbToolToDb(stroke.tool),
-                stroke.color, stroke.size.toDouble(), payload.inputsBlob, payload.shapePointsJson,
-            )
-        }
-        touch(sectionId)
-    }
-
-    @Synchronized
     fun deleteStrokes(sectionId: String, strokeIds: Collection<String>) {
         for (id in strokeIds) exec("DELETE FROM strokes WHERE source = ? AND section_id = ? AND id = ?", source, sectionId, id)
         touch(sectionId)

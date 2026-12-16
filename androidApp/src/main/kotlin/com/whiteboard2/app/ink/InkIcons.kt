@@ -395,22 +395,6 @@ object InkIcons {
         )
     }
 
-    val Lasso: ImageVector by lazy {
-        lucideIcon("Lasso") {
-            strokePath {
-                moveTo(7f, 22f)
-                arcTo(5f, 5f, 0f, false, true, 5f, 18f)
-                arcTo(7f, 5f, 0f, true, true, 19f, 11f)
-                arcTo(7f, 5f, 0f, false, true, 9f, 15.8f)
-            }
-            strokePath {
-                moveTo(5f, 16f)
-                arcTo(2f, 2f, 0f, true, true, 5f, 20f)
-                arcTo(2f, 2f, 0f, true, true, 5f, 16f)
-            }
-        }
-    }
-
     private inline fun ImageVector.Builder.fillPath(
         block: PathBuilder.() -> Unit,
     ) {
@@ -426,7 +410,6 @@ fun InkTool.icon(): ImageVector = when (this) {
     InkTool.PEN -> InkIcons.Pen
     InkTool.HIGHLIGHTER -> InkIcons.Highlighter
     InkTool.ERASER -> InkIcons.Eraser
-    InkTool.LASSO -> InkIcons.Lasso
     InkTool.LINE -> InkIcons.Line
     InkTool.ARROW -> InkIcons.Arrow
     InkTool.RECT -> InkIcons.Rect

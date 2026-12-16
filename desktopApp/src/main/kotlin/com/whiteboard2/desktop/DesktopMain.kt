@@ -59,7 +59,7 @@ import kotlinx.coroutines.delay
 
 fun main() = application {
     val cache = remember { StrokeRenderCache() }
-    val vm = remember { DesktopWhiteboardViewModel(onEvictStrokes = cache::evict) }
+    val vm = remember { DesktopWhiteboardViewModel() }
     var showNotebooks by remember { mutableStateOf(false) }
     var showConnect by remember { mutableStateOf(false) }
     var showDeletePageConfirm by remember { mutableStateOf(false) }
@@ -184,6 +184,12 @@ private fun DesktopWhiteboardApp(
         }
     }
 
+    LaunchedEffect(vm.pdfSyncStatus) {
+        val status = vm.pdfSyncStatus ?: return@LaunchedEffect
+        delay(if (status == "PDF synced") 2500 else 15_000)
+        if (vm.pdfSyncStatus == status) vm.dismissPdfSyncStatus()
+    }
+
     Box(Modifier.fillMaxSize()) {
         DesktopInkCanvas(
             vm = vm,
@@ -272,6 +278,24 @@ private fun DesktopWhiteboardApp(
                 },
                 onDismiss = { onShowDeletePageConfirmChange(false) },
             )
+        }
+
+        vm.pdfSyncStatus?.let { status ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 20.dp, bottom = 20.dp),
+            ) {
+                Text(
+                    text = status,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
         }
 
         vm.qalcError?.let { error ->
