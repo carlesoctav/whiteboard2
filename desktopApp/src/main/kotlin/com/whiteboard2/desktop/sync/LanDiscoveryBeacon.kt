@@ -19,7 +19,7 @@ private const val SOCKET_TIMEOUT_MS = 1500
 private const val BROADCAST_INTERVAL_NS = 1_500_000_000L
 
 class LanDiscoveryBeacon(
-    private val port: Int = DEFAULT_DISCOVERY_PORT,
+    private val discoveryPort: Int = DEFAULT_DISCOVERY_PORT,
     private val syncPort: Int = DEFAULT_SYNC_PORT,
 ) {
     @Volatile
@@ -34,7 +34,7 @@ class LanDiscoveryBeacon(
             reuseAddress = true
             broadcast = true
             soTimeout = SOCKET_TIMEOUT_MS
-            bind(InetSocketAddress("0.0.0.0", port))
+            bind(InetSocketAddress("0.0.0.0", discoveryPort))
         }
         socket = sock
 
@@ -86,7 +86,7 @@ class LanDiscoveryBeacon(
         }
         for (target in targets) {
             try {
-                sock.send(DatagramPacket(payload, payload.size, target, port))
+                sock.send(DatagramPacket(payload, payload.size, target, discoveryPort))
             } catch (_: IOException) {
                 // Skip interfaces that reject broadcast (e.g. virtual/disconnected bridges).
             }
