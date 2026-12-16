@@ -21,8 +21,11 @@ import java.awt.geom.Line2D
 import java.awt.geom.Path2D
 import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
 import java.io.File
 import javax.imageio.ImageIO
+import kotlin.io.encoding.Base64
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 private const val RENDER_SCALE = 2.0
@@ -155,7 +158,27 @@ private fun runContext(args: List<String>) {
             }
         }
 
-        val qalcDirs = db.manifest().notebooks
+        val manifest = db.manifest()
+        val pdfNotebooks = manifest.notebooks
+            .filter { it.pdfSha256.isNotBlank() || it.pdfName.isNotBlank() }
+            .sortedByDescending { it.id == manifest.activeNotebookId }
+        println("pdf:")
+        if (pdfNotebooks.isEmpty()) {
+            println("  (none)")
+        } else {
+            val pdfsDir = File(System.getProperty("user.home"), ".local/share/whiteboard2/pdfs")
+            for (nb in pdfNotebooks) {
+                val pageWord = if (nb.pdfPageCount == 1) "page" else "pages"
+                println("  ${nb.name}: ${nb.pdfName} (${nb.pdfPageCount} $pageWord, last: p${nb.pdfLastPage + 1})")
+                val recent = nb.pdfRecentPages.take(5).joinToString(", ") { "p${it + 1}" }.ifEmpty { "(none)" }
+                println("    last 5 pdf pages: $recent")
+                val pdfFile = File(pdfsDir, "${nb.pdfSha256}.pdf")
+                val status = if (nb.pdfSha256.isNotBlank() && pdfFile.exists()) "synced" else "not synced yet"
+                println("    file: ${pdfFile.absolutePath} ($status)")
+            }
+        }
+
+        val qalcDirs = manifest.notebooks
             .map { it.workDir.trim() }
             .filter { it.isNotEmpty() }
             .map { File(File(File(QalcLauncher.expandHome(it)), "wb2"), "qalc") }
@@ -296,12 +319,25 @@ private fun renderPage(page: WbPage, canvasHeight: Float, ext: WhiteboardExtende
     try {
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
         g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
         g2.scale(RENDER_SCALE, RENDER_SCALE)
 
         g2.color = Color(ext.whiteboardCanvasBgArgb, true)
         g2.fill(Rectangle2D.Float(0f, 0f, w, h))
 
         drawPaper(g2, page.background, w, h, ext.whiteboardGridArgb)
+
+        for (pageImg in page.images) {
+            val decoded = ImageIO.read(ByteArrayInputStream(Base64.decode(pageImg.pngBase64)))
+            g2.drawImage(
+                decoded,
+                pageImg.x.roundToInt(),
+                pageImg.y.roundToInt(),
+                pageImg.width.roundToInt(),
+                pageImg.height.roundToInt(),
+                null,
+            )
+        }
 
         val isLight = !ext.isDark
         val vec = MutableVec()

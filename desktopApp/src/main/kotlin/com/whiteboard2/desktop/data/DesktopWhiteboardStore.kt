@@ -12,6 +12,7 @@ import com.whiteboard2.model.NotebookMeta
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.SectionMeta
 import com.whiteboard2.model.WbDocument
+import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbStroke
@@ -23,6 +24,7 @@ import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.ResultSet
 import java.util.UUID
+import kotlin.io.encoding.Base64
 
 /** Summary row for a recently modified page across notebooks and sections. */
 data class RecentPage(
@@ -48,6 +50,23 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             if ("work_dir" !in cols) {
                 st.execute("ALTER TABLE notebooks ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''")
             }
+            if ("pdf_name" !in cols) {
+                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_name TEXT NOT NULL DEFAULT ''")
+            }
+            if ("pdf_sha256" !in cols) {
+                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_sha256 TEXT NOT NULL DEFAULT ''")
+            }
+            if ("pdf_page_count" !in cols) {
+                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_page_count INTEGER NOT NULL DEFAULT 0")
+            }
+            if ("pdf_last_page" !in cols) {
+                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_last_page INTEGER NOT NULL DEFAULT 0")
+            }
+            if ("pdf_recent_pages" !in cols) {
+                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_recent_pages TEXT NOT NULL DEFAULT ''")
+            }
+            st.execute(WhiteboardSchema.CREATE_PAGE_IMAGES)
+            st.execute(WhiteboardSchema.CREATE_IDX_PAGE_IMAGES_PAGE)
         }
     }
 
@@ -94,7 +113,7 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         ) { SectionMeta(it.getString(1), it.getString(2), it.getString(3), it.getInt(5), it.getLong(4)) }
             .groupBy { it.notebookId }
         val notebooks = query(
-            "SELECT id, name, color, updated_at, work_dir FROM notebooks WHERE source = ? ORDER BY sort_order, updated_at",
+            "SELECT id, name, color, updated_at, work_dir, pdf_name, pdf_sha256, pdf_page_count, pdf_last_page, pdf_recent_pages FROM notebooks WHERE source = ? ORDER BY sort_order, updated_at",
             source,
         ) {
             NotebookMeta(
@@ -104,6 +123,11 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
                 updatedAt = it.getLong(4),
                 sections = sections[it.getString(1)].orEmpty(),
                 workDir = it.getString(5),
+                pdfName = it.getString(6),
+                pdfSha256 = it.getString(7),
+                pdfPageCount = it.getInt(8),
+                pdfLastPage = it.getInt(9),
+                pdfRecentPages = WhiteboardSchema.decodeRecentPages(it.getString(10)),
             )
         }
         val activeSection = meta(WhiteboardSchema.META_ACTIVE_SECTION_ID)
@@ -136,10 +160,34 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
                 it.getString(2), it.getString(3), it.getString(4), it.getFloat(5), it.getBytes(6), it.getString(7),
             )
         }.groupBy({ it.first }, { it.second })
+        val imagesByPage = query(
+            """
+            SELECT page_id, id, x, y, width, height, png_blob
+            FROM page_images WHERE source = ? AND section_id = ? ORDER BY z_order ASC
+            """,
+            source, sectionId,
+        ) {
+            it.getString(1) to WbImage(
+                id = it.getString(2),
+                x = it.getFloat(3),
+                y = it.getFloat(4),
+                width = it.getFloat(5),
+                height = it.getFloat(6),
+                pngBase64 = Base64.encode(it.getBytes(7)),
+            )
+        }.groupBy({ it.first }, { it.second })
         val pages = query(
             "SELECT id, background FROM pages WHERE source = ? AND section_id = ? ORDER BY page_index",
             source, sectionId,
-        ) { WbPage(it.getString(1), WhiteboardSchema.paperTemplateFromDb(it.getString(2)), strokesByPage[it.getString(1)].orEmpty()) }
+        ) {
+            val pageId = it.getString(1)
+            WbPage(
+                id = pageId,
+                background = WhiteboardSchema.paperTemplateFromDb(it.getString(2)),
+                strokes = strokesByPage[pageId].orEmpty(),
+                images = imagesByPage[pageId].orEmpty(),
+            )
+        }
         return WbDocument(
             activePage = activePage.coerceIn(0, pages.lastIndex),
             pages = pages,
@@ -205,6 +253,32 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     }
 
     @Synchronized
+    fun updateNotebookPdf(
+        notebookId: String,
+        pdfName: String,
+        pdfSha256: String,
+        pdfPageCount: Int,
+        pdfLastPage: Int,
+        pdfRecentPages: List<Int>,
+    ) {
+        exec(
+            """
+            UPDATE notebooks
+            SET pdf_name = ?, pdf_sha256 = ?, pdf_page_count = ?, pdf_last_page = ?, pdf_recent_pages = ?, updated_at = ?
+            WHERE source = ? AND id = ?
+            """,
+            pdfName,
+            pdfSha256,
+            pdfPageCount,
+            pdfLastPage,
+            WhiteboardSchema.encodeRecentPages(pdfRecentPages),
+            now(),
+            source,
+            notebookId,
+        )
+    }
+
+    @Synchronized
     fun createSection(id: String, notebookId: String, name: String) {
         val sort = query(
             "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sections WHERE source = ? AND notebook_id = ?",
@@ -223,6 +297,7 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     @Synchronized
     fun deleteSection(sectionId: String) {
         exec("DELETE FROM strokes WHERE source = ? AND section_id = ?", source, sectionId)
+        exec("DELETE FROM page_images WHERE source = ? AND section_id = ?", source, sectionId)
         exec("DELETE FROM pages WHERE source = ? AND section_id = ?", source, sectionId)
         exec("DELETE FROM sections WHERE source = ? AND id = ?", source, sectionId)
     }
@@ -258,6 +333,57 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     }
 
     @Synchronized
+    fun insertPageImage(sectionId: String, pageId: String, image: WbImage) {
+        val z = query(
+            "SELECT COALESCE(MAX(z_order), -1) + 1 FROM page_images WHERE source = ? AND section_id = ? AND page_id = ?",
+            source, sectionId, pageId,
+        ) { it.getInt(1) }.single()
+        exec(
+            """
+            INSERT OR REPLACE INTO page_images(source, section_id, page_id, id, x, y, width, height, z_order, png_blob)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            source,
+            sectionId,
+            pageId,
+            image.id,
+            image.x.toDouble(),
+            image.y.toDouble(),
+            image.width.toDouble(),
+            image.height.toDouble(),
+            z,
+            Base64.decode(image.pngBase64),
+        )
+        touch(sectionId)
+    }
+
+    @Synchronized
+    fun updatePageImage(sectionId: String, imageId: String, x: Float, y: Float, width: Float, height: Float) {
+        exec(
+            "UPDATE page_images SET x = ?, y = ?, width = ?, height = ? WHERE source = ? AND section_id = ? AND id = ?",
+            x.toDouble(),
+            y.toDouble(),
+            width.toDouble(),
+            height.toDouble(),
+            source,
+            sectionId,
+            imageId,
+        )
+        touch(sectionId)
+    }
+
+    @Synchronized
+    fun deletePageImage(sectionId: String, imageId: String) {
+        exec(
+            "DELETE FROM page_images WHERE source = ? AND section_id = ? AND id = ?",
+            source,
+            sectionId,
+            imageId,
+        )
+        touch(sectionId)
+    }
+
+    @Synchronized
     fun addPage(sectionId: String, pageId: String, background: WbPaperTemplate) {
         val index = query("SELECT COUNT(*) FROM pages WHERE source = ? AND section_id = ?", source, sectionId) { it.getInt(1) }.single()
         exec(
@@ -279,6 +405,10 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     fun clearPage(sectionId: String, pageIndex: Int) {
         exec(
             "DELETE FROM strokes WHERE source = ? AND section_id = ? AND page_id = (SELECT id FROM pages WHERE source = ? AND section_id = ? AND page_index = ?)",
+            source, sectionId, source, sectionId, pageIndex,
+        )
+        exec(
+            "DELETE FROM page_images WHERE source = ? AND section_id = ? AND page_id = (SELECT id FROM pages WHERE source = ? AND section_id = ? AND page_index = ?)",
             source, sectionId, source, sectionId, pageIndex,
         )
         touch(sectionId)

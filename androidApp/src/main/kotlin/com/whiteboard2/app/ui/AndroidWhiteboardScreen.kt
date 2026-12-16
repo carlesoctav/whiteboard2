@@ -50,6 +50,7 @@ import com.whiteboard2.app.toInk
 import com.whiteboard2.app.toWb
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
 import com.whiteboard2.app.ui.export.PageSelectionModal
+import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.ui.canvas.CanvasToolbar
@@ -107,6 +108,7 @@ fun AndroidWhiteboardScreen(
 
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     var showPenConfigModal by remember { mutableStateOf(false) }
+    var showPdfReader by remember { mutableStateOf(false) }
     var learningTarget by remember { mutableStateOf<String?>(null) }
     var lastDetectedNote by remember { mutableStateOf<String?>(null) }
 
@@ -294,6 +296,27 @@ fun AndroidWhiteboardScreen(
                         refreshCanvasCounters(canvas)
                     }
                 }
+                is SyncMessage.AddImage -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteAddImage(msg.pageIndex, msg.image.toInk())
+                    }
+                }
+                is SyncMessage.UpdateImage -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteUpdateImage(msg.pageIndex, msg.imageId, msg.x, msg.y, msg.width, msg.height)
+                    }
+                }
+                is SyncMessage.DeleteImage -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteDeleteImage(msg.pageIndex, msg.imageId)
+                    }
+                }
                 else -> Unit
             }
         }
@@ -320,6 +343,7 @@ fun AndroidWhiteboardScreen(
     val currentLearningTarget by rememberUpdatedState(learningTarget)
     val currentShowPenConfig by rememberUpdatedState(showPenConfigModal)
     val currentShowDeleteConfirm by rememberUpdatedState(showDeletePageConfirm)
+    val currentShowPdfReader by rememberUpdatedState(showPdfReader)
 
     DisposableEffect(Unit) {
         onRegisterPenKeyHandler { event ->
@@ -351,7 +375,8 @@ fun AndroidWhiteboardScreen(
                 !currentUiState.showNotebooksDrawer &&
                 !currentUiState.showConnectModal &&
                 !currentShowPenConfig &&
-                !currentShowDeleteConfirm
+                !currentShowDeleteConfirm &&
+                !currentShowPdfReader
             if (!onCanvas) {
                 return@onRegisterPenKeyHandler false
             }
@@ -373,6 +398,7 @@ fun AndroidWhiteboardScreen(
 
     val anyOverlayOpen = showDeletePageConfirm ||
         showPenConfigModal ||
+        showPdfReader ||
         uiState.exportPreviewDocument != null ||
         uiState.showConnectModal ||
         uiState.showNotebooksDrawer
@@ -384,6 +410,7 @@ fun AndroidWhiteboardScreen(
                 learningTarget = null
                 showPenConfigModal = false
             }
+            showPdfReader -> showPdfReader = false
             uiState.exportPreviewDocument != null -> viewModel.dismissExportModal()
             uiState.showConnectModal -> viewModel.dismissConnectModal()
             uiState.showNotebooksDrawer -> viewModel.dismissNotebooksDrawer()
@@ -444,7 +471,7 @@ fun AndroidWhiteboardScreen(
                         isToolbarVisible = true
                         showQuickUtils = true
                     }
-                    onSwipeUpRequested = null
+                    onSwipeUpRequested = { showPdfReader = true }
                     onSwipeDownRequested = null
                     onStylusButtonTriggered = { action ->
                         executePenButtonAction(action)
@@ -796,6 +823,25 @@ fun AndroidWhiteboardScreen(
                     showPenConfigModal = false
                 },
             )
+        }
+
+        // ReadEra-Style PDF Reader Overlay
+        if (showPdfReader) {
+            val activeNotebook = uiState.notebooks.firstOrNull { it.id == uiState.activeNotebookId }
+            if (activeNotebook != null) {
+                PdfReaderOverlay(
+                    notebook = activeNotebook,
+                    onAttachPdf = viewModel::attachNotebookPdf,
+                    onPageOpened = viewModel::recordPdfPageOpened,
+                    onPasteImage = { pngBytes, x, y, w, h ->
+                        val pageIdx = canvasViewRef?.activePageIndex() ?: activePageIndex
+                        viewModel.pasteImageToActivePage(pageIdx, pngBytes, x, y, w, h)
+                        showPdfReader = false
+                        showPageToast("Pasted to Page ${pageIdx + 1}")
+                    },
+                    onClose = { showPdfReader = false },
+                )
+            }
         }
 
         SnackbarHost(

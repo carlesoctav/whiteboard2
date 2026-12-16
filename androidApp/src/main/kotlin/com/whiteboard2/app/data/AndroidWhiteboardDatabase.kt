@@ -25,19 +25,30 @@ class AndroidWhiteboardDatabase(context: Context) : SQLiteOpenHelper(
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
-        val hasWorkDir = db.rawQuery("PRAGMA table_info(notebooks)", null).use { c ->
-            var found = false
-            while (c.moveToNext()) {
-                if (c.getString(1) == "work_dir") {
-                    found = true
-                    break
-                }
-            }
-            found
+        val cols = HashSet<String>()
+        db.rawQuery("PRAGMA table_info(notebooks)", null).use { c ->
+            while (c.moveToNext()) cols.add(c.getString(1))
         }
-        if (!hasWorkDir) {
+        if ("work_dir" !in cols) {
             db.execSQL("ALTER TABLE notebooks ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''")
         }
+        if ("pdf_name" !in cols) {
+            db.execSQL("ALTER TABLE notebooks ADD COLUMN pdf_name TEXT NOT NULL DEFAULT ''")
+        }
+        if ("pdf_sha256" !in cols) {
+            db.execSQL("ALTER TABLE notebooks ADD COLUMN pdf_sha256 TEXT NOT NULL DEFAULT ''")
+        }
+        if ("pdf_page_count" !in cols) {
+            db.execSQL("ALTER TABLE notebooks ADD COLUMN pdf_page_count INTEGER NOT NULL DEFAULT 0")
+        }
+        if ("pdf_last_page" !in cols) {
+            db.execSQL("ALTER TABLE notebooks ADD COLUMN pdf_last_page INTEGER NOT NULL DEFAULT 0")
+        }
+        if ("pdf_recent_pages" !in cols) {
+            db.execSQL("ALTER TABLE notebooks ADD COLUMN pdf_recent_pages TEXT NOT NULL DEFAULT ''")
+        }
+        db.execSQL(WhiteboardSchema.CREATE_PAGE_IMAGES)
+        db.execSQL(WhiteboardSchema.CREATE_IDX_PAGE_IMAGES_PAGE)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit

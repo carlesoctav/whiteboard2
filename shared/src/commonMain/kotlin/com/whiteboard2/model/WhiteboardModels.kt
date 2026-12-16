@@ -101,10 +101,22 @@ data class WbStroke(
 )
 
 @Serializable
+data class WbImage(
+    val id: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    @SerialName("png_base64")
+    val pngBase64: String,
+)
+
+@Serializable
 data class WbPage(
     val id: String = "page-1",
     val background: WbPaperTemplate = WbPaperTemplate.DOTS,
     val strokes: List<WbStroke> = emptyList(),
+    val images: List<WbImage> = emptyList(),
 )
 
 @Serializable
@@ -144,6 +156,16 @@ data class NotebookMeta(
     val sections: List<SectionMeta> = emptyList(),
     @SerialName("work_dir")
     val workDir: String = "",
+    @SerialName("pdf_name")
+    val pdfName: String = "",
+    @SerialName("pdf_sha256")
+    val pdfSha256: String = "",
+    @SerialName("pdf_page_count")
+    val pdfPageCount: Int = 0,
+    @SerialName("pdf_last_page")
+    val pdfLastPage: Int = 0,
+    @SerialName("pdf_recent_pages")
+    val pdfRecentPages: List<Int> = emptyList(),
 )
 
 @Serializable

@@ -3,6 +3,7 @@ package com.whiteboard2.sync
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.model.NotebookMeta
 import com.whiteboard2.model.WbDocument
+import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbPoint
@@ -93,11 +94,13 @@ data class SyncPage(
     val id: String = "page-1",
     val background: WbPaperTemplate = WbPaperTemplate.DOTS,
     val strokes: List<SyncStroke> = emptyList(),
+    val images: List<WbImage> = emptyList(),
 ) {
     fun toWbPage(): WbPage = WbPage(
         id = id,
         background = background,
         strokes = strokes.map { it.toWbStroke() },
+        images = images,
     )
 
     companion object {
@@ -105,6 +108,7 @@ data class SyncPage(
             id = page.id,
             background = page.background,
             strokes = page.strokes.map(SyncStroke::fromWbStroke),
+            images = page.images,
         )
     }
 }
@@ -367,6 +371,81 @@ sealed interface SyncMessage {
     @SerialName("qalc_error")
     data class QalcError(
         val message: String,
+    ) : SyncMessage
+
+    @Serializable
+    @SerialName("add_image")
+    data class AddImage(
+        @SerialName("section_id")
+        val sectionId: String,
+        @SerialName("page_index")
+        val pageIndex: Int,
+        val image: WbImage,
+    ) : SyncMessage
+
+    @Serializable
+    @SerialName("update_image")
+    data class UpdateImage(
+        @SerialName("section_id")
+        val sectionId: String,
+        @SerialName("page_index")
+        val pageIndex: Int,
+        @SerialName("image_id")
+        val imageId: String,
+        val x: Float,
+        val y: Float,
+        val width: Float,
+        val height: Float,
+    ) : SyncMessage
+
+    @Serializable
+    @SerialName("delete_image")
+    data class DeleteImage(
+        @SerialName("section_id")
+        val sectionId: String,
+        @SerialName("page_index")
+        val pageIndex: Int,
+        @SerialName("image_id")
+        val imageId: String,
+    ) : SyncMessage
+
+    @Serializable
+    @SerialName("update_pdf_state")
+    data class UpdatePdfState(
+        @SerialName("notebook_id")
+        val notebookId: String,
+        @SerialName("pdf_name")
+        val pdfName: String,
+        @SerialName("pdf_sha256")
+        val pdfSha256: String,
+        @SerialName("pdf_page_count")
+        val pdfPageCount: Int,
+        @SerialName("pdf_last_page")
+        val pdfLastPage: Int,
+        @SerialName("pdf_recent_pages")
+        val pdfRecentPages: List<Int>,
+    ) : SyncMessage
+
+    @Serializable
+    @SerialName("request_pdf")
+    data class RequestPdf(
+        @SerialName("notebook_id")
+        val notebookId: String,
+        @SerialName("pdf_sha256")
+        val pdfSha256: String,
+    ) : SyncMessage
+
+    @Serializable
+    @SerialName("pdf_chunk")
+    data class PdfChunk(
+        @SerialName("pdf_sha256")
+        val pdfSha256: String,
+        @SerialName("chunk_index")
+        val chunkIndex: Int,
+        @SerialName("total_chunks")
+        val totalChunks: Int,
+        @SerialName("data_base64")
+        val dataBase64: String,
     ) : SyncMessage
 }
 

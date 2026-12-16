@@ -29,7 +29,7 @@ fun safePdfSlug(raw: String): String {
 
 fun trimTrailingEmptyPages(pages: List<InkPage>): List<InkPage> {
     if (pages.isEmpty()) return listOf(InkPage())
-    val lastNonEmptyIndex = pages.indexOfLast { it.strokes.isNotEmpty() }
+    val lastNonEmptyIndex = pages.indexOfLast { it.strokes.isNotEmpty() || it.images.isNotEmpty() }
     if (lastNonEmptyIndex < 0) return listOf(pages.first())
     return pages.subList(0, lastNonEmptyIndex + 1).toList()
 }

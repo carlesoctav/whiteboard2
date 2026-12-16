@@ -19,6 +19,7 @@ import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.sync.SyncPage
 import com.whiteboard2.sync.SyncStroke
 import com.whiteboard2.app.ink.InkDocument
+import com.whiteboard2.app.ink.InkImage
 import com.whiteboard2.app.ink.InkPoint
 import com.whiteboard2.app.ink.InkStroke
 import com.whiteboard2.app.ink.InkTool
@@ -34,7 +35,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 data class SectionKey(val notebookId: String, val sectionId: String)
 
@@ -192,6 +199,78 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             pushWorkspaceSync(manifest)
             syncClient.sendDatabaseSnapshot()
         }
+    }
+
+    fun attachNotebookPdf(notebookId: String, pdfName: String, pdfSha256: String, pageCount: Int) {
+        val initialRecent = if (pageCount > 0) listOf(0) else emptyList()
+        viewModelScope.launch {
+            val manifest = withContext(dbDispatcher) {
+                store.updateNotebookPdf(
+                    notebookId = notebookId,
+                    pdfName = pdfName,
+                    pdfSha256 = pdfSha256,
+                    pdfPageCount = pageCount,
+                    pdfLastPage = 0,
+                    pdfRecentPages = initialRecent,
+                )
+            }
+            applyManifestToState(manifest)
+            syncClient.send(
+                SyncMessage.UpdatePdfState(
+                    notebookId = notebookId,
+                    pdfName = pdfName,
+                    pdfSha256 = pdfSha256,
+                    pdfPageCount = pageCount,
+                    pdfLastPage = 0,
+                    pdfRecentPages = initialRecent,
+                ),
+            )
+            syncClient.sendDatabaseSnapshot()
+        }
+    }
+
+    fun recordPdfPageOpened(pageIndex: Int) {
+        val notebookId = _uiState.value.activeNotebookId
+        if (notebookId.isBlank()) return
+        viewModelScope.launch {
+            val manifest = withContext(dbDispatcher) { store.recordPdfPageOpened(notebookId, pageIndex) }
+            applyManifestToState(manifest)
+            val nb = manifest.notebooks.firstOrNull { it.id == notebookId } ?: return@launch
+            syncClient.send(
+                SyncMessage.UpdatePdfState(
+                    notebookId = nb.id,
+                    pdfName = nb.pdfName,
+                    pdfSha256 = nb.pdfSha256,
+                    pdfPageCount = nb.pdfPageCount,
+                    pdfLastPage = nb.pdfLastPage,
+                    pdfRecentPages = nb.pdfRecentPages,
+                ),
+            )
+        }
+    }
+
+    fun pasteImageToActivePage(
+        pageIndex: Int,
+        pngBytes: ByteArray,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+    ) {
+        val section = sectionId()
+        val image = InkImage(
+            id = "img-${UUID.randomUUID()}",
+            x = x,
+            y = y,
+            width = w,
+            height = h,
+            pngBytes = pngBytes,
+        )
+        val wb = image.toWb()
+        val msg = SyncMessage.AddImage(sectionId = section, pageIndex = pageIndex, image = wb)
+        viewModelScope.launch(dbDispatcher) { store.insertPageImage(section, pageIndex, wb) }
+        _remoteCanvasEvents.tryEmit(msg)
+        syncClient.send(msg)
     }
 
     fun renameNotebook(notebookId: String, name: String) {
@@ -550,6 +629,38 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 withContext(dbDispatcher) { store.setPageBackground(message.sectionId, message.pageIndex, message.background) }
                 emitIfActiveSection(message.sectionId, message)
             }
+            is SyncMessage.AddImage -> {
+                withContext(dbDispatcher) { store.insertPageImage(message.sectionId, message.pageIndex, message.image) }
+                emitIfActiveSection(message.sectionId, message)
+            }
+            is SyncMessage.UpdateImage -> {
+                withContext(dbDispatcher) {
+                    store.updatePageImage(message.sectionId, message.imageId, message.x, message.y, message.width, message.height)
+                }
+                emitIfActiveSection(message.sectionId, message)
+            }
+            is SyncMessage.DeleteImage -> {
+                withContext(dbDispatcher) { store.deletePageImage(message.sectionId, message.imageId) }
+                emitIfActiveSection(message.sectionId, message)
+            }
+            is SyncMessage.UpdatePdfState -> {
+                val manifest = withContext(dbDispatcher) {
+                    store.updateNotebookPdf(
+                        notebookId = message.notebookId,
+                        pdfName = message.pdfName,
+                        pdfSha256 = message.pdfSha256,
+                        pdfPageCount = message.pdfPageCount,
+                        pdfLastPage = message.pdfLastPage,
+                        pdfRecentPages = message.pdfRecentPages,
+                    )
+                }
+                applyManifestToState(manifest)
+            }
+            is SyncMessage.RequestPdf -> {
+                viewModelScope.launch(Dispatchers.IO) {
+                    streamPdfToDesktop(message.notebookId, message.pdfSha256)
+                }
+            }
             is SyncMessage.QalcError -> _qalcErrors.emit(message.message)
             // Android is authoritative: never overwrite local state from these.
             is SyncMessage.WorkspaceSync,
@@ -558,7 +669,48 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             is SyncMessage.Ping,
             is SyncMessage.Pong,
             is SyncMessage.OpenQalc,
+            is SyncMessage.PdfChunk,
             -> Unit
+        }
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun streamPdfToDesktop(notebookId: String, expectedSha256: String) {
+        val pdfFile = File(File(getApplication<Application>().filesDir, "pdfs"), "$notebookId.pdf")
+        if (!pdfFile.exists()) return
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(pdfFile).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+        if (actualSha256 != expectedSha256) return
+
+        val fileSize = pdfFile.length()
+        val totalChunks = maxOf(1, ((fileSize + PDF_CHUNK_BYTES - 1) / PDF_CHUNK_BYTES).toInt())
+        FileInputStream(pdfFile).use { input ->
+            val buf = ByteArray(PDF_CHUNK_BYTES)
+            for (idx in 0 until totalChunks) {
+                var offset = 0
+                while (offset < PDF_CHUNK_BYTES) {
+                    val read = input.read(buf, offset, PDF_CHUNK_BYTES - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                val chunk = if (offset == PDF_CHUNK_BYTES) buf else buf.copyOf(offset)
+                syncClient.send(
+                    SyncMessage.PdfChunk(
+                        pdfSha256 = expectedSha256,
+                        chunkIndex = idx,
+                        totalChunks = totalChunks,
+                        dataBase64 = Base64.encode(chunk),
+                    ),
+                )
+            }
         }
     }
 
@@ -589,5 +741,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private companion object {
         const val PREFS_NAME = "whiteboard2_app_prefs"
         const val KEY_IS_DARK = "is_dark"
+        const val PDF_CHUNK_BYTES = 256 * 1024
     }
 }

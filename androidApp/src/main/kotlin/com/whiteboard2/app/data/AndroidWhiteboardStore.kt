@@ -15,10 +15,13 @@ import com.whiteboard2.model.NotebookMeta
 import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
 import com.whiteboard2.model.SectionMeta
 import com.whiteboard2.model.WbDocument
+import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbStroke
 import java.util.UUID
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 private const val LOCAL = WhiteboardSchema.SOURCE_LOCAL
 
@@ -78,6 +81,56 @@ class AndroidWhiteboardStore(context: Context) {
         readManifest(db)
     }
 
+    fun updateNotebookPdf(
+        notebookId: String,
+        pdfName: String,
+        pdfSha256: String,
+        pdfPageCount: Int,
+        pdfLastPage: Int,
+        pdfRecentPages: List<Int>,
+    ): NotebookManifest = synchronized(dbLock) {
+        val db = readyDb()
+        db.update(
+            "notebooks",
+            ContentValues().apply {
+                put("pdf_name", pdfName)
+                put("pdf_sha256", pdfSha256)
+                put("pdf_page_count", pdfPageCount)
+                put("pdf_last_page", pdfLastPage)
+                put("pdf_recent_pages", WhiteboardSchema.encodeRecentPages(pdfRecentPages))
+                put("updated_at", System.currentTimeMillis())
+            },
+            "source = ? AND id = ?",
+            arrayOf(LOCAL, notebookId),
+        )
+        readManifest(db)
+    }
+
+    fun recordPdfPageOpened(notebookId: String, pageIndex: Int): NotebookManifest = synchronized(dbLock) {
+        val db = readyDb()
+        db.transaction {
+            val currentRecent = db.rawQuery(
+                "SELECT pdf_recent_pages FROM notebooks WHERE source = ? AND id = ?",
+                arrayOf(LOCAL, notebookId),
+            ).use { c ->
+                c.moveToFirst()
+                WhiteboardSchema.decodeRecentPages(c.getString(0))
+            }
+            val nextRecent = (listOf(pageIndex) + currentRecent.filter { it != pageIndex }).take(5)
+            db.update(
+                "notebooks",
+                ContentValues().apply {
+                    put("pdf_last_page", pageIndex)
+                    put("pdf_recent_pages", WhiteboardSchema.encodeRecentPages(nextRecent))
+                    put("updated_at", System.currentTimeMillis())
+                },
+                "source = ? AND id = ?",
+                arrayOf(LOCAL, notebookId),
+            )
+            readManifest(db)
+        }
+    }
+
     fun renameNotebook(notebookId: String, name: String): NotebookManifest = synchronized(dbLock) {
         val db = readyDb()
         db.update(
@@ -97,6 +150,11 @@ class AndroidWhiteboardStore(context: Context) {
         db.transaction {
             db.execSQL(
                 "DELETE FROM strokes WHERE source = ? AND section_id IN " +
+                    "(SELECT id FROM sections WHERE source = ? AND notebook_id = ?)",
+                arrayOf(LOCAL, LOCAL, notebookId),
+            )
+            db.execSQL(
+                "DELETE FROM page_images WHERE source = ? AND section_id IN " +
                     "(SELECT id FROM sections WHERE source = ? AND notebook_id = ?)",
                 arrayOf(LOCAL, LOCAL, notebookId),
             )
@@ -149,6 +207,7 @@ class AndroidWhiteboardStore(context: Context) {
         val now = System.currentTimeMillis()
         db.transaction {
             db.delete("strokes", "source = ? AND section_id = ?", arrayOf(LOCAL, sectionId))
+            db.delete("page_images", "source = ? AND section_id = ?", arrayOf(LOCAL, sectionId))
             db.delete("sections", "source = ? AND id = ? AND notebook_id = ?", arrayOf(LOCAL, sectionId, notebookId))
             val remaining = count(
                 db,
@@ -178,6 +237,7 @@ class AndroidWhiteboardStore(context: Context) {
     // Section document load
     // ---------------------------------------------------------------------------------------
 
+    @OptIn(ExperimentalEncodingApi::class)
     fun loadSectionDocument(sectionId: String): WbDocument = synchronized(dbLock) {
         val db = readyDb()
         val (activePage, sheetHeight) = db.rawQuery(
@@ -217,7 +277,34 @@ class AndroidWhiteboardStore(context: Context) {
             }
         }
 
-        val pages = pageRows.map { (id, bg) -> WbPage(id = id, background = bg, strokes = strokesByPage[id].orEmpty()) }
+        val imagesByPage = HashMap<String, MutableList<WbImage>>()
+        db.rawQuery(
+            "SELECT page_id, id, x, y, width, height, png_blob " +
+                "FROM page_images WHERE source = ? AND section_id = ? ORDER BY page_id ASC, z_order ASC",
+            arrayOf(LOCAL, sectionId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                imagesByPage.getOrPut(c.getString(0)) { mutableListOf() }.add(
+                    WbImage(
+                        id = c.getString(1),
+                        x = c.getFloat(2),
+                        y = c.getFloat(3),
+                        width = c.getFloat(4),
+                        height = c.getFloat(5),
+                        pngBase64 = Base64.encode(c.getBlob(6)),
+                    ),
+                )
+            }
+        }
+
+        val pages = pageRows.map { (id, bg) ->
+            WbPage(
+                id = id,
+                background = bg,
+                strokes = strokesByPage[id].orEmpty(),
+                images = imagesByPage[id].orEmpty(),
+            )
+        }
         WbDocument(
             activePage = activePage.coerceIn(0, pages.lastIndex),
             pages = pages,
@@ -254,6 +341,62 @@ class AndroidWhiteboardStore(context: Context) {
                 touchSection(db, sectionId, System.currentTimeMillis())
             }
         }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    fun insertPageImage(sectionId: String, pageIndex: Int, image: WbImage) = synchronized(dbLock) {
+        val db = readyDb()
+        db.transaction {
+            val pageId = pageIdAt(db, sectionId, pageIndex)
+            val z = db.rawQuery(
+                "SELECT COALESCE(MAX(z_order), -1) + 1 FROM page_images WHERE source = ? AND section_id = ? AND page_id = ?",
+                arrayOf(LOCAL, sectionId, pageId),
+            ).use { c ->
+                c.moveToFirst()
+                c.getInt(0)
+            }
+            val values = ContentValues().apply {
+                put("source", LOCAL)
+                put("section_id", sectionId)
+                put("page_id", pageId)
+                put("id", image.id)
+                put("x", image.x)
+                put("y", image.y)
+                put("width", image.width)
+                put("height", image.height)
+                put("z_order", z)
+                put("png_blob", Base64.decode(image.pngBase64))
+            }
+            db.insertWithOnConflict("page_images", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            touchSection(db, sectionId, System.currentTimeMillis())
+        }
+    }
+
+    fun updatePageImage(sectionId: String, imageId: String, x: Float, y: Float, width: Float, height: Float) =
+        synchronized(dbLock) {
+            val db = readyDb()
+            db.transaction {
+                db.update(
+                    "page_images",
+                    ContentValues().apply {
+                        put("x", x)
+                        put("y", y)
+                        put("width", width)
+                        put("height", height)
+                    },
+                    "source = ? AND section_id = ? AND id = ?",
+                    arrayOf(LOCAL, sectionId, imageId),
+                )
+                touchSection(db, sectionId, System.currentTimeMillis())
+            }
+        }
+
+    fun deletePageImage(sectionId: String, imageId: String) = synchronized(dbLock) {
+        val db = readyDb()
+        db.transaction {
+            db.delete("page_images", "source = ? AND section_id = ? AND id = ?", arrayOf(LOCAL, sectionId, imageId))
+            touchSection(db, sectionId, System.currentTimeMillis())
+        }
+    }
 
     fun deleteStrokes(sectionId: String, strokeIds: List<String>) = synchronized(dbLock) {
         val db = readyDb()
@@ -312,6 +455,7 @@ class AndroidWhiteboardStore(context: Context) {
             if (pageCount <= 1) return@transaction
             val pageId = pageIdAt(db, sectionId, pageIndex)
             db.delete("strokes", "source = ? AND section_id = ? AND page_id = ?", arrayOf(LOCAL, sectionId, pageId))
+            db.delete("page_images", "source = ? AND section_id = ? AND page_id = ?", arrayOf(LOCAL, sectionId, pageId))
             db.delete(
                 "pages",
                 "source = ? AND section_id = ? AND page_index = ?",
@@ -441,7 +585,8 @@ class AndroidWhiteboardStore(context: Context) {
         }
 
         val notebooks = db.rawQuery(
-            "SELECT id, name, color, updated_at, work_dir FROM notebooks WHERE source = ? ORDER BY sort_order ASC, id ASC",
+            "SELECT id, name, color, updated_at, work_dir, pdf_name, pdf_sha256, pdf_page_count, pdf_last_page, pdf_recent_pages " +
+                "FROM notebooks WHERE source = ? ORDER BY sort_order ASC, id ASC",
             arrayOf(LOCAL),
         ).use { c ->
             buildList {
@@ -455,6 +600,11 @@ class AndroidWhiteboardStore(context: Context) {
                             updatedAt = c.getLong(3),
                             sections = sectionsByNotebook[id].orEmpty(),
                             workDir = c.getString(4),
+                            pdfName = c.getString(5),
+                            pdfSha256 = c.getString(6),
+                            pdfPageCount = c.getInt(7),
+                            pdfLastPage = c.getInt(8),
+                            pdfRecentPages = WhiteboardSchema.decodeRecentPages(c.getString(9)),
                         ),
                     )
                 }

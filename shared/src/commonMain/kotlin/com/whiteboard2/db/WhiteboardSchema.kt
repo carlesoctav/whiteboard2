@@ -34,6 +34,11 @@ object WhiteboardSchema {
             name TEXT NOT NULL,
             color TEXT NOT NULL,
             work_dir TEXT NOT NULL DEFAULT '',
+            pdf_name TEXT NOT NULL DEFAULT '',
+            pdf_sha256 TEXT NOT NULL DEFAULT '',
+            pdf_page_count INTEGER NOT NULL DEFAULT 0,
+            pdf_last_page INTEGER NOT NULL DEFAULT 0,
+            pdf_recent_pages TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (source, id)
@@ -88,6 +93,27 @@ object WhiteboardSchema {
             ON strokes(source, section_id, page_id, z_order)
     """
 
+    const val CREATE_PAGE_IMAGES = """
+        CREATE TABLE IF NOT EXISTS page_images (
+            source TEXT NOT NULL DEFAULT 'local',
+            section_id TEXT NOT NULL,
+            page_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            width REAL NOT NULL,
+            height REAL NOT NULL,
+            z_order INTEGER NOT NULL,
+            png_blob BLOB NOT NULL,
+            PRIMARY KEY (source, section_id, id)
+        )
+    """
+
+    const val CREATE_IDX_PAGE_IMAGES_PAGE = """
+        CREATE INDEX IF NOT EXISTS idx_page_images_page
+            ON page_images(source, section_id, page_id, z_order)
+    """
+
     const val CREATE_APP_META = """
         CREATE TABLE IF NOT EXISTS app_meta (
             key TEXT PRIMARY KEY,
@@ -101,6 +127,8 @@ object WhiteboardSchema {
         CREATE_PAGES,
         CREATE_STROKES,
         CREATE_IDX_STROKES_PAGE,
+        CREATE_PAGE_IMAGES,
+        CREATE_IDX_PAGE_IMAGES_PAGE,
         CREATE_APP_META,
     )
 
@@ -214,4 +242,9 @@ object WhiteboardSchema {
             encodedInputs = null,
         )
     }
+
+    fun encodeRecentPages(pages: List<Int>): String = pages.joinToString(",")
+
+    fun decodeRecentPages(raw: String): List<Int> =
+        raw.split(",").mapNotNull { it.trim().toIntOrNull() }
 }

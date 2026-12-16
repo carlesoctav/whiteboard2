@@ -24,7 +24,7 @@ wb2 context [--source android|local]
 ```
 
 - Defaults to `android` if a synced tablet DB exists, else `local`.
-- Shows the source/device name, the last 5 most recently updated pages (with active `*` marker, notebook/section/page number, stroke count, and exact `wb2 render ...` command), and the `.qalc` companion folder (`/home/carlesoctav/personal/wb2`) with up to 10 most recently modified `.qalc` files.
+- Shows the source/device name, the last 5 most recently updated pages (with active `*` marker, notebook/section/page number, stroke count, and exact `wb2 render ...` command), attached notebook PDFs (filename, page count, last 5 opened 1-based PDF page numbers, and the synced local PDF file path under `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` which you can inspect directly with `read_file`), and the `.qalc` companion folder (`/home/carlesoctav/personal/wb2`) with up to 10 most recently modified `.qalc` files.
 
 ### 2. List notebooks, sections, and pages
 
@@ -65,11 +65,11 @@ wb2 skill [--install]
 
 ## Workflow
 
-1. For a quick overview of recent pages and companion `.qalc` files, run:
+1. For a quick overview of recent pages, attached notebook PDFs, and companion `.qalc` files, run:
    ```bash
    wb2 context
    ```
-   Then run the printed `wb2 render ...` command (or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`).
+   Then run the printed `wb2 render ...` command, inspect any synced notebook PDF directly with `read_file` on its printed `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` path (using the printed last 5 PDF pages for context), or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`.
 2. If the user asks about "my whiteboard" or "current page", render directly:
    ```bash
    wb2 render -o /tmp/wb2-page.png

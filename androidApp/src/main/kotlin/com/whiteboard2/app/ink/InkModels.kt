@@ -83,10 +83,21 @@ data class InkStroke(
 )
 
 @Serializable
+data class InkImage(
+    val id: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val pngBytes: ByteArray,
+)
+
+@Serializable
 data class InkPage(
     val strokes: List<InkStroke> = emptyList(),
     val id: String = "page-1",
     val background: PaperTemplate = PaperTemplate.DOTS,
+    val images: List<InkImage> = emptyList(),
 )
 
 @Serializable

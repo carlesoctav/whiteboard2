@@ -5,11 +5,13 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.os.Build
 import android.util.AttributeSet
 import android.view.MotionEvent
@@ -63,7 +65,7 @@ class InkCanvasView @JvmOverloads constructor(
         private const val TOP_BAR_TAP_ZONE_DP = 96f
         private const val TOP_BAR_TAP_SLOP_DP = 18f
         private const val TOP_BAR_TAP_MAX_MS = 300L
-        private const val SWIPE_UP_PREVIEW_LABEL = "Swipe up · Course"
+        private const val SWIPE_UP_PREVIEW_LABEL = "Swipe up · PDF"
         private const val PAGE_SLIDE_INCOMING_FRACTION = 0.22f
         private const val PAGE_SLIDE_COMMIT_DURATION_MS = 180L
         private const val PAGE_SLIDE_CANCEL_DURATION_MS = 140L
@@ -108,6 +110,10 @@ class InkCanvasView @JvmOverloads constructor(
             val strokeCount = page.strokes.size
             val decodedFreehand = arrayOfNulls<Stroke>(strokeCount)
             var maxY = 0f
+            for (img in page.images) {
+                val bottom = img.y + img.height
+                if (bottom.isFinite() && bottom > maxY) maxY = bottom
+            }
             for (i in 0 until strokeCount) {
                 val stroke = page.strokes[i]
                 if (stroke.tool == InkTool.ERASER) continue
@@ -147,6 +153,18 @@ class InkCanvasView @JvmOverloads constructor(
                 lightTheme = printLightMode,
                 paints = paints,
             )
+
+            for (img in page.images) {
+                val bmp = BitmapFactory.decodeByteArray(img.pngBytes, 0, img.pngBytes.size) ?: continue
+                paints.reusableImageRect.set(
+                    img.x * scale,
+                    img.y * scale,
+                    (img.x + img.width) * scale,
+                    (img.y + img.height) * scale,
+                )
+                canvas.drawBitmap(bmp, null, paints.reusableImageRect, paints.bitmapPaint)
+                bmp.recycle()
+            }
 
             val strokeRenderer = offscreenStrokeRenderer.get()!!
             var inLogicalMatrix = false
@@ -439,6 +457,7 @@ class InkCanvasView @JvmOverloads constructor(
         val id: String,
         var background: PaperTemplate,
         val strokes: MutableList<CanvasStroke>,
+        val images: MutableList<InkImage> = mutableListOf(),
     )
 
     private data class PendingWetStroke(
@@ -495,6 +514,8 @@ class InkCanvasView @JvmOverloads constructor(
             style = Paint.Style.STROKE
             strokeWidth = 2.5f
         }
+        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val reusableImageRect = RectF()
         val reusableHeadPath = Path()
         val reusableStrokePath = Path()
     }
@@ -509,6 +530,18 @@ class InkCanvasView @JvmOverloads constructor(
             val page = currentPage()
 
             canvas.drawBitmap(ensureBackgroundBitmap(w, h, page.background), 0f, 0f, null)
+
+            for (i in 0 until page.images.size) {
+                val img = page.images[i]
+                val bmp = getOrDecodeImageBitmap(img) ?: continue
+                uiPaints.reusableImageRect.set(
+                    img.x * scale,
+                    img.y * scale,
+                    (img.x + img.width) * scale,
+                    (img.y + img.height) * scale,
+                )
+                canvas.drawBitmap(bmp, null, uiPaints.reusableImageRect, uiPaints.bitmapPaint)
+            }
 
             var inLogicalMatrix = false
             for (i in 0 until page.strokes.size) {
@@ -614,6 +647,7 @@ class InkCanvasView @JvmOverloads constructor(
 
     private val localUndoByPage: MutableMap<String, ArrayDeque<LocalUndoDelta>> = mutableMapOf()
     private val localRedoByPage: MutableMap<String, ArrayDeque<LocalUndoDelta>> = mutableMapOf()
+    private val imageBitmapCache: HashMap<String, Bitmap> = HashMap()
 
     // Stylus prediction & active gesture state
     private val motionEventPredictor: MotionEventPredictor = MotionEventPredictor.newInstance(this)
@@ -756,6 +790,7 @@ class InkCanvasView @JvmOverloads constructor(
         }
         resetFingerNav()
         releaseBackgroundBitmap()
+        clearImageBitmapCache()
         super.onDetachedFromWindow()
     }
 
@@ -835,6 +870,7 @@ class InkCanvasView @JvmOverloads constructor(
         }
 
         pages.clear()
+        clearImageBitmapCache()
         if (doc.pages.isEmpty()) {
             pages.add(MutablePage(id = "page-1", background = PaperTemplate.DOTS, strokes = mutableListOf()))
         } else {
@@ -882,7 +918,30 @@ class InkCanvasView @JvmOverloads constructor(
                         )
                     }
                 }
-                pages.add(MutablePage(id = pageId, background = page.background, strokes = loadedStrokes))
+                val loadedImages = ArrayList<InkImage>(page.images.size)
+                for (j in 0 until page.images.size) {
+                    val img = page.images[j]
+                    loadedImages.add(
+                        if (coordScale == 1f) {
+                            img
+                        } else {
+                            img.copy(
+                                x = img.x * coordScale,
+                                y = img.y * coordScale,
+                                width = img.width * coordScale,
+                                height = img.height * coordScale,
+                            )
+                        },
+                    )
+                }
+                pages.add(
+                    MutablePage(
+                        id = pageId,
+                        background = page.background,
+                        strokes = loadedStrokes,
+                        images = loadedImages,
+                    ),
+                )
             }
         }
         activePageIndex = doc.activePage.coerceIn(0, pages.lastIndex)
@@ -935,6 +994,7 @@ class InkCanvasView @JvmOverloads constructor(
                     strokes = exportedStrokes,
                     id = page.id,
                     background = page.background,
+                    images = page.images.toList(),
                 )
             },
             canvasWidth = PORTRAIT_SHEET_WIDTH,
@@ -975,7 +1035,15 @@ class InkCanvasView @JvmOverloads constructor(
 
     fun activePaperTemplate(): PaperTemplate = currentPage().background
 
-    fun isCurrentPageEmpty(): Boolean = currentPage().strokes.isEmpty()
+    fun isCurrentPageEmpty(): Boolean = currentPage().strokes.isEmpty() && currentPage().images.isEmpty()
+
+    fun addImageToActivePage(image: InkImage) {
+        val page = currentPage()
+        if (page.images.any { it.id == image.id }) return
+        page.images.add(image)
+        dryInkView.invalidate()
+        onDocumentMutated?.invoke()
+    }
 
     fun canUndo(): Boolean = undoRedoPair().first
 
@@ -1330,6 +1398,32 @@ class InkCanvasView @JvmOverloads constructor(
         if (pages.all { it.background == background }) return
         for (p in pages) p.background = background
         dryInkView.invalidate()
+    }
+
+    fun applyRemoteAddImage(pageIndex: Int, image: InkImage) {
+        if (pageIndex !in pages.indices) return
+        val page = pages[pageIndex]
+        if (page.images.any { it.id == image.id }) return
+        page.images.add(image)
+        if (pageIndex == activePageIndex) dryInkView.invalidate()
+    }
+
+    fun applyRemoteUpdateImage(pageIndex: Int, imageId: String, x: Float, y: Float, width: Float, height: Float) {
+        if (pageIndex !in pages.indices) return
+        val page = pages[pageIndex]
+        val idx = page.images.indexOfFirst { it.id == imageId }
+        if (idx < 0) return
+        page.images[idx] = page.images[idx].copy(x = x, y = y, width = width, height = height)
+        if (pageIndex == activePageIndex) dryInkView.invalidate()
+    }
+
+    fun applyRemoteDeleteImage(pageIndex: Int, imageId: String) {
+        if (pageIndex !in pages.indices) return
+        val page = pages[pageIndex]
+        if (page.images.removeAll { it.id == imageId }) {
+            imageBitmapCache.remove(imageId)?.recycle()
+            if (pageIndex == activePageIndex) dryInkView.invalidate()
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2541,6 +2635,21 @@ class InkCanvasView @JvmOverloads constructor(
         backgroundBitmap = null
         backgroundCanvas = null
         cachedBgTemplate = null
+    }
+
+    private fun getOrDecodeImageBitmap(image: InkImage): Bitmap? {
+        val cached = imageBitmapCache[image.id]
+        if (cached != null && !cached.isRecycled) return cached
+        val decoded = BitmapFactory.decodeByteArray(image.pngBytes, 0, image.pngBytes.size) ?: return null
+        imageBitmapCache[image.id] = decoded
+        return decoded
+    }
+
+    private fun clearImageBitmapCache() {
+        for (bmp in imageBitmapCache.values) {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        imageBitmapCache.clear()
     }
 }
 

@@ -38,11 +38,14 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Canvas
@@ -57,6 +60,7 @@ import com.whiteboard2.ink.strokeIntersectsEraserSegment
 import com.whiteboard2.ink.toComposePaths
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
+import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbPoint
@@ -65,12 +69,15 @@ import com.whiteboard2.model.WbTool
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import java.io.File
 import javax.imageio.ImageIO
+import kotlin.io.encoding.Base64
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import org.jetbrains.skia.Image as SkiaImage
 
 private const val ERASER_RADIUS = 12f
 private const val PAPER_STEP = 32f
@@ -80,8 +87,13 @@ class StrokeRender(val stroke: Stroke?, val paths: List<Path>)
 
 class StrokeRenderCache {
     private val map = HashMap<String, StrokeRender>()
+    private val imageMap = HashMap<String, ImageBitmap>()
 
     fun get(stroke: WbStroke): StrokeRender = map.getOrPut(stroke.id) { build(stroke) }
+
+    fun getImage(image: WbImage): ImageBitmap = imageMap.getOrPut(image.id) {
+        SkiaImage.makeFromEncoded(Base64.decode(image.pngBase64)).toComposeImageBitmap()
+    }
 
     companion object {
         fun build(stroke: WbStroke): StrokeRender {
@@ -150,6 +162,13 @@ private fun DrawScope.drawPageContent(
     clipRect(0f, 0f, w, canvasHeight) {
         drawRect(Color(style.bgArgb), size = Size(w, canvasHeight))
         drawPaper(page.background, w, canvasHeight, style)
+        for (img in page.images) {
+            drawImage(
+                image = cache.getImage(img),
+                dstOffset = IntOffset(img.x.roundToInt(), img.y.roundToInt()),
+                dstSize = IntSize(img.width.roundToInt(), img.height.roundToInt()),
+            )
+        }
         for (s in page.strokes) if (s.id !in hidden) drawInk(s.tool, s.color, cache.get(s), style)
         for (r in remote) {
             val ws = WbStroke("remote", r.color, r.size, r.tool, r.points)

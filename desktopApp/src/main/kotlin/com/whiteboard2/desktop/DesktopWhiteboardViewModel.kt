@@ -16,6 +16,7 @@ import com.whiteboard2.model.INK_SIZES
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.WbDocument
+import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbPoint
@@ -25,8 +26,12 @@ import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.sync.SyncPoint
 import com.whiteboard2.sync.SyncStroke
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import javax.swing.SwingUtilities
 import kotlin.concurrent.thread
+import kotlin.io.encoding.Base64
 
 /** A tablet stroke that is still being drawn (StrokeBegin/StrokePoints, not yet StrokeEnd). */
 data class RemoteStroke(
@@ -45,6 +50,12 @@ private class PageHistory {
     val undo = ArrayDeque<Edit>()
     val redo = ArrayDeque<Edit>()
 }
+
+private class PdfTransfer(
+    val tempFile: File,
+    val totalChunks: Int,
+    val receivedChunks: HashMap<Int, ByteArray> = HashMap(),
+)
 
 class DesktopWhiteboardViewModel {
     val store = DesktopWhiteboardStore()
@@ -82,6 +93,10 @@ class DesktopWhiteboardViewModel {
 
     private val histories = HashMap<String, PageHistory>()
     private var historyTick by mutableIntStateOf(0)
+
+    private val pdfsDir = File(System.getProperty("user.home"), ".local/share/whiteboard2/pdfs")
+    private val pdfTransfers = HashMap<String, PdfTransfer>()
+    private val inFlightPdfRequests = HashSet<String>()
 
     private val server = DesktopSyncServer(
         onDatabase = { id, name, bytes ->
@@ -241,7 +256,44 @@ class DesktopWhiteboardViewModel {
 
     private fun applyClearPage(source: NotebookSource, sectionId: String, pageIndex: Int) {
         db(source).clearPage(sectionId, pageIndex)
-        if (viewing(source, sectionId)) updatePage(pageIndex) { it.copy(strokes = emptyList()) }
+        if (viewing(source, sectionId)) updatePage(pageIndex) { it.copy(strokes = emptyList(), images = emptyList()) }
+    }
+
+    private fun applyAddImage(source: NotebookSource, sectionId: String, pageIndex: Int, image: WbImage) {
+        val db = db(source)
+        db.insertPageImage(sectionId, db.pageId(sectionId, pageIndex), image)
+        if (viewing(source, sectionId)) {
+            updatePage(pageIndex) { p -> p.copy(images = p.images.filter { it.id != image.id } + image) }
+        }
+    }
+
+    private fun applyUpdateImage(
+        source: NotebookSource,
+        sectionId: String,
+        pageIndex: Int,
+        imageId: String,
+        x: Float,
+        y: Float,
+        width: Float,
+        height: Float,
+    ) {
+        db(source).updatePageImage(sectionId, imageId, x, y, width, height)
+        if (viewing(source, sectionId)) {
+            updatePage(pageIndex) { p ->
+                p.copy(
+                    images = p.images.map { img ->
+                        if (img.id == imageId) img.copy(x = x, y = y, width = width, height = height) else img
+                    },
+                )
+            }
+        }
+    }
+
+    private fun applyDeleteImage(source: NotebookSource, sectionId: String, pageIndex: Int, imageId: String) {
+        db(source).deletePageImage(sectionId, imageId)
+        if (viewing(source, sectionId)) {
+            updatePage(pageIndex) { p -> p.copy(images = p.images.filter { it.id != imageId }) }
+        }
     }
 
     private fun applySetBackground(source: NotebookSource, sectionId: String, pageIndex: Int, bg: WbPaperTemplate) {
@@ -371,6 +423,51 @@ class DesktopWhiteboardViewModel {
         deviceLabel = deviceName
         store.activeSource = NotebookSource.ANDROID
         reload()
+        pdfTransfers.values.forEach { it.tempFile.delete() }
+        pdfTransfers.clear()
+        inFlightPdfRequests.clear()
+        requestMissingPdfs()
+    }
+
+    private fun requestMissingPdfs() {
+        val deviceDb = store.device ?: return
+        pdfsDir.mkdirs()
+        for (nb in deviceDb.manifest().notebooks) {
+            val sha = nb.pdfSha256
+            if (sha.isBlank()) continue
+            val target = File(pdfsDir, "$sha.pdf")
+            if (!target.exists() && sha !in inFlightPdfRequests) {
+                inFlightPdfRequests.add(sha)
+                server.broadcast(SyncMessage.RequestPdf(nb.id, sha))
+            }
+        }
+    }
+
+    private fun onPdfChunk(msg: SyncMessage.PdfChunk) {
+        pdfsDir.mkdirs()
+        val transfer = pdfTransfers.getOrPut(msg.pdfSha256) {
+            PdfTransfer(
+                tempFile = File(pdfsDir, "${msg.pdfSha256}.pdf.tmp"),
+                totalChunks = msg.totalChunks,
+            )
+        }
+        transfer.receivedChunks[msg.chunkIndex] = Base64.decode(msg.dataBase64)
+        if (transfer.receivedChunks.size == transfer.totalChunks) {
+            pdfTransfers.remove(msg.pdfSha256)
+            inFlightPdfRequests.remove(msg.pdfSha256)
+            val target = File(pdfsDir, "${msg.pdfSha256}.pdf")
+            transfer.tempFile.outputStream().buffered().use { out ->
+                for (i in 0 until transfer.totalChunks) {
+                    out.write(transfer.receivedChunks[i]!!)
+                }
+            }
+            Files.move(
+                transfer.tempFile.toPath(),
+                target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
     }
 
     private fun onRemoteMessage(msg: SyncMessage) {
@@ -402,6 +499,24 @@ class DesktopWhiteboardViewModel {
                 store.device!!.setNotebookPath(msg.notebookId, msg.workDir)
                 if (activeSource == src) manifest = store.device!!.manifest()
             }
+            is SyncMessage.AddImage -> applyAddImage(src, msg.sectionId, msg.pageIndex, msg.image)
+            is SyncMessage.UpdateImage -> applyUpdateImage(
+                src, msg.sectionId, msg.pageIndex, msg.imageId, msg.x, msg.y, msg.width, msg.height,
+            )
+            is SyncMessage.DeleteImage -> applyDeleteImage(src, msg.sectionId, msg.pageIndex, msg.imageId)
+            is SyncMessage.UpdatePdfState -> {
+                store.device!!.updateNotebookPdf(
+                    msg.notebookId,
+                    msg.pdfName,
+                    msg.pdfSha256,
+                    msg.pdfPageCount,
+                    msg.pdfLastPage,
+                    msg.pdfRecentPages,
+                )
+                if (activeSource == src) manifest = store.device!!.manifest()
+                requestMissingPdfs()
+            }
+            is SyncMessage.PdfChunk -> onPdfChunk(msg)
             is SyncMessage.SetTheme -> isDark = msg.theme == "dark"
             is SyncMessage.OpenQalc -> {
                 val notebooks = (store.device?.manifest() ?: manifest).notebooks
