@@ -19,11 +19,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -34,16 +36,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -53,12 +59,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
@@ -77,6 +85,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -103,13 +112,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import com.whiteboard2.app.ink.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.app.ink.PORTRAIT_SHEET_WIDTH
-import com.whiteboard2.model.NotebookMeta
+import com.whiteboard2.model.NotebookPdfMeta
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -142,6 +152,13 @@ private val CHROME_MUTED = Color(0xFF9AA0A6)
 private val TOC_BG = Color(0xFF121316)
 private val TOC_ROW_BG = Color(0xFF1C1E24)
 private val TOC_DIVIDER = Color(0xFF2B2E36)
+private val STACK_SURFACE_BG = Color(0xFF181A20)
+private val STACK_BORDER = Color(0xFF2B2F3A)
+private val STACK_ROW_BG = Color(0xFF1F222A)
+private val STACK_ACTIVE_BG = Color(0x263B82F6)
+private val STACK_ACTIVE_BORDER = Color(0x553B82F6)
+private val STACK_ACCENT = Color(0xFF60A5FA)
+private val STACK_PROGRESS_TRACK = Color(0xFF2D313D)
 
 enum class PdfColorMode(
     val label: String,
@@ -245,6 +262,9 @@ private fun computeRubberBand(rawDeltaPx: Float, maxVisualPx: Float): Float {
     return if (rawDeltaPx > 0f) magnitude else -magnitude
 }
 
+private fun stripPdfExtension(name: String): String =
+    if (name.endsWith(".pdf", ignoreCase = true)) name.dropLast(4) else name
+
 private fun resolveNotebookPdfFile(
     pdfsDir: File,
     notebookId: String,
@@ -259,9 +279,14 @@ private fun resolveNotebookPdfFile(
 
 @Composable
 fun PdfReaderOverlay(
-    notebook: NotebookMeta,
-    onAttachPdf: (notebookId: String, pdfName: String, pdfSha256: String, pageCount: Int) -> Unit,
-    onPageOpened: (pageIndex: Int) -> Unit,
+    notebookId: String,
+    notebookName: String,
+    pdfs: List<NotebookPdfMeta>,
+    activePdf: NotebookPdfMeta?,
+    onAddPdf: (pdfName: String, pdfSha256: String, pageCount: Int) -> Unit,
+    onSelectPdf: (pdfSha256: String) -> Unit,
+    onRemovePdf: (pdfSha256: String) -> Unit,
+    onPageOpened: (pdfSha256: String, pageIndex: Int) -> Unit,
     onPasteImage: (pngBytes: ByteArray, x: Float, y: Float, w: Float, h: Float) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -275,17 +300,9 @@ fun PdfReaderOverlay(
         mutableStateOf(PdfColorMode.valueOf(saved))
     }
 
-    var fileReloadNonce by remember(notebook.id) { mutableIntStateOf(0) }
-    var localImportedSha by remember(notebook.id) { mutableStateOf<String?>(null) }
+    var fileReloadNonce by remember(notebookId) { mutableIntStateOf(0) }
     var isImporting by remember { mutableStateOf(false) }
-
-    val effectiveSha = localImportedSha ?: notebook.pdfSha256
-    val pdfFile = remember(notebook.id, effectiveSha, fileReloadNonce) {
-        resolveNotebookPdfFile(pdfsDir, notebook.id, effectiveSha)
-    }
-    val hasLocalPdf = remember(pdfFile.absolutePath, fileReloadNonce) {
-        pdfFile.exists() && pdfFile.length() > 0L
-    }
+    var showStackPopover by remember { mutableStateOf(false) }
 
     val openDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -297,15 +314,22 @@ fun PdfReaderOverlay(
                 importPdfFromUri(context, uri, pdfsDir)
             }
             isImporting = false
-            localImportedSha = imported.sha256
-            onAttachPdf(notebook.id, imported.displayName, imported.sha256, imported.pageCount)
+            showStackPopover = false
+            onAddPdf(imported.displayName, imported.sha256, imported.pageCount)
             fileReloadNonce += 1
         }
     }
 
-    if (!hasLocalPdf) {
+    val pdfFile = remember(notebookId, activePdf?.sha256, fileReloadNonce) {
+        if (activePdf == null) null else resolveNotebookPdfFile(pdfsDir, notebookId, activePdf.sha256)
+    }
+    val hasLocalPdf = remember(pdfFile?.absolutePath, fileReloadNonce) {
+        pdfFile != null && pdfFile.exists() && pdfFile.length() > 0L
+    }
+
+    if (activePdf == null || !hasLocalPdf) {
         EmptyPdfOverlay(
-            notebookName = notebook.name,
+            notebookName = notebookName,
             isImporting = isImporting,
             onPickPdf = { openDocLauncher.launch(arrayOf("application/pdf")) },
             onClose = onClose,
@@ -313,6 +337,59 @@ fun PdfReaderOverlay(
         return
     }
 
+    key(activePdf.sha256) {
+        PdfDocumentReader(
+            pdfFile = pdfFile!!,
+            fileReloadNonce = fileReloadNonce,
+            pdfs = pdfs,
+            activePdf = activePdf,
+            notebookName = notebookName,
+            colorMode = colorMode,
+            isImporting = isImporting,
+            showStackPopover = showStackPopover,
+            onSelectColorMode = { mode ->
+                colorMode = mode
+                prefs.edit { putString(KEY_COLOR_MODE, mode.name) }
+            },
+            onToggleStackPopover = { showStackPopover = !showStackPopover },
+            onDismissStackPopover = { showStackPopover = false },
+            onPickPdf = { openDocLauncher.launch(arrayOf("application/pdf")) },
+            onSelectPdf = { sha256 ->
+                showStackPopover = false
+                if (sha256 != activePdf.sha256) onSelectPdf(sha256)
+            },
+            onRemovePdf = { sha256 ->
+                if (pdfs.size <= 1) showStackPopover = false
+                onRemovePdf(sha256)
+            },
+            onPageOpened = { pageIndex -> onPageOpened(activePdf.sha256, pageIndex) },
+            onPasteImage = onPasteImage,
+            onClose = onClose,
+        )
+    }
+}
+
+@Composable
+private fun PdfDocumentReader(
+    pdfFile: File,
+    fileReloadNonce: Int,
+    pdfs: List<NotebookPdfMeta>,
+    activePdf: NotebookPdfMeta,
+    notebookName: String,
+    colorMode: PdfColorMode,
+    isImporting: Boolean,
+    showStackPopover: Boolean,
+    onSelectColorMode: (PdfColorMode) -> Unit,
+    onToggleStackPopover: () -> Unit,
+    onDismissStackPopover: () -> Unit,
+    onPickPdf: () -> Unit,
+    onSelectPdf: (String) -> Unit,
+    onRemovePdf: (String) -> Unit,
+    onPageOpened: (Int) -> Unit,
+    onPasteImage: (pngBytes: ByteArray, x: Float, y: Float, w: Float, h: Float) -> Unit,
+    onClose: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
     var session by remember(pdfFile.absolutePath, fileReloadNonce) { mutableStateOf<PdfRenderSession?>(null) }
 
     DisposableEffect(pdfFile.absolutePath, fileReloadNonce) {
@@ -338,7 +415,7 @@ fun PdfReaderOverlay(
         return
     }
 
-    val initialPage = notebook.pdfLastPage.coerceIn(0, activeSession.pageCount - 1)
+    val initialPage = activePdf.lastPage.coerceIn(0, activeSession.pageCount - 1)
     val pagerState = rememberPagerState(
         initialPage = initialPage,
         pageCount = { activeSession.pageCount },
@@ -356,7 +433,7 @@ fun PdfReaderOverlay(
 
     val pageBitmaps = remember(activeSession) { mutableStateMapOf<Int, Bitmap>() }
     val density = LocalDensity.current
-    val pdfTitle = notebook.pdfName.ifBlank { "${notebook.name}.pdf" }
+    val pdfTitle = stripPdfExtension(activePdf.name.ifBlank { notebookName })
 
     DisposableEffect(activeSession) {
         onDispose {
@@ -405,8 +482,10 @@ fun PdfReaderOverlay(
             ColorFilter.colorMatrix(ColorMatrix(colorMode.matrix))
         }
 
+        val gesturesBlocked = cropMode || showToc || showStackPopover
+
         val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-            if (cropMode || showToc) return@rememberTransformableState
+            if (gesturesBlocked) return@rememberTransformableState
             val nextZoom = (zoomScale * zoomChange).coerceIn(1f, 4f)
             zoomScale = nextZoom
             if (nextZoom <= 1.01f) {
@@ -432,8 +511,8 @@ fun PdfReaderOverlay(
             userScrollEnabled = false,
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(cropMode, showToc) {
-                    if (!cropMode && !showToc) {
+                .pointerInput(gesturesBlocked) {
+                    if (!gesturesBlocked) {
                         detectTapGestures(
                             onTap = { showChrome = !showChrome },
                             onDoubleTap = {
@@ -447,8 +526,8 @@ fun PdfReaderOverlay(
                         )
                     }
                 }
-                .pointerInput(cropMode, showToc, activeSession) {
-                    if (cropMode || showToc) return@pointerInput
+                .pointerInput(gesturesBlocked, activeSession) {
+                    if (gesturesBlocked) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val downPos = down.position
@@ -533,7 +612,7 @@ fun PdfReaderOverlay(
                     }
                 }
                 .then(
-                    if (!cropMode && !showToc) {
+                    if (!gesturesBlocked) {
                         Modifier.transformable(
                             state = transformState,
                             canPan = { zoomScale > 1.01f },
@@ -605,7 +684,7 @@ fun PdfReaderOverlay(
 
         // Slim ReadEra Top Bar
         AnimatedVisibility(
-            visible = showChrome && !cropMode && !showToc,
+            visible = (showChrome || showStackPopover) && !cropMode && !showToc,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -635,18 +714,67 @@ fun PdfReaderOverlay(
                             modifier = Modifier.size(20.dp),
                         )
                     }
-                    Text(
-                        text = pdfTitle,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = CHROME_FG,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 6.dp),
-                    )
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Surface(
+                            color = if (showStackPopover) Color(0x33FFFFFF) else Color(0x1AFFFFFF),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                0.5.dp,
+                                if (showStackPopover) STACK_ACTIVE_BORDER else Color(0x28FFFFFF),
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onToggleStackPopover),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = pdfTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = CHROME_FG,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (pdfs.size > 1) {
+                                    val activeIndex = pdfs.indexOfFirst { it.sha256 == activePdf.sha256 }
+                                        .coerceAtLeast(0)
+                                    Surface(
+                                        color = Color(0x29FFFFFF),
+                                        shape = RoundedCornerShape(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "${activeIndex + 1}/${pdfs.size}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CHROME_FG,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = if (showStackPopover) {
+                                        Icons.Rounded.KeyboardArrowUp
+                                    } else {
+                                        Icons.Rounded.KeyboardArrowDown
+                                    },
+                                    contentDescription = "Switch PDF",
+                                    tint = CHROME_MUTED,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
                     IconButton(
                         onClick = {
+                            onDismissStackPopover()
                             zoomScale = 1f
                             panOffset = Offset.Zero
                             cropMode = true
@@ -661,19 +789,22 @@ fun PdfReaderOverlay(
                         )
                     }
                     IconButton(
-                        onClick = { openDocLauncher.launch(arrayOf("application/pdf")) },
+                        onClick = onToggleStackPopover,
                         modifier = Modifier.size(38.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.UploadFile,
-                            contentDescription = "Change PDF",
-                            tint = CHROME_FG,
+                            imageVector = Icons.Rounded.Layers,
+                            contentDescription = "PDF stack",
+                            tint = if (showStackPopover) STACK_ACCENT else CHROME_FG,
                             modifier = Modifier.size(20.dp),
                         )
                     }
                     Box {
                         IconButton(
-                            onClick = { colorMenuExpanded = true },
+                            onClick = {
+                                onDismissStackPopover()
+                                colorMenuExpanded = true
+                            },
                             modifier = Modifier.size(38.dp),
                         ) {
                             Icon(
@@ -711,8 +842,7 @@ fun PdfReaderOverlay(
                                         null
                                     },
                                     onClick = {
-                                        colorMode = mode
-                                        prefs.edit { putString(KEY_COLOR_MODE, mode.name) }
+                                        onSelectColorMode(mode)
                                         colorMenuExpanded = false
                                     },
                                 )
@@ -725,7 +855,7 @@ fun PdfReaderOverlay(
 
         // Slim ReadEra Bottom Bar (Compact Page Counter + Slider)
         AnimatedVisibility(
-            visible = showChrome && !cropMode && !showToc,
+            visible = showChrome && !cropMode && !showToc && !showStackPopover,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -767,6 +897,24 @@ fun PdfReaderOverlay(
             }
         }
 
+        // PDF Stack Popover
+        AnimatedVisibility(
+            visible = showStackPopover && !cropMode && !showToc,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            PdfStackPopover(
+                pdfs = pdfs,
+                activePdfSha256 = activePdf.sha256,
+                isImporting = isImporting,
+                onSelectPdf = onSelectPdf,
+                onRemovePdf = onRemovePdf,
+                onAddPdf = onPickPdf,
+                onDismiss = onDismissStackPopover,
+            )
+        }
+
         // Full-Screen ReadEra-Style Table of Contents Overlay
         AnimatedVisibility(
             visible = showToc,
@@ -777,7 +925,7 @@ fun PdfReaderOverlay(
             PdfTocOverlay(
                 pdfTitle = pdfTitle,
                 pdfFile = pdfFile,
-                cacheKey = effectiveSha.ifBlank { pdfFile.absolutePath },
+                cacheKey = activePdf.sha256.ifBlank { pdfFile.absolutePath },
                 onSelectPage = { pageIdx ->
                     showToc = false
                     val target = pageIdx.coerceIn(0, activeSession.pageCount - 1)
@@ -785,6 +933,200 @@ fun PdfReaderOverlay(
                 },
                 onClose = { showToc = false },
             )
+        }
+    }
+}
+
+@Composable
+private fun PdfStackPopover(
+    pdfs: List<NotebookPdfMeta>,
+    activePdfSha256: String,
+    isImporting: Boolean,
+    onSelectPdf: (String) -> Unit,
+    onRemovePdf: (String) -> Unit,
+    onAddPdf: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x80000000))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onDismiss,
+            ),
+    ) {
+        Surface(
+            color = STACK_SURFACE_BG,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, STACK_BORDER),
+            shadowElevation = 12.dp,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 52.dp, start = 12.dp, end = 12.dp)
+                .fillMaxWidth()
+                .widthIn(max = 420.dp)
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = {},
+                ),
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "PDF Stack",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = CHROME_FG,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        color = Color(0xFF252832),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = "${pdfs.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CHROME_MUTED,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        color = Color(0x2E3B82F6),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.5.dp, Color(0x5560A5FA)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = !isImporting, onClick = onAddPdf),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (isImporting) {
+                                CircularProgressIndicator(
+                                    color = STACK_ACCENT,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    tint = STACK_ACCENT,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Text(
+                                text = "Add PDF",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = STACK_ACCENT,
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = STACK_BORDER)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    contentPadding = PaddingValues(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(items = pdfs, key = { it.sha256 }) { pdf ->
+                        val isActive = pdf.sha256 == activePdfSha256
+                        val totalPages = pdf.pageCount.coerceAtLeast(1)
+                        val currentPage = (pdf.lastPage + 1).coerceIn(1, totalPages)
+                        val progress = (currentPage.toFloat() / totalPages.toFloat()).coerceIn(0f, 1f)
+
+                        Surface(
+                            color = if (isActive) STACK_ACTIVE_BG else STACK_ROW_BG,
+                            shape = RoundedCornerShape(12.dp),
+                            border = if (isActive) BorderStroke(1.dp, STACK_ACTIVE_BORDER) else null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelectPdf(pdf.sha256) },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(28.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(if (isActive) STACK_ACCENT else Color.Transparent),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = stripPdfExtension(pdf.name.ifBlank { pdf.sha256.take(8) }),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = CHROME_FG,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "Page $currentPage / $totalPages",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CHROME_MUTED,
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(3.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(STACK_PROGRESS_TRACK),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxHeight()
+                                                    .fillMaxWidth(progress)
+                                                    .clip(RoundedCornerShape(2.dp))
+                                                    .background(if (isActive) STACK_ACCENT else Color(0xFF64748B)),
+                                            )
+                                        }
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onRemovePdf(pdf.sha256) },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remove PDF from stack",
+                                        tint = CHROME_MUTED,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

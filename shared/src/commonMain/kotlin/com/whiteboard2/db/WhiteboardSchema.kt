@@ -34,15 +34,31 @@ object WhiteboardSchema {
             name TEXT NOT NULL,
             color TEXT NOT NULL,
             work_dir TEXT NOT NULL DEFAULT '',
-            pdf_name TEXT NOT NULL DEFAULT '',
-            pdf_sha256 TEXT NOT NULL DEFAULT '',
-            pdf_page_count INTEGER NOT NULL DEFAULT 0,
-            pdf_last_page INTEGER NOT NULL DEFAULT 0,
-            pdf_recent_pages TEXT NOT NULL DEFAULT '',
+            active_pdf_sha256 TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (source, id)
         )
+    """
+
+    const val CREATE_NOTEBOOK_PDFS = """
+        CREATE TABLE IF NOT EXISTS notebook_pdfs (
+            source TEXT NOT NULL DEFAULT 'local',
+            notebook_id TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            name TEXT NOT NULL,
+            page_count INTEGER NOT NULL DEFAULT 0,
+            last_page INTEGER NOT NULL DEFAULT 0,
+            recent_pages TEXT NOT NULL DEFAULT '',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source, notebook_id, sha256),
+            FOREIGN KEY (source, notebook_id) REFERENCES notebooks(source, id) ON DELETE CASCADE
+        )
+    """
+
+    const val CREATE_IDX_NOTEBOOK_PDFS = """
+        CREATE INDEX IF NOT EXISTS idx_notebook_pdfs
+            ON notebook_pdfs(source, notebook_id, sort_order)
     """
 
     const val CREATE_SECTIONS = """
@@ -123,6 +139,8 @@ object WhiteboardSchema {
 
     val ALL_DDL: List<String> = listOf(
         CREATE_NOTEBOOKS,
+        CREATE_NOTEBOOK_PDFS,
+        CREATE_IDX_NOTEBOOK_PDFS,
         CREATE_SECTIONS,
         CREATE_PAGES,
         CREATE_STROKES,

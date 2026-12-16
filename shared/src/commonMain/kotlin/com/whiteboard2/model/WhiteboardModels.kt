@@ -147,6 +147,20 @@ data class SectionMeta(
 )
 
 @Serializable
+data class NotebookPdfMeta(
+    val sha256: String,
+    val name: String,
+    @SerialName("page_count")
+    val pageCount: Int = 0,
+    @SerialName("last_page")
+    val lastPage: Int = 0,
+    @SerialName("recent_pages")
+    val recentPages: List<Int> = emptyList(),
+    @SerialName("sort_order")
+    val sortOrder: Int = 0,
+)
+
+@Serializable
 data class NotebookMeta(
     val id: String,
     val name: String,
@@ -156,17 +170,13 @@ data class NotebookMeta(
     val sections: List<SectionMeta> = emptyList(),
     @SerialName("work_dir")
     val workDir: String = "",
-    @SerialName("pdf_name")
-    val pdfName: String = "",
-    @SerialName("pdf_sha256")
-    val pdfSha256: String = "",
-    @SerialName("pdf_page_count")
-    val pdfPageCount: Int = 0,
-    @SerialName("pdf_last_page")
-    val pdfLastPage: Int = 0,
-    @SerialName("pdf_recent_pages")
-    val pdfRecentPages: List<Int> = emptyList(),
-)
+    val pdfs: List<NotebookPdfMeta> = emptyList(),
+    @SerialName("active_pdf_sha256")
+    val activePdfSha256: String = "",
+) {
+    val activePdf: NotebookPdfMeta?
+        get() = pdfs.firstOrNull { it.sha256 == activePdfSha256 } ?: pdfs.firstOrNull()
+}
 
 @Serializable
 data class NotebookManifest(

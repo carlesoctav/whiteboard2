@@ -6,6 +6,8 @@ import com.whiteboard2.desktop.data.WorkspaceDb
 import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.ink.buildWbInkStroke
 import com.whiteboard2.ink.resolveWbBrushColorArgb
+import com.whiteboard2.model.NotebookMeta
+import com.whiteboard2.model.NotebookPdfMeta
 import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
@@ -159,22 +161,23 @@ private fun runContext(args: List<String>) {
         }
 
         val manifest = db.manifest()
-        val pdfNotebooks = manifest.notebooks
-            .filter { it.pdfSha256.isNotBlank() || it.pdfName.isNotBlank() }
-            .sortedByDescending { it.id == manifest.activeNotebookId }
-        println("pdf:")
-        if (pdfNotebooks.isEmpty()) {
-            println("  (none)")
+        val pdfsDir = File(System.getProperty("user.home"), ".local/share/whiteboard2/pdfs")
+        val activeNb = manifest.notebooks.firstOrNull { it.id == manifest.activeNotebookId }
+        val activePdf = activeNb?.activePdf
+        println("active pdf:")
+        if (activeNb != null && activePdf != null) {
+            printPdfEntry(activeNb, activePdf, pdfsDir, isActive = true)
         } else {
-            val pdfsDir = File(System.getProperty("user.home"), ".local/share/whiteboard2/pdfs")
-            for (nb in pdfNotebooks) {
-                val pageWord = if (nb.pdfPageCount == 1) "page" else "pages"
-                println("  ${nb.name}: ${nb.pdfName} (${nb.pdfPageCount} $pageWord, last: p${nb.pdfLastPage + 1})")
-                val recent = nb.pdfRecentPages.take(5).joinToString(", ") { "p${it + 1}" }.ifEmpty { "(none)" }
-                println("    last 5 pdf pages: $recent")
-                val pdfFile = File(pdfsDir, "${nb.pdfSha256}.pdf")
-                val status = if (nb.pdfSha256.isNotBlank() && pdfFile.exists()) "synced" else "not synced yet"
-                println("    file: ${pdfFile.absolutePath} ($status)")
+            println("  (none)")
+        }
+        val otherPdfs = manifest.notebooks
+            .sortedByDescending { it.id == manifest.activeNotebookId }
+            .flatMap { nb -> nb.pdfs.map { pdf -> nb to pdf } }
+            .filter { (nb, pdf) -> !(nb.id == activeNb?.id && pdf.sha256 == activePdf?.sha256) }
+        if (otherPdfs.isNotEmpty()) {
+            println("other pdfs:")
+            for ((nb, pdf) in otherPdfs) {
+                printPdfEntry(nb, pdf, pdfsDir, isActive = false)
             }
         }
 
@@ -202,6 +205,17 @@ private fun runContext(args: List<String>) {
         store.device?.close()
         store.local.close()
     }
+}
+
+private fun printPdfEntry(nb: NotebookMeta, pdf: NotebookPdfMeta, pdfsDir: File, isActive: Boolean) {
+    val mark = if (isActive) "*" else " "
+    val pageWord = if (pdf.pageCount == 1) "page" else "pages"
+    println("  $mark ${nb.name}: ${pdf.name} (${pdf.pageCount} $pageWord, last: p${pdf.lastPage + 1})")
+    val recent = pdf.recentPages.take(5).joinToString(", ") { "p${it + 1}" }.ifEmpty { "(none)" }
+    println("    last 5 pdf pages: $recent")
+    val pdfFile = File(pdfsDir, "${pdf.sha256}.pdf")
+    val status = if (pdf.sha256.isNotBlank() && pdfFile.exists()) "synced" else "not synced yet"
+    println("    file: ${pdfFile.absolutePath} ($status)")
 }
 
 private fun quoteArg(value: String): String =

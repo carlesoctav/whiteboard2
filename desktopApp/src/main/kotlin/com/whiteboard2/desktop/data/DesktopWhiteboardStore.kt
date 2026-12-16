@@ -9,6 +9,7 @@ import com.whiteboard2.model.DEFAULT_SECTION_ID
 import com.whiteboard2.model.DEFAULT_SECTION_NAME
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.NotebookMeta
+import com.whiteboard2.model.NotebookPdfMeta
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.SectionMeta
 import com.whiteboard2.model.WbDocument
@@ -50,21 +51,29 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             if ("work_dir" !in cols) {
                 st.execute("ALTER TABLE notebooks ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''")
             }
-            if ("pdf_name" !in cols) {
-                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_name TEXT NOT NULL DEFAULT ''")
+            if ("active_pdf_sha256" !in cols) {
+                st.execute("ALTER TABLE notebooks ADD COLUMN active_pdf_sha256 TEXT NOT NULL DEFAULT ''")
             }
-            if ("pdf_sha256" !in cols) {
-                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_sha256 TEXT NOT NULL DEFAULT ''")
+            if ("pdf_sha256" in cols) {
+                st.execute(
+                    """
+                    INSERT OR IGNORE INTO notebook_pdfs(source, notebook_id, sha256, name, page_count, last_page, recent_pages, sort_order)
+                    SELECT source, id, pdf_sha256, pdf_name, pdf_page_count, pdf_last_page, pdf_recent_pages, 0
+                    FROM notebooks
+                    WHERE pdf_sha256 != ''
+                    """.trimIndent(),
+                )
+                st.execute(
+                    """
+                    UPDATE notebooks
+                    SET active_pdf_sha256 = CASE WHEN active_pdf_sha256 = '' THEN pdf_sha256 ELSE active_pdf_sha256 END,
+                        pdf_sha256 = ''
+                    WHERE pdf_sha256 != ''
+                    """.trimIndent(),
+                )
             }
-            if ("pdf_page_count" !in cols) {
-                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_page_count INTEGER NOT NULL DEFAULT 0")
-            }
-            if ("pdf_last_page" !in cols) {
-                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_last_page INTEGER NOT NULL DEFAULT 0")
-            }
-            if ("pdf_recent_pages" !in cols) {
-                st.execute("ALTER TABLE notebooks ADD COLUMN pdf_recent_pages TEXT NOT NULL DEFAULT ''")
-            }
+            st.execute(WhiteboardSchema.CREATE_NOTEBOOK_PDFS)
+            st.execute(WhiteboardSchema.CREATE_IDX_NOTEBOOK_PDFS)
             st.execute(WhiteboardSchema.CREATE_PAGE_IMAGES)
             st.execute(WhiteboardSchema.CREATE_IDX_PAGE_IMAGES_PAGE)
         }
@@ -112,22 +121,36 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             source,
         ) { SectionMeta(it.getString(1), it.getString(2), it.getString(3), it.getInt(5), it.getLong(4)) }
             .groupBy { it.notebookId }
-        val notebooks = query(
-            "SELECT id, name, color, updated_at, work_dir, pdf_name, pdf_sha256, pdf_page_count, pdf_last_page, pdf_recent_pages FROM notebooks WHERE source = ? ORDER BY sort_order, updated_at",
+        val pdfsByNotebook = query(
+            """
+            SELECT notebook_id, sha256, name, page_count, last_page, recent_pages, sort_order
+            FROM notebook_pdfs WHERE source = ? ORDER BY sort_order ASC
+            """,
             source,
         ) {
+            it.getString(1) to NotebookPdfMeta(
+                sha256 = it.getString(2),
+                name = it.getString(3),
+                pageCount = it.getInt(4),
+                lastPage = it.getInt(5),
+                recentPages = WhiteboardSchema.decodeRecentPages(it.getString(6)),
+                sortOrder = it.getInt(7),
+            )
+        }.groupBy({ it.first }, { it.second })
+        val notebooks = query(
+            "SELECT id, name, color, updated_at, work_dir, active_pdf_sha256 FROM notebooks WHERE source = ? ORDER BY sort_order, updated_at",
+            source,
+        ) {
+            val id = it.getString(1)
             NotebookMeta(
-                id = it.getString(1),
+                id = id,
                 name = it.getString(2),
                 color = it.getString(3),
                 updatedAt = it.getLong(4),
-                sections = sections[it.getString(1)].orEmpty(),
+                sections = sections[id].orEmpty(),
                 workDir = it.getString(5),
-                pdfName = it.getString(6),
-                pdfSha256 = it.getString(7),
-                pdfPageCount = it.getInt(8),
-                pdfLastPage = it.getInt(9),
-                pdfRecentPages = WhiteboardSchema.decodeRecentPages(it.getString(10)),
+                pdfs = pdfsByNotebook[id].orEmpty(),
+                activePdfSha256 = it.getString(6),
             )
         }
         val activeSection = meta(WhiteboardSchema.META_ACTIVE_SECTION_ID)
@@ -253,25 +276,31 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     }
 
     @Synchronized
-    fun updateNotebookPdf(
+    fun syncNotebookPdfs(
         notebookId: String,
-        pdfName: String,
-        pdfSha256: String,
-        pdfPageCount: Int,
-        pdfLastPage: Int,
-        pdfRecentPages: List<Int>,
+        pdfs: List<NotebookPdfMeta>,
+        activePdfSha256: String,
     ) {
+        exec("DELETE FROM notebook_pdfs WHERE source = ? AND notebook_id = ?", source, notebookId)
+        for (pdf in pdfs) {
+            exec(
+                """
+                INSERT INTO notebook_pdfs(source, notebook_id, sha256, name, page_count, last_page, recent_pages, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                source,
+                notebookId,
+                pdf.sha256,
+                pdf.name,
+                pdf.pageCount,
+                pdf.lastPage,
+                WhiteboardSchema.encodeRecentPages(pdf.recentPages),
+                pdf.sortOrder,
+            )
+        }
         exec(
-            """
-            UPDATE notebooks
-            SET pdf_name = ?, pdf_sha256 = ?, pdf_page_count = ?, pdf_last_page = ?, pdf_recent_pages = ?, updated_at = ?
-            WHERE source = ? AND id = ?
-            """,
-            pdfName,
-            pdfSha256,
-            pdfPageCount,
-            pdfLastPage,
-            WhiteboardSchema.encodeRecentPages(pdfRecentPages),
+            "UPDATE notebooks SET active_pdf_sha256 = ?, updated_at = ? WHERE source = ? AND id = ?",
+            activePdfSha256,
             now(),
             source,
             notebookId,
@@ -306,6 +335,7 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     fun deleteNotebook(notebookId: String) {
         query("SELECT id FROM sections WHERE source = ? AND notebook_id = ?", source, notebookId) { it.getString(1) }
             .forEach(::deleteSection)
+        exec("DELETE FROM notebook_pdfs WHERE source = ? AND notebook_id = ?", source, notebookId)
         exec("DELETE FROM notebooks WHERE source = ? AND id = ?", source, notebookId)
     }
 

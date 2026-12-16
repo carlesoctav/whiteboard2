@@ -220,51 +220,49 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         }
     }
 
-    fun attachNotebookPdf(notebookId: String, pdfName: String, pdfSha256: String, pageCount: Int) {
-        val initialRecent = if (pageCount > 0) listOf(0) else emptyList()
+    fun addNotebookPdf(notebookId: String, pdfName: String, pdfSha256: String, pageCount: Int) {
         viewModelScope.launch {
             val manifest = withContext(dbDispatcher) {
-                store.updateNotebookPdf(
+                store.addNotebookPdf(
                     notebookId = notebookId,
-                    pdfName = pdfName,
-                    pdfSha256 = pdfSha256,
-                    pdfPageCount = pageCount,
-                    pdfLastPage = 0,
-                    pdfRecentPages = initialRecent,
+                    sha256 = pdfSha256,
+                    name = pdfName,
+                    pageCount = pageCount,
                 )
             }
             applyManifestToState(manifest)
-            syncClient.send(
-                SyncMessage.UpdatePdfState(
-                    notebookId = notebookId,
-                    pdfName = pdfName,
-                    pdfSha256 = pdfSha256,
-                    pdfPageCount = pageCount,
-                    pdfLastPage = 0,
-                    pdfRecentPages = initialRecent,
-                ),
-            )
+            val nb = manifest.notebooks.first { it.id == notebookId }
+            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
             syncClient.sendDatabaseSnapshot()
         }
     }
 
-    fun recordPdfPageOpened(pageIndex: Int) {
-        val notebookId = _uiState.value.activeNotebookId
-        if (notebookId.isBlank()) return
+    fun selectNotebookPdf(notebookId: String, pdfSha256: String) {
         viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.recordPdfPageOpened(notebookId, pageIndex) }
+            val manifest = withContext(dbDispatcher) { store.selectNotebookPdf(notebookId, pdfSha256) }
+            applyManifestToState(manifest)
+            val nb = manifest.notebooks.first { it.id == notebookId }
+            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
+        }
+    }
+
+    fun removeNotebookPdf(notebookId: String, pdfSha256: String) {
+        viewModelScope.launch {
+            val manifest = withContext(dbDispatcher) { store.removeNotebookPdf(notebookId, pdfSha256) }
+            applyManifestToState(manifest)
+            val nb = manifest.notebooks.first { it.id == notebookId }
+            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
+            syncClient.sendDatabaseSnapshot()
+        }
+    }
+
+    fun recordPdfPageOpened(notebookId: String, pdfSha256: String, pageIndex: Int) {
+        if (notebookId.isBlank() || pdfSha256.isBlank()) return
+        viewModelScope.launch {
+            val manifest = withContext(dbDispatcher) { store.recordPdfPageOpened(notebookId, pdfSha256, pageIndex) }
             applyManifestToState(manifest)
             val nb = manifest.notebooks.firstOrNull { it.id == notebookId } ?: return@launch
-            syncClient.send(
-                SyncMessage.UpdatePdfState(
-                    notebookId = nb.id,
-                    pdfName = nb.pdfName,
-                    pdfSha256 = nb.pdfSha256,
-                    pdfPageCount = nb.pdfPageCount,
-                    pdfLastPage = nb.pdfLastPage,
-                    pdfRecentPages = nb.pdfRecentPages,
-                ),
-            )
+            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
         }
     }
 
@@ -697,19 +695,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 withContext(dbDispatcher) { store.deletePageImage(message.sectionId, message.imageId) }
                 emitIfActiveSection(message.sectionId, message)
             }
-            is SyncMessage.UpdatePdfState -> {
-                val manifest = withContext(dbDispatcher) {
-                    store.updateNotebookPdf(
-                        notebookId = message.notebookId,
-                        pdfName = message.pdfName,
-                        pdfSha256 = message.pdfSha256,
-                        pdfPageCount = message.pdfPageCount,
-                        pdfLastPage = message.pdfLastPage,
-                        pdfRecentPages = message.pdfRecentPages,
-                    )
-                }
-                applyManifestToState(manifest)
-            }
             is SyncMessage.RequestPdf -> {
                 viewModelScope.launch(Dispatchers.IO) {
                     streamPdfToDesktop(message.notebookId, message.pdfSha256)
@@ -717,6 +702,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             }
             is SyncMessage.QalcError -> _qalcErrors.emit(message.message)
             // Android is authoritative: never overwrite local state from these.
+            is SyncMessage.SyncNotebookPdfs,
             is SyncMessage.WorkspaceSync,
             is SyncMessage.SectionSnapshot,
             is SyncMessage.Hello,

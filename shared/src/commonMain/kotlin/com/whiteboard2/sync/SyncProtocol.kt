@@ -2,6 +2,7 @@ package com.whiteboard2.sync
 
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.model.NotebookMeta
+import com.whiteboard2.model.NotebookPdfMeta
 import com.whiteboard2.model.WbDocument
 import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
@@ -414,20 +415,13 @@ sealed interface SyncMessage {
     ) : SyncMessage
 
     @Serializable
-    @SerialName("update_pdf_state")
-    data class UpdatePdfState(
+    @SerialName("sync_notebook_pdfs")
+    data class SyncNotebookPdfs(
         @SerialName("notebook_id")
         val notebookId: String,
-        @SerialName("pdf_name")
-        val pdfName: String,
-        @SerialName("pdf_sha256")
-        val pdfSha256: String,
-        @SerialName("pdf_page_count")
-        val pdfPageCount: Int,
-        @SerialName("pdf_last_page")
-        val pdfLastPage: Int,
-        @SerialName("pdf_recent_pages")
-        val pdfRecentPages: List<Int>,
+        val pdfs: List<NotebookPdfMeta>,
+        @SerialName("active_pdf_sha256")
+        val activePdfSha256: String,
     ) : SyncMessage
 
     @Serializable

@@ -454,13 +454,19 @@ class DesktopWhiteboardViewModel {
     private fun requestMissingPdfs() {
         val deviceDb = store.device ?: return
         pdfsDir.mkdirs()
-        for (nb in deviceDb.manifest().notebooks) {
-            val sha = nb.pdfSha256
-            if (sha.isBlank()) continue
-            val target = File(pdfsDir, "$sha.pdf")
-            if (!target.exists() && sha !in inFlightPdfRequests) {
-                inFlightPdfRequests.add(sha)
-                server.broadcast(SyncMessage.RequestPdf(nb.id, sha))
+        val m = deviceDb.manifest()
+        val notebooks = m.notebooks.sortedByDescending { it.id == m.activeNotebookId }
+        for (nb in notebooks) {
+            val activeSha = nb.activePdf?.sha256
+            val orderedPdfs = nb.pdfs.sortedByDescending { it.sha256 == activeSha }
+            for (pdf in orderedPdfs) {
+                val sha = pdf.sha256
+                if (sha.isBlank()) continue
+                val target = File(pdfsDir, "$sha.pdf")
+                if (!target.exists() && sha !in inFlightPdfRequests) {
+                    inFlightPdfRequests.add(sha)
+                    server.broadcast(SyncMessage.RequestPdf(nb.id, sha))
+                }
             }
         }
     }
@@ -499,14 +505,11 @@ class DesktopWhiteboardViewModel {
                 src, msg.sectionId, msg.pageIndex, msg.imageId, msg.x, msg.y, msg.width, msg.height,
             )
             is SyncMessage.DeleteImage -> applyDeleteImage(src, msg.sectionId, msg.pageIndex, msg.imageId)
-            is SyncMessage.UpdatePdfState -> {
-                store.device!!.updateNotebookPdf(
+            is SyncMessage.SyncNotebookPdfs -> {
+                store.device!!.syncNotebookPdfs(
                     msg.notebookId,
-                    msg.pdfName,
-                    msg.pdfSha256,
-                    msg.pdfPageCount,
-                    msg.pdfLastPage,
-                    msg.pdfRecentPages,
+                    msg.pdfs,
+                    msg.activePdfSha256,
                 )
                 if (activeSource == src) manifest = store.device!!.manifest()
                 requestMissingPdfs()

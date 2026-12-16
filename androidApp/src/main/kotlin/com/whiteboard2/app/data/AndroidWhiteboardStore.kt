@@ -12,6 +12,7 @@ import com.whiteboard2.model.DEFAULT_SECTION_ID
 import com.whiteboard2.model.DEFAULT_SECTION_NAME
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.NotebookMeta
+import com.whiteboard2.model.NotebookPdfMeta
 import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
 import com.whiteboard2.model.SectionMeta
 import com.whiteboard2.model.WbDocument
@@ -81,23 +82,61 @@ class AndroidWhiteboardStore(context: Context) {
         readManifest(db)
     }
 
-    fun updateNotebookPdf(
+    fun addNotebookPdf(
         notebookId: String,
-        pdfName: String,
-        pdfSha256: String,
-        pdfPageCount: Int,
-        pdfLastPage: Int,
-        pdfRecentPages: List<Int>,
+        sha256: String,
+        name: String,
+        pageCount: Int,
     ): NotebookManifest = synchronized(dbLock) {
+        val db = readyDb()
+        val now = System.currentTimeMillis()
+        db.transaction {
+            val exists = db.rawQuery(
+                "SELECT 1 FROM notebook_pdfs WHERE source = ? AND notebook_id = ? AND sha256 = ?",
+                arrayOf(LOCAL, notebookId, sha256),
+            ).use { it.moveToFirst() }
+            if (!exists) {
+                val nextOrder = count(
+                    db,
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM notebook_pdfs WHERE source = ? AND notebook_id = ?",
+                    LOCAL,
+                    notebookId,
+                )
+                val initialRecent = if (pageCount > 0) listOf(0) else emptyList()
+                db.insert(
+                    "notebook_pdfs",
+                    null,
+                    ContentValues().apply {
+                        put("source", LOCAL)
+                        put("notebook_id", notebookId)
+                        put("sha256", sha256)
+                        put("name", name)
+                        put("page_count", pageCount)
+                        put("last_page", 0)
+                        put("recent_pages", WhiteboardSchema.encodeRecentPages(initialRecent))
+                        put("sort_order", nextOrder)
+                    },
+                )
+            }
+            db.update(
+                "notebooks",
+                ContentValues().apply {
+                    put("active_pdf_sha256", sha256)
+                    put("updated_at", now)
+                },
+                "source = ? AND id = ?",
+                arrayOf(LOCAL, notebookId),
+            )
+            readManifest(db)
+        }
+    }
+
+    fun selectNotebookPdf(notebookId: String, sha256: String): NotebookManifest = synchronized(dbLock) {
         val db = readyDb()
         db.update(
             "notebooks",
             ContentValues().apply {
-                put("pdf_name", pdfName)
-                put("pdf_sha256", pdfSha256)
-                put("pdf_page_count", pdfPageCount)
-                put("pdf_last_page", pdfLastPage)
-                put("pdf_recent_pages", WhiteboardSchema.encodeRecentPages(pdfRecentPages))
+                put("active_pdf_sha256", sha256)
                 put("updated_at", System.currentTimeMillis())
             },
             "source = ? AND id = ?",
@@ -106,27 +145,71 @@ class AndroidWhiteboardStore(context: Context) {
         readManifest(db)
     }
 
-    fun recordPdfPageOpened(notebookId: String, pageIndex: Int): NotebookManifest = synchronized(dbLock) {
+    fun removeNotebookPdf(notebookId: String, sha256: String): NotebookManifest = synchronized(dbLock) {
         val db = readyDb()
+        val now = System.currentTimeMillis()
         db.transaction {
-            val currentRecent = db.rawQuery(
-                "SELECT pdf_recent_pages FROM notebooks WHERE source = ? AND id = ?",
+            db.delete(
+                "notebook_pdfs",
+                "source = ? AND notebook_id = ? AND sha256 = ?",
+                arrayOf(LOCAL, notebookId, sha256),
+            )
+            val currentActive = db.rawQuery(
+                "SELECT active_pdf_sha256 FROM notebooks WHERE source = ? AND id = ?",
                 arrayOf(LOCAL, notebookId),
             ).use { c ->
                 c.moveToFirst()
-                WhiteboardSchema.decodeRecentPages(c.getString(0))
+                c.getString(0)
             }
-            val nextRecent = (listOf(pageIndex) + currentRecent.filter { it != pageIndex }).take(5)
+            val nextActive = if (currentActive == sha256) {
+                db.rawQuery(
+                    "SELECT sha256 FROM notebook_pdfs WHERE source = ? AND notebook_id = ? ORDER BY sort_order ASC, sha256 ASC LIMIT 1",
+                    arrayOf(LOCAL, notebookId),
+                ).use { c ->
+                    if (c.moveToFirst()) c.getString(0) else ""
+                }
+            } else {
+                currentActive
+            }
             db.update(
                 "notebooks",
                 ContentValues().apply {
-                    put("pdf_last_page", pageIndex)
-                    put("pdf_recent_pages", WhiteboardSchema.encodeRecentPages(nextRecent))
-                    put("updated_at", System.currentTimeMillis())
+                    put("active_pdf_sha256", nextActive)
+                    put("updated_at", now)
                 },
                 "source = ? AND id = ?",
                 arrayOf(LOCAL, notebookId),
             )
+            readManifest(db)
+        }
+    }
+
+    fun recordPdfPageOpened(
+        notebookId: String,
+        sha256: String,
+        pageIndex: Int,
+    ): NotebookManifest = synchronized(dbLock) {
+        val db = readyDb()
+        val now = System.currentTimeMillis()
+        db.transaction {
+            val currentRecent = db.rawQuery(
+                "SELECT recent_pages FROM notebook_pdfs WHERE source = ? AND notebook_id = ? AND sha256 = ?",
+                arrayOf(LOCAL, notebookId, sha256),
+            ).use { c ->
+                if (!c.moveToFirst()) return@transaction readManifest(db)
+                WhiteboardSchema.decodeRecentPages(c.getString(0))
+            }
+            val nextRecent = (listOf(pageIndex) + currentRecent.filter { it != pageIndex }).take(5)
+            db.update(
+                "notebook_pdfs",
+                ContentValues().apply {
+                    put("last_page", pageIndex)
+                    put("recent_pages", WhiteboardSchema.encodeRecentPages(nextRecent))
+                },
+                "source = ? AND notebook_id = ? AND sha256 = ?",
+                arrayOf(LOCAL, notebookId, sha256),
+            )
+            touchNotebook(db, notebookId, now)
             readManifest(db)
         }
     }
@@ -584,8 +667,29 @@ class AndroidWhiteboardStore(context: Context) {
             }
         }
 
+        val pdfsByNotebook = HashMap<String, MutableList<NotebookPdfMeta>>()
+        db.rawQuery(
+            "SELECT notebook_id, sha256, name, page_count, last_page, recent_pages, sort_order " +
+                "FROM notebook_pdfs WHERE source = ? ORDER BY sort_order ASC, sha256 ASC",
+            arrayOf(LOCAL),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val notebookId = c.getString(0)
+                pdfsByNotebook.getOrPut(notebookId) { mutableListOf() }.add(
+                    NotebookPdfMeta(
+                        sha256 = c.getString(1),
+                        name = c.getString(2),
+                        pageCount = c.getInt(3),
+                        lastPage = c.getInt(4),
+                        recentPages = WhiteboardSchema.decodeRecentPages(c.getString(5)),
+                        sortOrder = c.getInt(6),
+                    ),
+                )
+            }
+        }
+
         val notebooks = db.rawQuery(
-            "SELECT id, name, color, updated_at, work_dir, pdf_name, pdf_sha256, pdf_page_count, pdf_last_page, pdf_recent_pages " +
+            "SELECT id, name, color, updated_at, work_dir, active_pdf_sha256 " +
                 "FROM notebooks WHERE source = ? ORDER BY sort_order ASC, id ASC",
             arrayOf(LOCAL),
         ).use { c ->
@@ -600,11 +704,8 @@ class AndroidWhiteboardStore(context: Context) {
                             updatedAt = c.getLong(3),
                             sections = sectionsByNotebook[id].orEmpty(),
                             workDir = c.getString(4),
-                            pdfName = c.getString(5),
-                            pdfSha256 = c.getString(6),
-                            pdfPageCount = c.getInt(7),
-                            pdfLastPage = c.getInt(8),
-                            pdfRecentPages = WhiteboardSchema.decodeRecentPages(c.getString(9)),
+                            pdfs = pdfsByNotebook[id].orEmpty(),
+                            activePdfSha256 = c.getString(5),
                         ),
                     )
                 }

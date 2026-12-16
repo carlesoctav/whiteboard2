@@ -24,7 +24,7 @@ wb2 context [--source android|local]
 ```
 
 - Defaults to `android` if a synced tablet DB exists, else `local`.
-- Shows the source/device name, the last 5 most recently updated pages (with active `*` marker, notebook/section/page number, stroke count, and exact `wb2 render ...` command), attached notebook PDFs (filename, page count, last 5 opened 1-based PDF page numbers, and the synced local PDF file path under `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` which you can inspect directly with `read_file`), and the `.qalc` companion folder (`/home/carlesoctav/personal/wb2`) with up to 10 most recently modified `.qalc` files.
+- Shows the source/device name, the last 5 most recently updated pages (with active `*` marker, notebook/section/page number, stroke count, and exact `wb2 render ...` command), `active pdf:` (the active notebook's active PDF marked with `*`) and stacked `other pdfs:` across notebooks (each showing filename, page count, last 5 opened 1-based PDF page numbers, and the synced local PDF file path under `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` which you can inspect directly with `read_file`), and the `.qalc` companion folder (`/home/carlesoctav/personal/wb2`) with up to 10 most recently modified `.qalc` files.
 
 ### 2. List notebooks, sections, and pages
 
@@ -73,7 +73,7 @@ wb2 skill [--install]
    ```bash
    wb2 context
    ```
-   Then run the printed `wb2 render ...` command (or a range like `wb2 render --page 10-13` or `--page 2,5-7`), inspect any synced notebook PDF directly with `read_file` on its printed `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` path (using the printed last 5 PDF pages for context), or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`.
+   Then run the printed `wb2 render ...` command (or a range like `wb2 render --page 10-13` or `--page 2,5-7`), inspect the `active pdf:` or any stacked `other pdfs:` directly with `read_file` on their printed `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` path (using the printed last 5 PDF pages for context), or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`.
 2. If the user asks about "my whiteboard" or "current page", render directly:
    ```bash
    wb2 render -o /tmp/wb2-page.png

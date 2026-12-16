@@ -860,14 +860,27 @@ fun AndroidWhiteboardScreen(
             )
         }
 
-        // ReadEra-Style PDF Reader Overlay
+        // ReadEra-Style Stacked PDF Reader Overlay
         if (showPdfReader) {
             val activeNotebook = uiState.notebooks.firstOrNull { it.id == uiState.activeNotebookId }
             if (activeNotebook != null) {
                 PdfReaderOverlay(
-                    notebook = activeNotebook,
-                    onAttachPdf = viewModel::attachNotebookPdf,
-                    onPageOpened = viewModel::recordPdfPageOpened,
+                    notebookId = activeNotebook.id,
+                    notebookName = activeNotebook.name,
+                    pdfs = activeNotebook.pdfs,
+                    activePdf = activeNotebook.activePdf,
+                    onAddPdf = { name, sha256, count ->
+                        viewModel.addNotebookPdf(activeNotebook.id, name, sha256, count)
+                    },
+                    onSelectPdf = { sha256 ->
+                        viewModel.selectNotebookPdf(activeNotebook.id, sha256)
+                    },
+                    onRemovePdf = { sha256 ->
+                        viewModel.removeNotebookPdf(activeNotebook.id, sha256)
+                    },
+                    onPageOpened = { sha256, pageIndex ->
+                        viewModel.recordPdfPageOpened(activeNotebook.id, sha256, pageIndex)
+                    },
                     onPasteImage = { pngBytes, x, y, w, h ->
                         val pageIdx = canvasViewRef?.activePageIndex() ?: activePageIndex
                         viewModel.pasteImageToActivePage(pageIdx, pngBytes, x, y, w, h)
