@@ -2939,10 +2939,16 @@ class InkCanvasView @JvmOverloads constructor(
         }
     }
 
+    private fun canCrossPageMoveRight(pageIndex: Int): Boolean {
+        if (pageIndex < pages.lastIndex) return true
+        val page = pages[pageIndex]
+        return page.strokes.isNotEmpty() || page.images.size > 1
+    }
+
     private fun updateCrossPageEdgeHold(lx: Float) {
         val targetSide = when {
             lx <= EDGE_HOLD_ZONE_LOGICAL && activePageIndex > 0 -> -1
-            lx >= PORTRAIT_SHEET_WIDTH - EDGE_HOLD_ZONE_LOGICAL -> 1
+            lx >= PORTRAIT_SHEET_WIDTH - EDGE_HOLD_ZONE_LOGICAL && canCrossPageMoveRight(activePageIndex) -> 1
             else -> 0
         }
         if (targetSide == edgeHoldSide) return
@@ -2978,6 +2984,11 @@ class InkCanvasView @JvmOverloads constructor(
             }
             fromPageIndex - 1
         } else {
+            if (!canCrossPageMoveRight(fromPageIndex)) {
+                cancelEdgeHoldTimer()
+                dryInkView.invalidate()
+                return
+            }
             fromPageIndex + 1
         }
 
