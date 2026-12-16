@@ -58,8 +58,8 @@ import kotlin.concurrent.thread
 import kotlinx.coroutines.delay
 
 fun main() = application {
-    val vm = remember { DesktopWhiteboardViewModel() }
     val cache = remember { StrokeRenderCache() }
+    val vm = remember { DesktopWhiteboardViewModel(onEvictStrokes = cache::evict) }
     var showNotebooks by remember { mutableStateOf(false) }
     var showConnect by remember { mutableStateOf(false) }
     var showDeletePageConfirm by remember { mutableStateOf(false) }

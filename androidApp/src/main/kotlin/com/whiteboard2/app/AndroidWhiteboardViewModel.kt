@@ -379,6 +379,38 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         syncClient.send(SyncMessage.EraseStrokes(section, pageIndex, strokeIds))
     }
 
+    fun sendStrokesReplaced(pageIndex: Int, strokes: List<InkStroke>) {
+        if (strokes.isEmpty()) return
+        val section = sectionId()
+        val wb = strokes.map { it.toWb() }
+        viewModelScope.launch(dbDispatcher) { store.replaceStrokesAtPageIndex(section, pageIndex, wb) }
+        syncClient.send(SyncMessage.ReplaceStrokes(section, pageIndex, wb.map(SyncStroke::fromWbStroke)))
+    }
+
+    fun sendImageUpdated(pageIndex: Int, image: InkImage) {
+        val section = sectionId()
+        viewModelScope.launch(dbDispatcher) {
+            store.updatePageImage(section, image.id, image.x, image.y, image.width, image.height)
+        }
+        syncClient.send(
+            SyncMessage.UpdateImage(
+                sectionId = section,
+                pageIndex = pageIndex,
+                imageId = image.id,
+                x = image.x,
+                y = image.y,
+                width = image.width,
+                height = image.height,
+            ),
+        )
+    }
+
+    fun sendImageDeleted(pageIndex: Int, imageId: String) {
+        val section = sectionId()
+        viewModelScope.launch(dbDispatcher) { store.deletePageImage(section, imageId) }
+        syncClient.send(SyncMessage.DeleteImage(section, pageIndex, imageId))
+    }
+
     fun sendUndoRedoDelta(pageIndex: Int, added: List<InkStroke>, removedIds: List<String>) {
         val section = sectionId()
         val wbAdded = added.map { it.toWb() }
@@ -599,6 +631,12 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             }
             is SyncMessage.EraseStrokes -> {
                 withContext(dbDispatcher) { store.deleteStrokes(message.sectionId, message.strokeIds) }
+                emitIfActiveSection(message.sectionId, message)
+            }
+            is SyncMessage.ReplaceStrokes -> {
+                withContext(dbDispatcher) {
+                    store.replaceStrokesAtPageIndex(message.sectionId, message.pageIndex, message.strokes.map { it.toWbStroke() })
+                }
                 emitIfActiveSection(message.sectionId, message)
             }
             is SyncMessage.AddPage -> {

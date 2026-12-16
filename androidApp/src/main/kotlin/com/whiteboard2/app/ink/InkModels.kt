@@ -33,6 +33,9 @@ enum class InkTool(val label: String) {
     @SerialName("eraser")
     ERASER("Eraser"),
 
+    @SerialName("lasso")
+    LASSO("Lasso"),
+
     @SerialName("line")
     LINE("Line"),
 

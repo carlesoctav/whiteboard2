@@ -57,7 +57,9 @@ private class PdfTransfer(
     val receivedChunks: HashMap<Int, ByteArray> = HashMap(),
 )
 
-class DesktopWhiteboardViewModel {
+class DesktopWhiteboardViewModel(
+    private val onEvictStrokes: (Collection<String>) -> Unit = {},
+) {
     val store = DesktopWhiteboardStore()
 
     var manifest by mutableStateOf(NotebookManifest())
@@ -233,6 +235,19 @@ class DesktopWhiteboardViewModel {
     private fun applyEraseStrokes(source: NotebookSource, sectionId: String, pageIndex: Int, ids: Set<String>) {
         db(source).deleteStrokes(sectionId, ids)
         if (viewing(source, sectionId)) updatePage(pageIndex) { p -> p.copy(strokes = p.strokes.filter { it.id !in ids }) }
+    }
+
+    private fun applyReplaceStrokes(source: NotebookSource, sectionId: String, pageIndex: Int, strokes: List<WbStroke>) {
+        if (strokes.isEmpty()) return
+        val db = db(source)
+        db.replaceStrokes(sectionId, db.pageId(sectionId, pageIndex), strokes)
+        val byId = strokes.associateBy { it.id }
+        onEvictStrokes(byId.keys)
+        if (viewing(source, sectionId)) {
+            updatePage(pageIndex) { p ->
+                p.copy(strokes = p.strokes.map { s -> byId[s.id] ?: s })
+            }
+        }
     }
 
     private fun applyAddPage(source: NotebookSource, sectionId: String, pageId: String, background: WbPaperTemplate) {
@@ -490,6 +505,7 @@ class DesktopWhiteboardViewModel {
                 remoteStrokes = remoteStrokes.filterKeys { it !in msg.strokes.map(SyncStroke::id) }
             }
             is SyncMessage.EraseStrokes -> applyEraseStrokes(src, msg.sectionId, msg.pageIndex, msg.strokeIds.toSet())
+            is SyncMessage.ReplaceStrokes -> applyReplaceStrokes(src, msg.sectionId, msg.pageIndex, msg.strokes.map(SyncStroke::toWbStroke))
             is SyncMessage.AddPage -> applyAddPage(src, msg.sectionId, msg.pageId, msg.background)
             is SyncMessage.DeletePage -> applyDeletePage(src, msg.sectionId, msg.pageIndex)
             is SyncMessage.SelectPage -> applySelectPage(src, msg.sectionId, msg.pageIndex)

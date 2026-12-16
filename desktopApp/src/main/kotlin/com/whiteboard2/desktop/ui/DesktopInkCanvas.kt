@@ -91,6 +91,10 @@ class StrokeRenderCache {
 
     fun get(stroke: WbStroke): StrokeRender = map.getOrPut(stroke.id) { build(stroke) }
 
+    fun evict(ids: Collection<String>) {
+        ids.forEach(map::remove)
+    }
+
     fun getImage(image: WbImage): ImageBitmap = imageMap.getOrPut(image.id) {
         SkiaImage.makeFromEncoded(Base64.decode(image.pngBase64)).toComposeImageBitmap()
     }
@@ -249,6 +253,7 @@ private fun PageCanvas(
         Modifier
             .size(with(density) { (PORTRAIT_SHEET_WIDTH * scale).toDp() }, with(density) { (canvasHeight * scale).toDp() })
             .pointerInput(tool, scale) {
+                if (tool == WbTool.LASSO) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture

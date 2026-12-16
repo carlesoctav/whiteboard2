@@ -261,6 +261,16 @@ fun AndroidWhiteboardScreen(
                         canvas.applyRemoteErase(msg.pageIndex, msg.strokeIds)
                     }
                 }
+                is SyncMessage.ReplaceStrokes -> {
+                    if (msg.pageIndex !in 0 until currentPages) {
+                        viewModel.requestActiveSectionResync()
+                    } else {
+                        canvas.applyRemoteReplaceStrokes(
+                            pageIndex = msg.pageIndex,
+                            strokes = msg.strokes.map { it.toWbStroke().toInk() },
+                        )
+                    }
+                }
                 is SyncMessage.AddPage -> {
                     canvas.applyRemoteAddPage(msg.pageId, msg.background.toInk())
                     refreshCanvasCounters(canvas)
@@ -516,6 +526,15 @@ fun AndroidWhiteboardScreen(
                     }
                     onPaperTemplateChanged = { pageIdx, bg ->
                         viewModel.sendPaperTemplateChanged(pageIdx, bg)
+                    }
+                    onImageUpdated = { pageIdx, image ->
+                        viewModel.sendImageUpdated(pageIdx, image)
+                    }
+                    onImageDeleted = { pageIdx, imageId ->
+                        viewModel.sendImageDeleted(pageIdx, imageId)
+                    }
+                    onStrokesReplaced = { pageIdx, strokes ->
+                        viewModel.sendStrokesReplaced(pageIdx, strokes)
                     }
 
                     canvasViewRef = this

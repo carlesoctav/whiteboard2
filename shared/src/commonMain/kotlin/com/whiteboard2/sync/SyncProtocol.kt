@@ -302,6 +302,16 @@ sealed interface SyncMessage {
     ) : SyncMessage
 
     @Serializable
+    @SerialName("replace_strokes")
+    data class ReplaceStrokes(
+        @SerialName("section_id")
+        val sectionId: String,
+        @SerialName("page_index")
+        val pageIndex: Int,
+        val strokes: List<SyncStroke>,
+    ) : SyncMessage
+
+    @Serializable
     @SerialName("add_page")
     data class AddPage(
         @SerialName("section_id")
