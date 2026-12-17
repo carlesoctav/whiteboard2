@@ -188,6 +188,21 @@ fun CanvasToolbar(
                     }
                 }
 
+                OutlinedButton(
+                    onClick = onExportPdf,
+                    enabled = !isExporting,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.heightIn(min = 42.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PictureAsPdf,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("PDF")
+                }
+
                 VerticalDivider(
                     modifier = Modifier
                         .padding(horizontal = 4.dp)
@@ -418,21 +433,6 @@ fun CanvasToolbar(
                         .padding(horizontal = 4.dp)
                         .height(24.dp),
                 )
-
-                OutlinedButton(
-                    onClick = onExportPdf,
-                    enabled = !isExporting,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier.heightIn(min = 42.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PictureAsPdf,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("PDF")
-                }
 
                 if (onExportPng != null) {
                     OutlinedButton(

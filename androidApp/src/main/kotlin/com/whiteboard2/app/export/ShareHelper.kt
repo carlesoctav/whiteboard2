@@ -1,15 +1,44 @@
 package com.whiteboard2.app.export
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.app.ShareCompat
 import androidx.core.content.FileProvider
+import com.whiteboard2.model.NotebookMeta
 import java.io.File
 
 const val DEFAULT_STALE_EXPORT_MAX_AGE_MS = 3_600_000L
 private const val PDF_MIME_TYPE = "application/pdf"
+private const val CLIPBOARD_LABEL = "Whiteboard Context"
+
+fun buildWhiteboardShareContext(notebook: NotebookMeta): String? {
+    val activePdf = notebook.activePdf ?: return null
+    return buildList {
+        add("context:")
+        val recent = if (activePdf.recentPages.isNotEmpty()) {
+            "; recent: p. ${activePdf.recentPages.joinToString(", ") { (it + 1).toString() }}"
+        } else {
+            ""
+        }
+        add("Active PDF: ${activePdf.name} (p. ${activePdf.lastPage + 1} / ${activePdf.pageCount}$recent)")
+        val otherPdfs = notebook.pdfs.filter { it.sha256 != activePdf.sha256 }
+        if (otherPdfs.isNotEmpty()) {
+            val summary = otherPdfs.joinToString(", ") {
+                "${it.name} (p. ${it.lastPage + 1} / ${it.pageCount})"
+            }
+            add("Other PDFs: $summary")
+        }
+    }.joinToString("\n")
+}
+
+fun copyWhiteboardContextToClipboard(context: Context, text: String) {
+    val clipboard = context.getSystemService(ClipboardManager::class.java)!!
+    clipboard.setPrimaryClip(ClipData.newPlainText(CLIPBOARD_LABEL, text))
+}
 
 fun getExportFileUri(context: Context, file: File): Uri =
     FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

@@ -7,7 +7,9 @@ import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.whiteboard2.app.data.AndroidWhiteboardStore
+import com.whiteboard2.app.export.buildWhiteboardShareContext
 import com.whiteboard2.app.export.cleanupStaleExports
+import com.whiteboard2.app.export.copyWhiteboardContextToClipboard
 import com.whiteboard2.app.export.exportWhiteboardToPdf
 import com.whiteboard2.app.export.shareWhiteboardPdf
 import com.whiteboard2.app.sync.AndroidSyncClient
@@ -356,14 +358,20 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     fun dismissExportModal() = _uiState.update { it.copy(exportPreviewDocument = null) }
 
     fun confirmExportPdf(context: Context, selectedPageIndices: List<Int>) {
-        val doc = _uiState.value.exportPreviewDocument!!
-        val title = _uiState.value.notebookSectionLabel
+        val state = _uiState.value
+        val doc = state.exportPreviewDocument!!
+        val title = state.notebookSectionLabel
+        val notebook = state.notebooks.first { it.id == state.activeNotebookId }
+        val shareContext = buildWhiteboardShareContext(notebook)
         _uiState.update { it.copy(exportPreviewDocument = null, isExporting = true) }
         viewModelScope.launch {
             val pdfFile = withContext(Dispatchers.IO) {
                 exportWhiteboardToPdf(context, doc, title, selectedPageIndices)
             }
             _uiState.update { it.copy(isExporting = false) }
+            if (shareContext != null) {
+                copyWhiteboardContextToClipboard(context, shareContext)
+            }
             shareWhiteboardPdf(context, pdfFile, title)
         }
     }
