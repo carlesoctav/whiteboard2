@@ -11,11 +11,21 @@ kotlin {
 
 dependencies {
     implementation(project(":shared"))
+    implementation(project(":server"))
     implementation(compose.desktop.currentOs)
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.java.websocket)
     implementation(libs.sqlite.jdbc)
     implementation(libs.zxing.core)
+    implementation(platform(libs.ktor.bom))
+    implementation(libs.ktor.client.core)
+    implementation(libs.mcp.kotlin.sdk)
+
+    testImplementation(kotlin("test-junit5"))
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 compose.desktop {

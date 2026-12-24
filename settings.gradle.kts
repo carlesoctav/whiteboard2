@@ -19,4 +19,4 @@ plugins {
 
 rootProject.name = "Whiteboard2"
 
-include(":shared", ":androidApp", ":desktopApp")
+include(":core", ":shared", ":sync-core", ":server", ":androidApp", ":desktopApp")

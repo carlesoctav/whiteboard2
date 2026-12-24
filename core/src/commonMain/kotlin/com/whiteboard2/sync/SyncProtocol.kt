@@ -1,8 +1,8 @@
 package com.whiteboard2.sync
 
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
-import com.whiteboard2.model.NotebookMeta
-import com.whiteboard2.model.NotebookPdfMeta
+import com.whiteboard2.model.Notebook
+import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbDocument
 import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
@@ -25,7 +25,7 @@ import kotlinx.serialization.json.JsonClassDiscriminator
  */
 const val WHITEBOARD_PROTOCOL_VERSION = 4
 const val DEFAULT_SYNC_PORT = 9876
-const val DEFAULT_PDF_HTTP_PORT = 9877
+const val DEFAULT_SOURCE_HTTP_PORT = 9877
 const val DEFAULT_DISCOVERY_PORT = 9878
 const val DEFAULT_USB_SYNC_URL = "ws://127.0.0.1:$DEFAULT_SYNC_PORT"
 const val DISCOVERY_MAGIC = "WB2_BEACON"
@@ -137,7 +137,7 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("workspace_sync")
     data class WorkspaceSync(
-        val notebooks: List<NotebookMeta>,
+        val notebooks: List<Notebook>,
         @SerialName("active_notebook_id")
         val activeNotebookId: String,
         @SerialName("active_section_id")
@@ -415,22 +415,22 @@ sealed interface SyncMessage {
     ) : SyncMessage
 
     @Serializable
-    @SerialName("sync_notebook_pdfs")
-    data class SyncNotebookPdfs(
+    @SerialName("sync_notebook_sources")
+    data class SyncNotebookSources(
         @SerialName("notebook_id")
         val notebookId: String,
-        val pdfs: List<NotebookPdfMeta>,
-        @SerialName("active_pdf_sha256")
-        val activePdfSha256: String,
+        val sources: List<Source>,
+        @SerialName("active_source_sha256")
+        val activeSourceSha256: String,
     ) : SyncMessage
 
     @Serializable
-    @SerialName("request_pdf")
-    data class RequestPdf(
+    @SerialName("request_source")
+    data class RequestSource(
         @SerialName("notebook_id")
         val notebookId: String,
-        @SerialName("pdf_sha256")
-        val pdfSha256: String,
+        @SerialName("source_sha256")
+        val sourceSha256: String,
     ) : SyncMessage
 }
 

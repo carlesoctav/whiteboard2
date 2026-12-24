@@ -14,6 +14,12 @@ data class StrokeDbPayload(
     val shapePointsJson: String?,
 )
 
+data class ColumnMigration(
+    val table: String,
+    val column: String,
+    val definition: String,
+)
+
 object WhiteboardSchema {
     const val DB_NAME = "whiteboard.db"
     const val DB_VERSION = 1
@@ -34,31 +40,40 @@ object WhiteboardSchema {
             name TEXT NOT NULL,
             color TEXT NOT NULL,
             work_dir TEXT NOT NULL DEFAULT '',
-            active_pdf_sha256 TEXT NOT NULL DEFAULT '',
+            active_source_sha256 TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
+            origin TEXT NOT NULL DEFAULT 'local',
+            external_notebook_id TEXT NOT NULL DEFAULT '',
+            external_synced_at INTEGER NOT NULL DEFAULT 0,
+            deleted_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source, id)
         )
     """
 
-    const val CREATE_NOTEBOOK_PDFS = """
-        CREATE TABLE IF NOT EXISTS notebook_pdfs (
+    const val CREATE_SOURCES = """
+        CREATE TABLE IF NOT EXISTS sources (
             source TEXT NOT NULL DEFAULT 'local',
             notebook_id TEXT NOT NULL,
             sha256 TEXT NOT NULL,
             name TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'pdf',
             page_count INTEGER NOT NULL DEFAULT 0,
             last_page INTEGER NOT NULL DEFAULT 0,
             recent_pages TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
+            origin TEXT NOT NULL DEFAULT 'local',
+            external_source_id TEXT NOT NULL DEFAULT '',
+            external_url TEXT NOT NULL DEFAULT '',
+            deleted_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source, notebook_id, sha256),
             FOREIGN KEY (source, notebook_id) REFERENCES notebooks(source, id) ON DELETE CASCADE
         )
     """
 
-    const val CREATE_IDX_NOTEBOOK_PDFS = """
-        CREATE INDEX IF NOT EXISTS idx_notebook_pdfs
-            ON notebook_pdfs(source, notebook_id, sort_order)
+    const val CREATE_IDX_SOURCES = """
+        CREATE INDEX IF NOT EXISTS idx_sources
+            ON sources(source, notebook_id, sort_order)
     """
 
     const val CREATE_SECTIONS = """
@@ -71,6 +86,7 @@ object WhiteboardSchema {
             portrait_sheet_height REAL NOT NULL DEFAULT 1216.0,
             sort_order INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
+            deleted_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source, id),
             FOREIGN KEY (source, notebook_id) REFERENCES notebooks(source, id) ON DELETE CASCADE
         )
@@ -83,6 +99,7 @@ object WhiteboardSchema {
             page_index INTEGER NOT NULL,
             id TEXT NOT NULL,
             background TEXT NOT NULL DEFAULT 'dots',
+            deleted_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source, section_id, page_index),
             FOREIGN KEY (source, section_id) REFERENCES sections(source, id) ON DELETE CASCADE
         )
@@ -100,6 +117,7 @@ object WhiteboardSchema {
             size REAL NOT NULL,
             inputs_blob BLOB,
             shape_points_json TEXT,
+            deleted_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source, section_id, id)
         )
     """
@@ -121,6 +139,8 @@ object WhiteboardSchema {
             height REAL NOT NULL,
             z_order INTEGER NOT NULL,
             png_blob BLOB NOT NULL,
+            image_sha256 TEXT NOT NULL DEFAULT '',
+            deleted_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source, section_id, id)
         )
     """
@@ -139,8 +159,8 @@ object WhiteboardSchema {
 
     val ALL_DDL: List<String> = listOf(
         CREATE_NOTEBOOKS,
-        CREATE_NOTEBOOK_PDFS,
-        CREATE_IDX_NOTEBOOK_PDFS,
+        CREATE_SOURCES,
+        CREATE_IDX_SOURCES,
         CREATE_SECTIONS,
         CREATE_PAGES,
         CREATE_STROKES,
@@ -149,6 +169,39 @@ object WhiteboardSchema {
         CREATE_IDX_PAGE_IMAGES_PAGE,
         CREATE_APP_META,
     )
+
+    val ADDITIVE_COLUMNS: List<ColumnMigration> = listOf(
+        ColumnMigration("notebooks", "work_dir", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("notebooks", "active_source_sha256", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("notebooks", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ColumnMigration("notebooks", "external_notebook_id", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("notebooks", "external_synced_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("notebooks", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("sources", "kind", "TEXT NOT NULL DEFAULT 'pdf'"),
+        ColumnMigration("sources", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ColumnMigration("sources", "external_source_id", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("sources", "external_url", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("sources", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("sections", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("pages", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("strokes", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("page_images", "image_sha256", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("page_images", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+    )
+
+    fun ensureSchemaUpToDate(
+        tableColumns: (table: String) -> Set<String>,
+        execSql: (sql: String) -> Unit,
+    ) {
+        ALL_DDL.forEach(execSql)
+        val cached = HashMap<String, Set<String>>()
+        for (mig in ADDITIVE_COLUMNS) {
+            val cols = cached.getOrPut(mig.table) { tableColumns(mig.table) }
+            if (mig.column !in cols) {
+                execSql("ALTER TABLE ${mig.table} ADD COLUMN ${mig.column} ${mig.definition}")
+            }
+        }
+    }
 
     private val CompactJson: Json = Json {
         ignoreUnknownKeys = true

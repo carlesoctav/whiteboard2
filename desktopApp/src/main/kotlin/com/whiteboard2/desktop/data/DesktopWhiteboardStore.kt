@@ -7,16 +7,21 @@ import com.whiteboard2.model.DEFAULT_NOTEBOOK_NAME
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.model.DEFAULT_SECTION_ID
 import com.whiteboard2.model.DEFAULT_SECTION_NAME
+import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookManifest
-import com.whiteboard2.model.NotebookMeta
-import com.whiteboard2.model.NotebookPdfMeta
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.SectionMeta
+import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbDocument
 import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbStroke
+import com.whiteboard2.sync.wire.InternetSyncJson
+import com.whiteboard2.sync.wire.SourceOpEnvelope
+import com.whiteboard2.sync.wire.SourceOpType
+import com.whiteboard2.sync.wire.VaultOpEnvelope
+import com.whiteboard2.sync.wire.WbOpPayload
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -26,6 +31,8 @@ import java.sql.DriverManager
 import java.sql.ResultSet
 import java.util.UUID
 import kotlin.io.encoding.Base64
+import org.sqlite.SQLiteConfig
+import org.sqlite.SQLiteOpenMode
 
 /** Summary row for a recently modified page across notebooks and sections. */
 data class RecentPage(
@@ -38,44 +45,37 @@ data class RecentPage(
     val isActive: Boolean,
 )
 
-/** One SQLite WAL workspace file (`local.db` or a mirrored `devices/<id>.db`). */
-class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
-    private val conn: Connection = DriverManager.getConnection("jdbc:sqlite:$file").also { c ->
-        c.createStatement().use { st ->
-            st.execute(WhiteboardSchema.PRAGMA_WAL)
-            st.execute(WhiteboardSchema.PRAGMA_FOREIGN_KEYS)
-            WhiteboardSchema.ALL_DDL.forEach { st.execute(it) }
-            val cols = st.executeQuery("PRAGMA table_info(notebooks)").use { rs ->
-                buildSet { while (rs.next()) add(rs.getString("name")) }
+/** One SQLite workspace file (`local.db` or a mirrored `devices/<id>.db`). */
+class WorkspaceDb(
+    val file: Path,
+    private val source: String,
+    val readOnly: Boolean = false,
+) : AutoCloseable {
+    private val conn: Connection = if (readOnly) {
+        val uri = "jdbc:sqlite:file:${file.toAbsolutePath().toUri().rawPath}?mode=ro"
+        val config = SQLiteConfig().apply {
+            setReadOnly(true)
+            setOpenMode(SQLiteOpenMode.OPEN_URI)
+        }
+        DriverManager.getConnection(uri, config.toProperties()).also { c ->
+            c.createStatement().use { st ->
+                st.execute("PRAGMA query_only=ON")
             }
-            if ("work_dir" !in cols) {
-                st.execute("ALTER TABLE notebooks ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''")
-            }
-            if ("active_pdf_sha256" !in cols) {
-                st.execute("ALTER TABLE notebooks ADD COLUMN active_pdf_sha256 TEXT NOT NULL DEFAULT ''")
-            }
-            if ("pdf_sha256" in cols) {
-                st.execute(
-                    """
-                    INSERT OR IGNORE INTO notebook_pdfs(source, notebook_id, sha256, name, page_count, last_page, recent_pages, sort_order)
-                    SELECT source, id, pdf_sha256, pdf_name, pdf_page_count, pdf_last_page, pdf_recent_pages, 0
-                    FROM notebooks
-                    WHERE pdf_sha256 != ''
-                    """.trimIndent(),
-                )
-                st.execute(
-                    """
-                    UPDATE notebooks
-                    SET active_pdf_sha256 = CASE WHEN active_pdf_sha256 = '' THEN pdf_sha256 ELSE active_pdf_sha256 END,
-                        pdf_sha256 = ''
-                    WHERE pdf_sha256 != ''
-                    """.trimIndent(),
+        }
+    } else {
+        DriverManager.getConnection("jdbc:sqlite:$file").also { c ->
+            c.createStatement().use { st ->
+                st.execute(WhiteboardSchema.PRAGMA_WAL)
+                st.execute(WhiteboardSchema.PRAGMA_FOREIGN_KEYS)
+                WhiteboardSchema.ensureSchemaUpToDate(
+                    tableColumns = { table ->
+                        st.executeQuery("PRAGMA table_info($table)").use { rs ->
+                            buildSet { while (rs.next()) add(rs.getString("name")) }
+                        }
+                    },
+                    execSql = { sql -> st.execute(sql) },
                 )
             }
-            st.execute(WhiteboardSchema.CREATE_NOTEBOOK_PDFS)
-            st.execute(WhiteboardSchema.CREATE_IDX_NOTEBOOK_PDFS)
-            st.execute(WhiteboardSchema.CREATE_PAGE_IMAGES)
-            st.execute(WhiteboardSchema.CREATE_IDX_PAGE_IMAGES_PAGE)
         }
     }
 
@@ -86,6 +86,7 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         }
 
     private fun exec(sql: String, vararg args: Any?) {
+        check(!readOnly) { "Cannot write to read-only SQLite database: $file" }
         conn.prepareStatement(sql).use { ps ->
             args.forEachIndexed { i, a -> ps.setObject(i + 1, a) }
             ps.executeUpdate()
@@ -104,7 +105,8 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
 
     @Synchronized
     fun seedIfEmpty() {
-        if (query("SELECT 1 FROM notebooks WHERE source = ? LIMIT 1", source) { 1 }.isNotEmpty()) return
+        check(!readOnly) { "Cannot seed read-only database: $file" }
+        if (query("SELECT 1 FROM notebooks WHERE source = ? AND deleted_at = 0 LIMIT 1", source) { 1 }.isNotEmpty()) return
         createNotebook(DEFAULT_NOTEBOOK_ID, DEFAULT_NOTEBOOK_NAME, DEFAULT_NOTEBOOK_COLOR)
         createSection(DEFAULT_SECTION_ID, DEFAULT_NOTEBOOK_ID, DEFAULT_SECTION_NAME)
         setActive(DEFAULT_NOTEBOOK_ID, DEFAULT_SECTION_ID)
@@ -115,49 +117,69 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         val sections = query(
             """
             SELECT s.id, s.notebook_id, s.name, s.updated_at,
-                   (SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id)
-            FROM sections s WHERE s.source = ? ORDER BY s.sort_order, s.updated_at
+                   (SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id AND p.deleted_at = 0)
+            FROM sections s WHERE s.source = ? AND s.deleted_at = 0 ORDER BY s.sort_order, s.updated_at
             """,
             source,
         ) { SectionMeta(it.getString(1), it.getString(2), it.getString(3), it.getInt(5), it.getLong(4)) }
             .groupBy { it.notebookId }
-        val pdfsByNotebook = query(
+
+        val sourcesByNotebook = query(
             """
-            SELECT notebook_id, sha256, name, page_count, last_page, recent_pages, sort_order
-            FROM notebook_pdfs WHERE source = ? ORDER BY sort_order ASC
+            SELECT notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order,
+                   origin, external_source_id, external_url
+            FROM sources WHERE source = ? AND deleted_at = 0 ORDER BY sort_order ASC
             """,
             source,
         ) {
-            it.getString(1) to NotebookPdfMeta(
+            it.getString(1) to Source(
                 sha256 = it.getString(2),
                 name = it.getString(3),
-                pageCount = it.getInt(4),
-                lastPage = it.getInt(5),
-                recentPages = WhiteboardSchema.decodeRecentPages(it.getString(6)),
-                sortOrder = it.getInt(7),
+                kind = it.getString(4),
+                pageCount = it.getInt(5),
+                lastPage = it.getInt(6),
+                recentPages = WhiteboardSchema.decodeRecentPages(it.getString(7)),
+                sortOrder = it.getInt(8),
+                origin = it.getString(9),
+                externalSourceId = it.getString(10),
+                externalUrl = it.getString(11),
             )
         }.groupBy({ it.first }, { it.second })
+
         val notebooks = query(
-            "SELECT id, name, color, updated_at, work_dir, active_pdf_sha256 FROM notebooks WHERE source = ? ORDER BY sort_order, updated_at",
+            """
+            SELECT id, name, color, updated_at, work_dir, active_source_sha256,
+                   origin, external_notebook_id, external_synced_at
+            FROM notebooks WHERE source = ? AND deleted_at = 0 ORDER BY sort_order, updated_at
+            """,
             source,
         ) {
             val id = it.getString(1)
-            NotebookMeta(
+            Notebook(
                 id = id,
                 name = it.getString(2),
                 color = it.getString(3),
                 updatedAt = it.getLong(4),
                 sections = sections[id].orEmpty(),
                 workDir = it.getString(5),
-                pdfs = pdfsByNotebook[id].orEmpty(),
-                activePdfSha256 = it.getString(6),
+                sources = sourcesByNotebook[id].orEmpty(),
+                activeSourceSha256 = it.getString(6),
+                origin = it.getString(7),
+                externalNotebookId = it.getString(8),
+                externalSyncedAt = it.getLong(9),
             )
         }
-        val activeSection = meta(WhiteboardSchema.META_ACTIVE_SECTION_ID)
-            ?: notebooks.first().sections.first().id
-        val activeNotebook = meta(WhiteboardSchema.META_ACTIVE_NOTEBOOK_ID)
-            ?: notebooks.first { n -> n.sections.any { it.id == activeSection } }.id
-        return NotebookManifest(notebooks, activeNotebook, activeSection)
+
+        if (notebooks.isEmpty()) return NotebookManifest()
+
+        val storedSection = meta(WhiteboardSchema.META_ACTIVE_SECTION_ID)
+        val validSection = storedSection?.takeIf { sid -> notebooks.any { n -> n.sections.any { it.id == sid } } }
+            ?: notebooks.first { it.sections.isNotEmpty() }.sections.first().id
+        val storedNotebook = meta(WhiteboardSchema.META_ACTIVE_NOTEBOOK_ID)
+        val validNotebook = storedNotebook?.takeIf { nid ->
+            notebooks.any { it.id == nid && it.sections.any { s -> s.id == validSection } }
+        } ?: notebooks.first { n -> n.sections.any { it.id == validSection } }.id
+        return NotebookManifest(notebooks, validNotebook, validSection)
     }
 
     @Synchronized
@@ -172,10 +194,11 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             "SELECT active_page, portrait_sheet_height FROM sections WHERE source = ? AND id = ?",
             source, sectionId,
         ) { it.getInt(1) to it.getFloat(2) }.single()
+
         val strokesByPage = query(
             """
             SELECT page_id, id, tool, color, size, inputs_blob, shape_points_json
-            FROM strokes WHERE source = ? AND section_id = ? ORDER BY z_order
+            FROM strokes WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY z_order
             """,
             source, sectionId,
         ) {
@@ -183,24 +206,28 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
                 it.getString(2), it.getString(3), it.getString(4), it.getFloat(5), it.getBytes(6), it.getString(7),
             )
         }.groupBy({ it.first }, { it.second })
+
         val imagesByPage = query(
             """
-            SELECT page_id, id, x, y, width, height, png_blob
-            FROM page_images WHERE source = ? AND section_id = ? ORDER BY z_order ASC
+            SELECT page_id, id, x, y, width, height, png_blob, image_sha256
+            FROM page_images WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY z_order ASC
             """,
             source, sectionId,
         ) {
+            val bytes = it.getBytes(7)
             it.getString(1) to WbImage(
                 id = it.getString(2),
                 x = it.getFloat(3),
                 y = it.getFloat(4),
                 width = it.getFloat(5),
                 height = it.getFloat(6),
-                pngBase64 = Base64.encode(it.getBytes(7)),
+                pngBase64 = if (bytes != null && bytes.isNotEmpty()) Base64.encode(bytes) else "",
+                imageSha256 = it.getString(8),
             )
         }.groupBy({ it.first }, { it.second })
+
         val pages = query(
-            "SELECT id, background FROM pages WHERE source = ? AND section_id = ? ORDER BY page_index",
+            "SELECT id, background FROM pages WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY page_index",
             source, sectionId,
         ) {
             val pageId = it.getString(1)
@@ -212,8 +239,8 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             )
         }
         return WbDocument(
-            activePage = activePage.coerceIn(0, pages.lastIndex),
-            pages = pages,
+            activePage = activePage.coerceIn(0, (pages.size - 1).coerceAtLeast(0)),
+            pages = pages.ifEmpty { listOf(WbPage()) },
             canvasHeight = height,
         )
     }
@@ -225,11 +252,11 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         return query(
             """
             SELECT n.id, n.name, s.id, s.name, s.active_page, p.page_index,
-                   (SELECT COUNT(*) FROM strokes st WHERE st.source = p.source AND st.section_id = p.section_id AND st.page_id = p.id)
+                   (SELECT COUNT(*) FROM strokes st WHERE st.source = p.source AND st.section_id = p.section_id AND st.page_id = p.id AND st.deleted_at = 0)
             FROM pages p
             JOIN sections s ON s.source = p.source AND s.id = p.section_id
             JOIN notebooks n ON n.source = s.source AND n.id = s.notebook_id
-            WHERE p.source = ?
+            WHERE p.source = ? AND p.deleted_at = 0 AND s.deleted_at = 0 AND n.deleted_at = 0
             ORDER BY s.updated_at DESC, (CASE WHEN p.page_index = s.active_page THEN 1 ELSE 0 END) DESC, p.page_index DESC
             LIMIT ?
             """,
@@ -276,31 +303,38 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     }
 
     @Synchronized
-    fun syncNotebookPdfs(
+    fun syncNotebookSources(
         notebookId: String,
-        pdfs: List<NotebookPdfMeta>,
-        activePdfSha256: String,
+        sources: List<Source>,
+        activeSourceSha256: String,
     ) {
-        exec("DELETE FROM notebook_pdfs WHERE source = ? AND notebook_id = ?", source, notebookId)
-        for (pdf in pdfs) {
+        exec("DELETE FROM sources WHERE source = ? AND notebook_id = ?", source, notebookId)
+        for (src in sources) {
             exec(
                 """
-                INSERT INTO notebook_pdfs(source, notebook_id, sha256, name, page_count, last_page, recent_pages, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sources(
+                    source, notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order,
+                    origin, external_source_id, external_url, deleted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
                 source,
                 notebookId,
-                pdf.sha256,
-                pdf.name,
-                pdf.pageCount,
-                pdf.lastPage,
-                WhiteboardSchema.encodeRecentPages(pdf.recentPages),
-                pdf.sortOrder,
+                src.sha256,
+                src.name,
+                src.kind,
+                src.pageCount,
+                src.lastPage,
+                WhiteboardSchema.encodeRecentPages(src.recentPages),
+                src.sortOrder,
+                src.origin,
+                src.externalSourceId,
+                src.externalUrl,
             )
         }
         exec(
-            "UPDATE notebooks SET active_pdf_sha256 = ?, updated_at = ? WHERE source = ? AND id = ?",
-            activePdfSha256,
+            "UPDATE notebooks SET active_source_sha256 = ?, updated_at = ? WHERE source = ? AND id = ?",
+            activeSourceSha256,
             now(),
             source,
             notebookId,
@@ -335,7 +369,7 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     fun deleteNotebook(notebookId: String) {
         query("SELECT id FROM sections WHERE source = ? AND notebook_id = ?", source, notebookId) { it.getString(1) }
             .forEach(::deleteSection)
-        exec("DELETE FROM notebook_pdfs WHERE source = ? AND notebook_id = ?", source, notebookId)
+        exec("DELETE FROM sources WHERE source = ? AND notebook_id = ?", source, notebookId)
         exec("DELETE FROM notebooks WHERE source = ? AND id = ?", source, notebookId)
     }
 
@@ -348,7 +382,7 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         for (stroke in strokes) {
             val payload = WhiteboardSchema.strokeToDbPayload(stroke)
             exec(
-                "INSERT OR REPLACE INTO strokes(source, section_id, page_id, id, z_order, tool, color, size, inputs_blob, shape_points_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO strokes(source, section_id, page_id, id, z_order, tool, color, size, inputs_blob, shape_points_json, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                 source, sectionId, pageId, stroke.id, ++z, WhiteboardSchema.wbToolToDb(stroke.tool),
                 stroke.color, stroke.size.toDouble(), payload.inputsBlob, payload.shapePointsJson,
             )
@@ -370,8 +404,8 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
         ) { it.getInt(1) }.single()
         exec(
             """
-            INSERT OR REPLACE INTO page_images(source, section_id, page_id, id, x, y, width, height, z_order, png_blob)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO page_images(source, section_id, page_id, id, x, y, width, height, z_order, png_blob, image_sha256, deleted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             source,
             sectionId,
@@ -383,6 +417,7 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
             image.height.toDouble(),
             z,
             Base64.decode(image.pngBase64),
+            image.imageSha256,
         )
         touch(sectionId)
     }
@@ -415,9 +450,9 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
 
     @Synchronized
     fun addPage(sectionId: String, pageId: String, background: WbPaperTemplate) {
-        val index = query("SELECT COUNT(*) FROM pages WHERE source = ? AND section_id = ?", source, sectionId) { it.getInt(1) }.single()
+        val index = query("SELECT COUNT(*) FROM pages WHERE source = ? AND section_id = ? AND deleted_at = 0", source, sectionId) { it.getInt(1) }.single()
         exec(
-            "INSERT INTO pages(source, section_id, page_index, id, background) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO pages(source, section_id, page_index, id, background, deleted_at) VALUES (?, ?, ?, ?, ?, 0)",
             source, sectionId, index, pageId, WhiteboardSchema.paperTemplateToDb(background),
         )
         touch(sectionId)
@@ -460,6 +495,350 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
     private fun touch(sectionId: String) =
         exec("UPDATE sections SET updated_at = ? WHERE source = ? AND id = ?", now(), source, sectionId)
 
+    /** Applies incremental Internet Sync writer ops atomically in a single transaction. */
+    @Synchronized
+    fun applyVaultOps(
+        ops: List<VaultOpEnvelope>,
+        resolveImageBytes: (sha256: String) -> ByteArray?,
+    ) {
+        if (ops.isEmpty()) return
+        check(!readOnly) { "Cannot apply ops to read-only database: $file" }
+        val prevAutoCommit = conn.autoCommit
+        conn.autoCommit = false
+        try {
+            for (env in ops) {
+                val payload = InternetSyncJson.decodeFromString(WbOpPayload.serializer(), env.payloadJson)
+                applyWbOp(payload, resolveImageBytes)
+            }
+            conn.commit()
+        } catch (t: Throwable) {
+            conn.rollback()
+            throw t
+        } finally {
+            conn.autoCommit = prevAutoCommit
+        }
+    }
+
+    private fun applyWbOp(
+        op: WbOpPayload,
+        resolveImageBytes: (sha256: String) -> ByteArray?,
+    ) {
+        when (op) {
+            is WbOpPayload.UpsertNotebook -> {
+                exec(
+                    """
+                    INSERT OR REPLACE INTO notebooks(
+                        source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at,
+                        origin, external_notebook_id, external_synced_at, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    source,
+                    op.id,
+                    op.name,
+                    op.color,
+                    op.workDir,
+                    op.activeSourceSha256,
+                    op.sortOrder,
+                    op.updatedAt,
+                    op.origin,
+                    op.externalNotebookId,
+                    op.externalSyncedAt,
+                )
+            }
+
+            is WbOpPayload.DeleteNotebook -> {
+                exec(
+                    "UPDATE notebooks SET deleted_at = ? WHERE source = ? AND id = ?",
+                    op.deletedAt, source, op.id,
+                )
+            }
+
+            is WbOpPayload.UpsertSection -> {
+                exec(
+                    """
+                    INSERT OR REPLACE INTO sections(
+                        source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    source,
+                    op.id,
+                    op.notebookId,
+                    op.name,
+                    op.activePage,
+                    op.portraitSheetHeight.toDouble(),
+                    op.sortOrder,
+                    op.updatedAt,
+                )
+            }
+
+            is WbOpPayload.DeleteSection -> {
+                exec(
+                    "UPDATE sections SET deleted_at = ? WHERE source = ? AND id = ?",
+                    op.deletedAt, source, op.id,
+                )
+            }
+
+            is WbOpPayload.UpsertPage -> {
+                exec(
+                    """
+                    INSERT OR REPLACE INTO pages(source, section_id, page_index, id, background, deleted_at)
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    """,
+                    source,
+                    op.sectionId,
+                    op.pageIndex,
+                    op.pageId,
+                    WhiteboardSchema.paperTemplateToDb(op.background),
+                )
+            }
+
+            is WbOpPayload.DeletePage -> {
+                deletePage(op.sectionId, op.pageIndex)
+            }
+
+            is WbOpPayload.ClearPage -> {
+                exec(
+                    "UPDATE strokes SET deleted_at = ? WHERE source = ? AND section_id = ? AND page_id = ?",
+                    op.deletedAt, source, op.sectionId, op.pageId,
+                )
+                exec(
+                    "UPDATE page_images SET deleted_at = ? WHERE source = ? AND section_id = ? AND page_id = ?",
+                    op.deletedAt, source, op.sectionId, op.pageId,
+                )
+            }
+
+            is WbOpPayload.AddStrokes -> {
+                val maxZ = query(
+                    "SELECT COALESCE(MAX(z_order), -1) FROM strokes WHERE source = ? AND section_id = ? AND page_id = ?",
+                    source, op.sectionId, op.pageId,
+                ) { it.getInt(1) }.single()
+                var z = maxOf(maxZ + 1, op.startZOrder)
+                for (stroke in op.strokes) {
+                    val payload = WhiteboardSchema.strokeToDbPayload(stroke)
+                    exec(
+                        """
+                        INSERT OR REPLACE INTO strokes(
+                            source, section_id, page_id, id, z_order, tool, color, size, inputs_blob, shape_points_json, deleted_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        source,
+                        op.sectionId,
+                        op.pageId,
+                        stroke.id,
+                        z++,
+                        WhiteboardSchema.wbToolToDb(stroke.tool),
+                        stroke.color,
+                        stroke.size.toDouble(),
+                        payload.inputsBlob,
+                        payload.shapePointsJson,
+                    )
+                }
+                touch(op.sectionId)
+            }
+
+            is WbOpPayload.EraseStrokes -> {
+                for (strokeId in op.strokeIds) {
+                    exec(
+                        "UPDATE strokes SET deleted_at = ? WHERE source = ? AND section_id = ? AND page_id = ? AND id = ?",
+                        op.deletedAt, source, op.sectionId, op.pageId, strokeId,
+                    )
+                }
+                touch(op.sectionId)
+            }
+
+            is WbOpPayload.UpsertPageImage -> {
+                val bytes = when {
+                    op.image.pngBase64.isNotBlank() -> Base64.decode(op.image.pngBase64)
+                    op.image.imageSha256.isNotBlank() -> resolveImageBytes(op.image.imageSha256) ?: ByteArray(0)
+                    else -> ByteArray(0)
+                }
+                exec(
+                    """
+                    INSERT OR REPLACE INTO page_images(
+                        source, section_id, page_id, id, x, y, width, height, z_order, png_blob, image_sha256, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    source,
+                    op.sectionId,
+                    op.pageId,
+                    op.image.id,
+                    op.image.x.toDouble(),
+                    op.image.y.toDouble(),
+                    op.image.width.toDouble(),
+                    op.image.height.toDouble(),
+                    op.zOrder,
+                    bytes,
+                    op.image.imageSha256,
+                )
+                touch(op.sectionId)
+            }
+
+            is WbOpPayload.UpdatePageImage -> {
+                exec(
+                    "UPDATE page_images SET x = ?, y = ?, width = ?, height = ? WHERE source = ? AND section_id = ? AND page_id = ? AND id = ?",
+                    op.x.toDouble(),
+                    op.y.toDouble(),
+                    op.width.toDouble(),
+                    op.height.toDouble(),
+                    source,
+                    op.sectionId,
+                    op.pageId,
+                    op.imageId,
+                )
+                touch(op.sectionId)
+            }
+
+            is WbOpPayload.DeletePageImage -> {
+                exec(
+                    "UPDATE page_images SET deleted_at = ? WHERE source = ? AND section_id = ? AND page_id = ? AND id = ?",
+                    op.deletedAt, source, op.sectionId, op.pageId, op.imageId,
+                )
+                touch(op.sectionId)
+            }
+
+            is WbOpPayload.UpsertSource -> {
+                val src = op.source
+                exec(
+                    """
+                    INSERT OR REPLACE INTO sources(
+                        source, notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order,
+                        origin, external_source_id, external_url, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    source,
+                    op.notebookId,
+                    src.sha256,
+                    src.name,
+                    src.kind,
+                    src.pageCount,
+                    src.lastPage,
+                    WhiteboardSchema.encodeRecentPages(src.recentPages),
+                    src.sortOrder,
+                    src.origin,
+                    src.externalSourceId,
+                    src.externalUrl,
+                )
+            }
+
+            is WbOpPayload.DeleteSource -> {
+                exec(
+                    "UPDATE sources SET deleted_at = ? WHERE source = ? AND notebook_id = ? AND sha256 = ?",
+                    op.deletedAt, source, op.notebookId, op.sha256,
+                )
+            }
+
+            is WbOpPayload.SetActiveSource -> {
+                exec(
+                    "UPDATE notebooks SET active_source_sha256 = ?, updated_at = ? WHERE source = ? AND id = ?",
+                    op.sha256, op.updatedAt, source, op.notebookId,
+                )
+            }
+
+            is WbOpPayload.UpdateSourceProgress -> {
+                exec(
+                    "UPDATE sources SET last_page = ?, recent_pages = ? WHERE source = ? AND notebook_id = ? AND sha256 = ?",
+                    op.lastPage,
+                    WhiteboardSchema.encodeRecentPages(op.recentPages),
+                    source,
+                    op.notebookId,
+                    op.sha256,
+                )
+            }
+
+            is WbOpPayload.SetActiveState -> {
+                op.activeNotebookId?.let { setMeta(WhiteboardSchema.META_ACTIVE_NOTEBOOK_ID, it) }
+                op.activeSectionId?.let { setMeta(WhiteboardSchema.META_ACTIVE_SECTION_ID, it) }
+                op.theme?.let { setMeta(WhiteboardSchema.META_THEME, it) }
+                if (op.sectionId != null && op.activePage != null) {
+                    setActivePage(op.sectionId!!, op.activePage!!)
+                }
+            }
+        }
+    }
+
+    /** Applies hub-managed source ops (`CREATE_NOTEBOOK`, `ATTACH_SOURCE`) cleanly without touching strokes. */
+    @Synchronized
+    fun applySourceOps(ops: List<SourceOpEnvelope>) {
+        if (ops.isEmpty()) return
+        check(!readOnly) { "Cannot apply source ops to read-only database: $file" }
+        val prevAutoCommit = conn.autoCommit
+        conn.autoCommit = false
+        try {
+            for (op in ops) {
+                when (op.opType) {
+                    SourceOpType.CREATE_NOTEBOOK -> {
+                        val exists = query(
+                            "SELECT 1 FROM notebooks WHERE source = ? AND id = ?",
+                            source, op.notebookId,
+                        ) { 1 }.isNotEmpty()
+                        if (!exists) {
+                            val sort = query(
+                                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM notebooks WHERE source = ?",
+                                source,
+                            ) { it.getInt(1) }.single()
+                            exec(
+                                """
+                                INSERT INTO notebooks(
+                                    source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at,
+                                    origin, external_notebook_id, external_synced_at, deleted_at
+                                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, '', 0, 0)
+                                """,
+                                source,
+                                op.notebookId,
+                                op.name,
+                                op.color,
+                                sort,
+                                op.createdAt,
+                                op.origin,
+                            )
+                            createSection("sec-${op.notebookId}", op.notebookId, DEFAULT_SECTION_NAME)
+                        }
+                    }
+
+                    SourceOpType.ATTACH_SOURCE -> {
+                        val sort = query(
+                            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sources WHERE source = ? AND notebook_id = ?",
+                            source, op.notebookId,
+                        ) { it.getInt(1) }.single()
+                        exec(
+                            """
+                            INSERT OR REPLACE INTO sources(
+                                source, notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order,
+                                origin, external_source_id, external_url, deleted_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?, 0)
+                            """,
+                            source,
+                            op.notebookId,
+                            op.sha256,
+                            op.filename,
+                            op.kind,
+                            op.pageCount,
+                            sort,
+                            op.origin,
+                            op.externalSourceId,
+                            op.externalUrl,
+                        )
+                        exec(
+                            """
+                            UPDATE notebooks
+                            SET active_source_sha256 = CASE WHEN active_source_sha256 = '' THEN ? ELSE active_source_sha256 END,
+                                updated_at = ?
+                            WHERE source = ? AND id = ?
+                            """,
+                            op.sha256, op.createdAt, source, op.notebookId,
+                        )
+                    }
+                }
+            }
+            conn.commit()
+        } catch (t: Throwable) {
+            conn.rollback()
+            throw t
+        } finally {
+            conn.autoCommit = prevAutoCommit
+        }
+    }
+
     @Synchronized
     override fun close() = conn.close()
 
@@ -469,11 +848,28 @@ class WorkspaceDb(val file: Path, private val source: String) : AutoCloseable {
 }
 
 /**
+ * Strictly read-only handle used by `wb2 ls`, `wb2 context`, and `wb2 render`.
+ * Opens SQLite files with `?mode=ro` + `PRAGMA query_only=ON`; never creates directories,
+ * runs DDL, switches WAL mode, or seeds empty databases.
+ */
+class ReadOnlyWhiteboardStore(
+    val local: WorkspaceDb?,
+    val device: WorkspaceDb?,
+    val deviceLabel: String,
+    val deviceId: String?,
+) : AutoCloseable {
+    override fun close() {
+        device?.close()
+        local?.close()
+    }
+}
+
+/**
  * `local.db` = Desktop's own notebooks. `devices/<device_id>.db` = bit-for-bit mirror of a tablet's
- * `whiteboard.db`, replaced atomically on every Android full presync.
+ * `whiteboard.db` (LAN presync) or internet-synced vault mirror (`devices/<vault_id>.db`).
  */
 class DesktopWhiteboardStore(
-    private val root: Path = Path.of(System.getProperty("user.home"), ".local", "share", "whiteboard2"),
+    val root: Path = DEFAULT_ROOT,
 ) {
     private val devicesDir: Path = root.resolve("devices")
 
@@ -488,7 +884,7 @@ class DesktopWhiteboardStore(
         Files.createDirectories(devicesDir)
         local = WorkspaceDb(root.resolve("local.db"), WhiteboardSchema.SOURCE_LOCAL).also { it.seedIfEmpty() }
         local.meta(META_LAST_DEVICE_ID)?.let { id ->
-            val file = deviceFile(id)
+            val file = deviceFile(root, id)
             if (Files.exists(file)) {
                 device = WorkspaceDb(file, WhiteboardSchema.SOURCE_LOCAL)
                 deviceLabel = local.meta(META_LAST_DEVICE_NAME).orEmpty()
@@ -499,14 +895,12 @@ class DesktopWhiteboardStore(
     val active: WorkspaceDb
         get() = if (activeSource == NotebookSource.ANDROID) device!! else local
 
-    private fun deviceFile(deviceId: String): Path =
-        devicesDir.resolve(deviceId.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".db")
-
     /** Closes the mirror, drops stale -wal/-shm, atomically swaps in [dbBytes], and reopens. */
     @Synchronized
     fun replaceDeviceDatabaseAtomically(deviceId: String, deviceName: String, dbBytes: ByteArray) {
         device?.close()
-        val target = deviceFile(deviceId)
+        val target = deviceFile(root, deviceId)
+        Files.createDirectories(target.parent)
         Files.deleteIfExists(Path.of("$target-wal"))
         Files.deleteIfExists(Path.of("$target-shm"))
         val tmp = Path.of("$target.tmp")
@@ -518,8 +912,60 @@ class DesktopWhiteboardStore(
         local.setMeta(META_LAST_DEVICE_NAME, deviceName)
     }
 
+    /** Opens or creates an empty mirror database for [vaultId] if no baseline snapshot has been published yet. */
+    @Synchronized
+    fun ensureMirrorDatabase(vaultId: String, label: String): WorkspaceDb {
+        val target = deviceFile(root, vaultId)
+        val current = device
+        if (current != null && current.file == target) {
+            deviceLabel = label
+            return current
+        }
+        current?.close()
+        Files.createDirectories(target.parent)
+        val opened = WorkspaceDb(target, WhiteboardSchema.SOURCE_LOCAL)
+        device = opened
+        deviceLabel = label
+        local.setMeta(META_LAST_DEVICE_ID, vaultId)
+        local.setMeta(META_LAST_DEVICE_NAME, label)
+        return opened
+    }
+
     companion object {
+        val DEFAULT_ROOT: Path = Path.of(System.getProperty("user.home"), ".local", "share", "whiteboard2")
         private const val META_LAST_DEVICE_ID = "last_device_id"
         private const val META_LAST_DEVICE_NAME = "last_device_name"
+
+        fun deviceFile(root: Path, deviceId: String): Path =
+            root.resolve("devices").resolve(deviceId.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".db")
+
+        /**
+         * Opens `local.db` and the active remote mirror strictly read-only (`?mode=ro` + `PRAGMA query_only=ON`).
+         * Never creates files/directories, runs DDL, changes journal_mode, or seeds empty databases.
+         */
+        fun openReadOnly(
+            root: Path = DEFAULT_ROOT,
+            preferredMirrorId: String? = null,
+            preferredMirrorLabel: String? = null,
+        ): ReadOnlyWhiteboardStore {
+            val localFile = root.resolve("local.db")
+            val localDb = if (Files.exists(localFile)) {
+                WorkspaceDb(localFile, WhiteboardSchema.SOURCE_LOCAL, readOnly = true)
+            } else {
+                null
+            }
+            val deviceId = preferredMirrorId?.takeIf { it.isNotBlank() && Files.exists(deviceFile(root, it)) }
+                ?: localDb?.meta(META_LAST_DEVICE_ID)
+            val deviceFile = deviceId?.let { deviceFile(root, it) }?.takeIf { Files.exists(it) }
+            val deviceDb = deviceFile?.let { WorkspaceDb(it, WhiteboardSchema.SOURCE_LOCAL, readOnly = true) }
+            val label = preferredMirrorLabel?.takeIf { it.isNotBlank() }
+                ?: localDb?.meta(META_LAST_DEVICE_NAME).orEmpty()
+            return ReadOnlyWhiteboardStore(
+                local = localDb,
+                device = deviceDb,
+                deviceLabel = label,
+                deviceId = deviceId,
+            )
+        }
     }
 }

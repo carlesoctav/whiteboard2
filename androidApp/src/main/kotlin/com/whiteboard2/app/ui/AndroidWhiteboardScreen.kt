@@ -18,7 +18,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Calculate
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -26,6 +29,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,6 +50,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.whiteboard2.app.AndroidWhiteboardViewModel
+import com.whiteboard2.app.BuildConfig
+import com.whiteboard2.app.notebooklm.NotebookLmAuthSettingsDialog
+import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
 import com.whiteboard2.app.toInk
 import com.whiteboard2.app.toWb
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
@@ -57,8 +64,10 @@ import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.ui.canvas.CanvasToolbar
 import com.whiteboard2.ui.canvas.DeletePageConfirmModal
 import com.whiteboard2.ui.common.PlatformBackHandler
-import com.whiteboard2.ui.connect.ConnectModal
-import com.whiteboard2.ui.connect.ConnectModalMode
+import com.whiteboard2.ui.connect.InternetSyncCallbacks
+import com.whiteboard2.ui.connect.InternetSyncModal
+import com.whiteboard2.ui.connect.MirrorModalMode
+import com.whiteboard2.ui.connect.MirrorToDesktopModal
 import com.whiteboard2.ui.notebook.NotebooksDrawerSheet
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.app.ink.INK_PALETTE
@@ -81,6 +90,12 @@ fun AndroidWhiteboardScreen(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+    val internetSyncUiState by viewModel.internetSyncUiState.collectAsStateWithLifecycle()
+    val internetSyncRawState by viewModel.internetSyncRawState.collectAsStateWithLifecycle()
+    val notebookLmAuthConfig by viewModel.notebookLmAuthConfig.collectAsStateWithLifecycle()
+    val notebookLmProgress by viewModel.notebookLmProgress.collectAsStateWithLifecycle()
+    val notebookLmTestStatus by viewModel.notebookLmTestStatus.collectAsStateWithLifecycle()
+    val notebookLmIsTesting by viewModel.notebookLmIsTesting.collectAsStateWithLifecycle()
     val discoveredHosts by viewModel.discoveredHosts.collectAsStateWithLifecycle()
     val docLoadEvent by viewModel.documentLoadEvent.collectAsStateWithLifecycle()
     val extendedColors = LocalWhiteboardColors.current
@@ -111,6 +126,7 @@ fun AndroidWhiteboardScreen(
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     var showPenConfigModal by remember { mutableStateOf(false) }
     var showPdfReader by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var learningTarget by remember { mutableStateOf<String?>(null) }
     var lastDetectedNote by remember { mutableStateOf<String?>(null) }
 
@@ -352,6 +368,7 @@ fun AndroidWhiteboardScreen(
     val currentShowPenConfig by rememberUpdatedState(showPenConfigModal)
     val currentShowDeleteConfirm by rememberUpdatedState(showDeletePageConfirm)
     val currentShowPdfReader by rememberUpdatedState(showPdfReader)
+    val currentShowQrScanner by rememberUpdatedState(showQrScanner)
 
     DisposableEffect(Unit) {
         onRegisterPenKeyHandler { event ->
@@ -381,10 +398,14 @@ fun AndroidWhiteboardScreen(
 
             val onCanvas = currentUiState.exportPreviewDocument == null &&
                 !currentUiState.showNotebooksDrawer &&
-                !currentUiState.showConnectModal &&
+                !currentUiState.showMirrorModal &&
+                !currentUiState.showInternetSyncModal &&
+                !currentUiState.showNotebookLmDialog &&
+                !currentUiState.showNotebookLmAuthDialog &&
                 !currentShowPenConfig &&
                 !currentShowDeleteConfirm &&
-                !currentShowPdfReader
+                !currentShowPdfReader &&
+                !currentShowQrScanner
             if (!onCanvas) {
                 return@onRegisterPenKeyHandler false
             }
@@ -404,12 +425,12 @@ fun AndroidWhiteboardScreen(
         }
     }
 
-    DisposableEffect(uiState.showConnectModal) {
-        if (uiState.showConnectModal) {
+    DisposableEffect(uiState.showMirrorModal) {
+        if (uiState.showMirrorModal) {
             viewModel.startDiscovery()
         }
         onDispose {
-            if (uiState.showConnectModal) {
+            if (uiState.showMirrorModal) {
                 viewModel.stopDiscovery()
             }
         }
@@ -418,20 +439,28 @@ fun AndroidWhiteboardScreen(
     val anyOverlayOpen = showDeletePageConfirm ||
         showPenConfigModal ||
         showPdfReader ||
+        showQrScanner ||
         uiState.exportPreviewDocument != null ||
-        uiState.showConnectModal ||
-        uiState.showNotebooksDrawer
+        uiState.showMirrorModal ||
+        uiState.showInternetSyncModal ||
+        uiState.showNotebooksDrawer ||
+        uiState.showNotebookLmDialog ||
+        uiState.showNotebookLmAuthDialog
 
     PlatformBackHandler(enabled = anyOverlayOpen) {
         when {
+            showQrScanner -> showQrScanner = false
             showDeletePageConfirm -> showDeletePageConfirm = false
             showPenConfigModal -> {
                 learningTarget = null
                 showPenConfigModal = false
             }
             showPdfReader -> showPdfReader = false
+            uiState.showNotebookLmAuthDialog -> viewModel.dismissNotebookLmAuthDialog()
+            uiState.showNotebookLmDialog -> viewModel.dismissNotebookLmDialog()
             uiState.exportPreviewDocument != null -> viewModel.dismissExportModal()
-            uiState.showConnectModal -> viewModel.dismissConnectModal()
+            uiState.showMirrorModal -> viewModel.dismissMirrorModal()
+            uiState.showInternetSyncModal -> viewModel.dismissInternetSyncModal()
             uiState.showNotebooksDrawer -> viewModel.dismissNotebooksDrawer()
         }
     }
@@ -680,8 +709,12 @@ fun AndroidWhiteboardScreen(
                 showPenConfigModal = true
             },
             onExportPdf = viewModel::requestExportPdf,
-            onOpenConnect = viewModel::openConnectModal,
+            onOpenMirror = viewModel::openMirrorModal,
+            onOpenInternetSync = viewModel::openInternetSyncModal,
             onToggleTheme = viewModel::toggleTheme,
+            internetSyncPaired = internetSyncUiState.paired,
+            internetSyncConnected = internetSyncUiState.isConnected,
+            internetSyncHasConflict = internetSyncRawState.isDemotedConflict,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
@@ -698,9 +731,49 @@ fun AndroidWhiteboardScreen(
                 },
         )
 
-        // Floating Quick-Actions Pill (top-right, directly below top navbar)
+        // Stale Writer Fencing Banner (local whiteboard.db preserved untouched)
         AnimatedVisibility(
-            visible = syncState is SyncConnectionState.Connected && showQuickUtils && canvasFocused,
+            visible = internetSyncRawState.isDemotedConflict && canvasFocused,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 84.dp, start = 16.dp, end = 16.dp),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                tonalElevation = 3.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        text = "Writer conflict (epoch ${internetSyncRawState.credentials.writerEpoch}) · Local notes safe",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    TextButton(onClick = viewModel::openInternetSyncModal) {
+                        Text("Manage")
+                    }
+                }
+            }
+        }
+
+        // Floating Quick-Actions Pill (top-right, directly below top navbar)
+        val showNlmAction = BuildConfig.ENABLE_NOTEBOOKLM && isToolbarVisible
+        val showQalcAction = syncState is SyncConnectionState.Connected && showQuickUtils
+        AnimatedVisibility(
+            visible = (showNlmAction || showQalcAction) && canvasFocused,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -708,6 +781,8 @@ fun AndroidWhiteboardScreen(
                 .statusBarsPadding()
                 .padding(top = 84.dp, end = 16.dp),
         ) {
+            val activeNotebook = uiState.notebooks.firstOrNull { it.id == uiState.activeNotebookId }
+            val activeLinkedNlm = activeNotebook?.externalNotebookId?.isNotBlank() == true
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = RoundedCornerShape(20.dp),
@@ -719,17 +794,32 @@ fun AndroidWhiteboardScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    IconButton(
-                        onClick = {
-                            showPageToast("Qalc · Page ${activePageIndex + 1}", durationMs = 1200L)
-                            viewModel.openQalcOnDesktop(activePageIndex)
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Calculate,
-                            contentDescription = "Open Qalc on Desktop",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                        )
+                    if (showNlmAction) {
+                        IconButton(onClick = viewModel::openNotebookLmDialog) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "NotebookLM Sync",
+                                tint = if (activeLinkedNlm) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
+                        }
+                    }
+                    if (showQalcAction) {
+                        IconButton(
+                            onClick = {
+                                showPageToast("Qalc · Page ${activePageIndex + 1}", durationMs = 1200L)
+                                viewModel.openQalcOnDesktop(activePageIndex)
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Calculate,
+                                contentDescription = "Open Qalc on Desktop",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
             }
@@ -761,38 +851,116 @@ fun AndroidWhiteboardScreen(
 
         // Unified Notebooks & Sections Drawer Sheet
         if (uiState.showNotebooksDrawer) {
-            NotebooksDrawerSheet(
-                notebooks = uiState.notebooks,
-                activeNotebookId = uiState.activeNotebookId,
-                activeSectionId = uiState.activeSectionId,
-                syncState = syncState,
-                onSelectSection = viewModel::selectSection,
-                onCreateNotebook = viewModel::createNotebook,
-                onSetNotebookPath = viewModel::setNotebookPath,
-                onDeleteNotebook = viewModel::deleteNotebook,
-                onCreateSection = viewModel::createSection,
-                onDeleteSection = viewModel::deleteSection,
-                onDismiss = viewModel::dismissNotebooksDrawer,
-            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                NotebooksDrawerSheet(
+                    notebooks = uiState.notebooks,
+                    activeNotebookId = uiState.activeNotebookId,
+                    activeSectionId = uiState.activeSectionId,
+                    syncState = syncState,
+                    onSelectSection = viewModel::selectSection,
+                    onCreateNotebook = viewModel::createNotebook,
+                    onSetNotebookPath = viewModel::setNotebookPath,
+                    onDeleteNotebook = viewModel::deleteNotebook,
+                    onCreateSection = viewModel::createSection,
+                    onDeleteSection = viewModel::deleteSection,
+                    onDismiss = viewModel::dismissNotebooksDrawer,
+                )
+                if (BuildConfig.ENABLE_NOTEBOOKLM) {
+                    ExtendedFloatingActionButton(
+                        onClick = {
+                            viewModel.dismissNotebooksDrawer()
+                            viewModel.openNotebookLmDialog()
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                            )
+                        },
+                        text = { Text("NotebookLM Sync") },
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .navigationBarsPadding()
+                            .padding(20.dp),
+                    )
+                }
+            }
         }
 
-        // Connect to Desktop Modal
-        if (uiState.showConnectModal) {
+        // Tool 1: Mirror to Desktop Modal (LAN WS + mDNS + USB)
+        if (uiState.showMirrorModal) {
             var modalInitialUrl by remember { mutableStateOf(viewModel.savedSyncUrl()) }
             LaunchedEffect(discoveredHosts) {
                 if ((modalInitialUrl.isBlank() || modalInitialUrl == DEFAULT_USB_SYNC_URL) && discoveredHosts.isNotEmpty()) {
                     modalInitialUrl = discoveredHosts.first().url
                 }
             }
-            ConnectModal(
+            MirrorToDesktopModal(
                 syncState = syncState,
-                mode = ConnectModalMode.AndroidClient(
+                mode = MirrorModalMode.AndroidClient(
                     initialUrl = modalInitialUrl,
                     onConnect = viewModel::connectToDesktop,
                     onDisconnect = viewModel::disconnectFromDesktop,
                     discoveredHosts = discoveredHosts,
                 ),
-                onDismiss = viewModel::dismissConnectModal,
+                onDismiss = viewModel::dismissMirrorModal,
+            )
+        }
+
+        // Tool 2: Internet Sync Modal (Self-hosted QR / Token pairing + Device Management)
+        if (uiState.showInternetSyncModal) {
+            InternetSyncModal(
+                state = internetSyncUiState,
+                callbacks = InternetSyncCallbacks(
+                    onPairWithToken = viewModel::pairInternetSync,
+                    onCreateInvite = viewModel::createInternetInvite,
+                    onRefreshDevices = viewModel::refreshInternetDevices,
+                    onRevokeDevice = viewModel::revokeInternetDevice,
+                    onRequestHandoff = viewModel::handoffInternetWriter,
+                    onForceTakeover = viewModel::promoteInternetWriter,
+                    onCopyText = viewModel::copyTextToClipboard,
+                    onSyncNow = viewModel::syncInternetNow,
+                    onUnbind = viewModel::unbindInternetSync,
+                    onScanQrCode = { showQrScanner = true },
+                ),
+                onDismiss = viewModel::dismissInternetSyncModal,
+            )
+        }
+
+        if (showQrScanner) {
+            QrScannerOverlay(
+                onScanned = { token ->
+                    showQrScanner = false
+                    viewModel.pairInternetSync(token)
+                },
+                onDismiss = { showQrScanner = false },
+            )
+        }
+
+        // Mobile-Only NotebookLM Sync Modal (hidden when BuildConfig.ENABLE_NOTEBOOKLM == false)
+        if (BuildConfig.ENABLE_NOTEBOOKLM && uiState.showNotebookLmDialog) {
+            NotebookLmSyncDialog(
+                notebooks = uiState.notebooks,
+                activeNotebookId = uiState.activeNotebookId,
+                isAuthConfigured = notebookLmAuthConfig.isConfigured,
+                progress = notebookLmProgress,
+                onSyncNotebook = viewModel::syncNotebookToNotebookLm,
+                onOpenAuthSettings = viewModel::openNotebookLmAuthDialog,
+                onDismiss = viewModel::dismissNotebookLmDialog,
+            )
+        }
+
+        // Mobile-Only NotebookLM Auth Settings Modal (hidden when BuildConfig.ENABLE_NOTEBOOKLM == false)
+        if (BuildConfig.ENABLE_NOTEBOOKLM && uiState.showNotebookLmAuthDialog) {
+            NotebookLmAuthSettingsDialog(
+                initialConfig = notebookLmAuthConfig,
+                testStatus = notebookLmTestStatus,
+                isTesting = notebookLmIsTesting,
+                onImportAdcJson = viewModel::importNotebookLmAdcJson,
+                onSaveManual = viewModel::saveNotebookLmAuth,
+                onTestConnection = viewModel::testNotebookLmConnection,
+                onClearCredentials = viewModel::clearNotebookLmAuth,
+                onDismiss = viewModel::dismissNotebookLmAuthDialog,
             )
         }
 
@@ -867,19 +1035,19 @@ fun AndroidWhiteboardScreen(
                 PdfReaderOverlay(
                     notebookId = activeNotebook.id,
                     notebookName = activeNotebook.name,
-                    pdfs = activeNotebook.pdfs,
-                    activePdf = activeNotebook.activePdf,
+                    pdfs = activeNotebook.sources,
+                    activePdf = activeNotebook.activeSource,
                     onAddPdf = { name, sha256, count ->
-                        viewModel.addNotebookPdf(activeNotebook.id, name, sha256, count)
+                        viewModel.addNotebookSource(activeNotebook.id, name, sha256, count)
                     },
                     onSelectPdf = { sha256 ->
-                        viewModel.selectNotebookPdf(activeNotebook.id, sha256)
+                        viewModel.selectNotebookSource(activeNotebook.id, sha256)
                     },
                     onRemovePdf = { sha256 ->
-                        viewModel.removeNotebookPdf(activeNotebook.id, sha256)
+                        viewModel.removeNotebookSource(activeNotebook.id, sha256)
                     },
                     onPageOpened = { sha256, pageIndex ->
-                        viewModel.recordPdfPageOpened(activeNotebook.id, sha256, pageIndex)
+                        viewModel.recordSourcePageOpened(activeNotebook.id, sha256, pageIndex)
                     },
                     onPasteImage = { pngBytes, x, y, w, h ->
                         val pageIdx = canvasViewRef?.activePageIndex() ?: activePageIndex

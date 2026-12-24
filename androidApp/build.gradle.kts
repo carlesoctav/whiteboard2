@@ -14,6 +14,9 @@ android {
     targetSdk = 36
     versionCode = 1
     versionName = "0.1.0"
+
+    val enableNotebookLm = providers.gradleProperty("enableNotebookLm").map { it.toBoolean() }.getOrElse(false)
+    buildConfigField("boolean", "ENABLE_NOTEBOOKLM", enableNotebookLm.toString())
   }
 
   buildTypes {
@@ -30,6 +33,7 @@ android {
 
   buildFeatures {
     compose = true
+    buildConfig = true
   }
 
   packaging {
@@ -57,9 +61,16 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation("androidx.lifecycle:lifecycle-runtime-compose:${libs.versions.androidxLifecycle.get()}")
+  implementation(libs.androidx.camera.core)
+  implementation(libs.androidx.camera.camera2)
+  implementation(libs.androidx.camera.lifecycle)
+  implementation(libs.androidx.camera.view)
+  implementation(libs.zxing.core)
 
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.okhttp)
   implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
+  testImplementation(libs.junit)
 }

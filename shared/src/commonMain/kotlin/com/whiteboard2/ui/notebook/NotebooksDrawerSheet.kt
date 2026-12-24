@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -59,9 +60,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.NOTEBOOK_ACCENT_COLORS
-import com.whiteboard2.model.NotebookMeta
+import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.SectionMeta
+import com.whiteboard2.model.Source
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.common.InWindowBottomSheet
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
@@ -69,14 +71,14 @@ import com.whiteboard2.ui.theme.LocalWhiteboardColors
 private sealed interface NamePromptState {
     data object None : NamePromptState
     data object NewNotebook : NamePromptState
-    data class NewSection(val notebook: NotebookMeta) : NamePromptState
-    data class EditNotebookPath(val notebook: NotebookMeta) : NamePromptState
+    data class NewSection(val notebook: Notebook) : NamePromptState
+    data class EditNotebookPath(val notebook: Notebook) : NamePromptState
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NotebooksDrawerSheet(
-    notebooks: List<NotebookMeta>,
+    notebooks: List<Notebook>,
     activeNotebookId: String,
     activeSectionId: String,
     syncState: SyncConnectionState,
@@ -91,6 +93,7 @@ fun NotebooksDrawerSheet(
     selectedSource: NotebookSource = NotebookSource.LOCAL,
     onSelectSource: (NotebookSource) -> Unit = {},
     onPickPath: ((currentPath: String, onPicked: (String) -> Unit) -> Unit)? = null,
+    readOnly: Boolean = false,
 ) {
     var promptState by remember { mutableStateOf<NamePromptState>(NamePromptState.None) }
     val extendedColors = LocalWhiteboardColors.current
@@ -201,12 +204,17 @@ fun NotebooksDrawerSheet(
                             notebook = notebook,
                             activeNotebookId = activeNotebookId,
                             activeSectionId = activeSectionId,
-                            canDeleteNotebook = notebooks.size > 1,
+                            canDeleteNotebook = !readOnly && notebooks.size > 1,
+                            readOnly = readOnly,
                             onSelectSection = { sectionId ->
                                 onSelectSection(notebook.id, sectionId)
                             },
-                            onRequestEditPath = onPickPath?.let {
-                                { promptState = NamePromptState.EditNotebookPath(notebook) }
+                            onRequestEditPath = if (readOnly) {
+                                null
+                            } else {
+                                onPickPath?.let {
+                                    { promptState = NamePromptState.EditNotebookPath(notebook) }
+                                }
                             },
                             onRequestNewSection = {
                                 promptState = NamePromptState.NewSection(notebook)
@@ -219,19 +227,21 @@ fun NotebooksDrawerSheet(
                     }
                 }
 
-                ExtendedFloatingActionButton(
-                    onClick = { promptState = NamePromptState.NewNotebook },
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                        )
-                    },
-                    text = { Text("New Notebook") },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(20.dp),
-                )
+                if (!readOnly) {
+                    ExtendedFloatingActionButton(
+                        onClick = { promptState = NamePromptState.NewNotebook },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                            )
+                        },
+                        text = { Text("New Notebook") },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(20.dp),
+                    )
+                }
             }
         }
 
@@ -355,10 +365,11 @@ private data class BadgeStyle(
 
 @Composable
 private fun NotebookCard(
-    notebook: NotebookMeta,
+    notebook: Notebook,
     activeNotebookId: String,
     activeSectionId: String,
     canDeleteNotebook: Boolean,
+    readOnly: Boolean,
     onSelectSection: (sectionId: String) -> Unit,
     onRequestEditPath: (() -> Unit)?,
     onRequestNewSection: () -> Unit,
@@ -367,6 +378,7 @@ private fun NotebookCard(
 ) {
     val accentColor = parseHexColor(notebook.color, MaterialTheme.colorScheme.primary)
     val isActiveNotebook = notebook.id == activeNotebookId
+    val isNotebookLm = notebook.origin == "notebooklm" || notebook.externalNotebookId.isNotBlank()
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -401,13 +413,22 @@ private fun NotebookCard(
                     modifier = Modifier.size(18.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = notebook.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = notebook.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isNotebookLm) {
+                            OriginPillBadge(label = "NotebookLM")
+                        }
+                    }
                     if (notebook.workDir.isNotBlank()) {
                         Text(
                             text = notebook.workDir,
@@ -437,16 +458,18 @@ private fun NotebookCard(
                     }
                 }
 
-                IconButton(
-                    onClick = onRequestNewSection,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = "New section in ${notebook.name}",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp),
-                    )
+                if (!readOnly) {
+                    IconButton(
+                        onClick = onRequestNewSection,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "New section in ${notebook.name}",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
 
                 if (canDeleteNotebook) {
@@ -464,6 +487,14 @@ private fun NotebookCard(
                 }
             }
 
+            if (notebook.sources.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    notebook.sources.forEach { source ->
+                        NotebookSourceRow(source = source)
+                    }
+                }
+            }
+
             if (notebook.sections.isNotEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -471,13 +502,61 @@ private fun NotebookCard(
                         SectionRow(
                             section = section,
                             isSelected = notebook.id == activeNotebookId && section.id == activeSectionId,
-                            canDelete = notebook.sections.size > 1,
+                            canDelete = !readOnly && notebook.sections.size > 1,
                             onClick = { onSelectSection(section.id) },
                             onDelete = { onDeleteSection(section.id) },
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun OriginPillBadge(label: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onTertiaryContainer,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun NotebookSourceRow(source: Source) {
+    val isNlm = source.origin == "notebooklm" || source.externalSourceId.isNotBlank()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = if (source.kind == "pdf") Icons.Rounded.PictureAsPdf else Icons.Rounded.Description,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            text = source.name,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (isNlm) {
+            OriginPillBadge(label = "NLM")
         }
     }
 }

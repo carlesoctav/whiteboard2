@@ -3,7 +3,6 @@ plugins {
     alias(libs.plugins.android.kmp.library)
     alias(libs.plugins.compose.multiplatform)
     alias(libs.plugins.compose.compiler)
-    alias(libs.plugins.kotlin.serialization)
 }
 
 kotlin {
@@ -19,17 +18,12 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
+            api(project(":core"))
             api(compose.runtime)
             api(compose.foundation)
             api(compose.material3)
             api(compose.ui)
             api(libs.compose.material.icons.extended)
-            api(libs.kotlinx.serialization.json)
-            api(libs.kotlinx.coroutines.core)
-            api(libs.androidx.ink.brush)
-            api(libs.androidx.ink.strokes)
-            api(libs.androidx.ink.geometry)
-            api(libs.androidx.ink.storage)
         }
 
         androidMain.dependencies {

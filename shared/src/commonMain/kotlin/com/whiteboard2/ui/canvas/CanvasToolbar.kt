@@ -39,6 +39,9 @@ import androidx.compose.material.icons.rounded.BorderColor
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Edit
@@ -78,6 +81,7 @@ import com.whiteboard2.model.INK_SIZES
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbTool
 import com.whiteboard2.sync.SyncConnectionState
+import com.whiteboard2.ui.icons.SyncIcons
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 
 fun WbPaperTemplate.icon(): ImageVector = when (this) {
@@ -115,9 +119,13 @@ fun CanvasToolbar(
     onAddPage: () -> Unit,
     onRequestDeletePage: () -> Unit,
     onExportPdf: () -> Unit,
-    onOpenConnect: () -> Unit,
+    onOpenMirror: () -> Unit,
+    onOpenInternetSync: () -> Unit,
     onToggleTheme: () -> Unit,
     modifier: Modifier = Modifier,
+    internetSyncPaired: Boolean = false,
+    internetSyncConnected: Boolean = false,
+    internetSyncHasConflict: Boolean = false,
     onExportPng: (() -> Unit)? = null,
     showStylusControls: Boolean = false,
     penOnlyMode: Boolean = false,
@@ -451,6 +459,7 @@ fun CanvasToolbar(
                     }
                 }
 
+                // Tool 1: Mirror to Desktop (LAN / USB)
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     shape = RoundedCornerShape(999.dp),
@@ -458,32 +467,87 @@ fun CanvasToolbar(
                     modifier = Modifier
                         .heightIn(min = 42.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onOpenConnect),
+                        .clickable(onClick = onOpenMirror),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val dotColor = when (syncState) {
+                        val mirrorDotColor = when (syncState) {
                             is SyncConnectionState.Connected -> extended.success
                             is SyncConnectionState.Connecting -> extended.warning
-                            is SyncConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant
+                            is SyncConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                         }
+                        Icon(
+                            imageVector = SyncIcons.MirrorToDesktop,
+                            contentDescription = "Mirror to Desktop",
+                            tint = if (syncState is SyncConnectionState.Connected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.size(18.dp),
+                        )
                         Box(
                             modifier = Modifier
-                                .size(9.dp)
+                                .size(7.dp)
                                 .clip(CircleShape)
-                                .background(dotColor),
+                                .background(mirrorDotColor),
                         )
-                        Text(
-                            text = when (syncState) {
-                                is SyncConnectionState.Connected -> "Live"
-                                is SyncConnectionState.Connecting -> "Sync..."
-                                is SyncConnectionState.Disconnected -> "Connect"
-                            },
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
+                    }
+                }
+
+                // Tool 2: Internet Sync (Self-Hosted)
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (internetSyncHasConflict) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        },
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 42.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenInternetSync),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val cloudIcon = when {
+                            internetSyncHasConflict -> Icons.Rounded.CloudOff
+                            internetSyncConnected -> Icons.Rounded.CloudDone
+                            internetSyncPaired -> Icons.Rounded.CloudSync
+                            else -> Icons.Rounded.CloudSync
+                        }
+                        val cloudTint = when {
+                            internetSyncHasConflict -> MaterialTheme.colorScheme.error
+                            internetSyncConnected -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                        val cloudDotColor = when {
+                            internetSyncHasConflict -> MaterialTheme.colorScheme.error
+                            internetSyncConnected -> extended.success
+                            internetSyncPaired -> extended.warning
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        }
+                        Icon(
+                            imageVector = cloudIcon,
+                            contentDescription = "Internet Sync",
+                            tint = cloudTint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(cloudDotColor),
                         )
                     }
                 }

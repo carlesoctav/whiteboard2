@@ -8,29 +8,29 @@ import android.content.Intent
 import android.net.Uri
 import androidx.core.app.ShareCompat
 import androidx.core.content.FileProvider
-import com.whiteboard2.model.NotebookMeta
+import com.whiteboard2.model.Notebook
 import java.io.File
 
 const val DEFAULT_STALE_EXPORT_MAX_AGE_MS = 3_600_000L
 private const val PDF_MIME_TYPE = "application/pdf"
 private const val CLIPBOARD_LABEL = "Whiteboard Context"
 
-fun buildWhiteboardShareContext(notebook: NotebookMeta): String? {
-    val activePdf = notebook.activePdf ?: return null
+fun buildWhiteboardShareContext(notebook: Notebook): String? {
+    val activeSource = notebook.activeSource ?: return null
     return buildList {
         add("context:")
-        val recent = if (activePdf.recentPages.isNotEmpty()) {
-            "; recent: p. ${activePdf.recentPages.joinToString(", ") { (it + 1).toString() }}"
+        val recent = if (activeSource.recentPages.isNotEmpty()) {
+            "; recent: p. ${activeSource.recentPages.joinToString(", ") { (it + 1).toString() }}"
         } else {
             ""
         }
-        add("Active PDF: ${activePdf.name} (p. ${activePdf.lastPage + 1} / ${activePdf.pageCount}$recent)")
-        val otherPdfs = notebook.pdfs.filter { it.sha256 != activePdf.sha256 }
-        if (otherPdfs.isNotEmpty()) {
-            val summary = otherPdfs.joinToString(", ") {
+        add("Active Source: ${activeSource.name} (p. ${activeSource.lastPage + 1} / ${activeSource.pageCount}$recent)")
+        val otherSources = notebook.sources.filter { it.sha256 != activeSource.sha256 }
+        if (otherSources.isNotEmpty()) {
+            val summary = otherSources.joinToString(", ") {
                 "${it.name} (p. ${it.lastPage + 1} / ${it.pageCount})"
             }
-            add("Other PDFs: $summary")
+            add("Other Sources: $summary")
         }
     }.joinToString("\n")
 }

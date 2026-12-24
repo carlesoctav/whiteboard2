@@ -2,7 +2,7 @@ package com.whiteboard2.desktop.sync
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
-import com.whiteboard2.sync.DEFAULT_PDF_HTTP_PORT
+import com.whiteboard2.sync.DEFAULT_SOURCE_HTTP_PORT
 import java.io.File
 import java.net.InetSocketAddress
 import java.nio.file.Files
@@ -15,7 +15,7 @@ class PdfHttpServer(
     private val pdfsDir: File,
     private val onPdfTransferStarted: (sha256: String) -> Unit,
     private val onPdfReceived: (sha256: String) -> Unit,
-    private val port: Int = DEFAULT_PDF_HTTP_PORT,
+    private val port: Int = DEFAULT_SOURCE_HTTP_PORT,
 ) {
     private val executor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "pdf-http-server").apply { isDaemon = true }

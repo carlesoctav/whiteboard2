@@ -109,6 +109,8 @@ data class WbImage(
     val height: Float,
     @SerialName("png_base64")
     val pngBase64: String,
+    @SerialName("image_sha256")
+    val imageSha256: String = "",
 )
 
 @Serializable
@@ -147,9 +149,10 @@ data class SectionMeta(
 )
 
 @Serializable
-data class NotebookPdfMeta(
+data class Source(
     val sha256: String,
     val name: String,
+    val kind: String = "pdf",
     @SerialName("page_count")
     val pageCount: Int = 0,
     @SerialName("last_page")
@@ -158,10 +161,15 @@ data class NotebookPdfMeta(
     val recentPages: List<Int> = emptyList(),
     @SerialName("sort_order")
     val sortOrder: Int = 0,
+    val origin: String = "local",
+    @SerialName("external_source_id")
+    val externalSourceId: String = "",
+    @SerialName("external_url")
+    val externalUrl: String = "",
 )
 
 @Serializable
-data class NotebookMeta(
+data class Notebook(
     val id: String,
     val name: String,
     val color: String = DEFAULT_NOTEBOOK_COLOR,
@@ -170,17 +178,22 @@ data class NotebookMeta(
     val sections: List<SectionMeta> = emptyList(),
     @SerialName("work_dir")
     val workDir: String = "",
-    val pdfs: List<NotebookPdfMeta> = emptyList(),
-    @SerialName("active_pdf_sha256")
-    val activePdfSha256: String = "",
+    val sources: List<Source> = emptyList(),
+    @SerialName("active_source_sha256")
+    val activeSourceSha256: String = "",
+    val origin: String = "local",
+    @SerialName("external_notebook_id")
+    val externalNotebookId: String = "",
+    @SerialName("external_synced_at")
+    val externalSyncedAt: Long = 0L,
 ) {
-    val activePdf: NotebookPdfMeta?
-        get() = pdfs.firstOrNull { it.sha256 == activePdfSha256 } ?: pdfs.firstOrNull()
+    val activeSource: Source?
+        get() = sources.firstOrNull { it.sha256 == activeSourceSha256 } ?: sources.firstOrNull()
 }
 
 @Serializable
 data class NotebookManifest(
-    val notebooks: List<NotebookMeta> = emptyList(),
+    val notebooks: List<Notebook> = emptyList(),
     @SerialName("active_notebook_id")
     val activeNotebookId: String = "",
     @SerialName("active_section_id")

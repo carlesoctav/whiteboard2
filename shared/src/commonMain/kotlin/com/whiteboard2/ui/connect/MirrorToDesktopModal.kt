@@ -58,15 +58,17 @@ import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
 import com.whiteboard2.sync.DiscoveredHost
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.common.PlatformBackHandler
+import com.whiteboard2.ui.icons.SyncIcons
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
+import com.whiteboard2.ui.theme.WhiteboardExtendedColors
 
-sealed interface ConnectModalMode {
+sealed interface MirrorModalMode {
     data class AndroidClient(
         val initialUrl: String,
         val onConnect: (String) -> Unit,
         val onDisconnect: () -> Unit,
         val discoveredHosts: List<DiscoveredHost> = emptyList(),
-    ) : ConnectModalMode
+    ) : MirrorModalMode
 
     data class DesktopServer(
         val lanUrls: List<String>,
@@ -75,13 +77,13 @@ sealed interface ConnectModalMode {
         val isRunningAdbReverse: Boolean = false,
         val onRunAdbReverse: () -> Unit,
         val onCopyUrl: ((String) -> Unit)? = null,
-    ) : ConnectModalMode
+    ) : MirrorModalMode
 }
 
 @Composable
-fun ConnectModal(
+fun MirrorToDesktopModal(
     syncState: SyncConnectionState,
-    mode: ConnectModalMode,
+    mode: MirrorModalMode,
     onDismiss: () -> Unit,
 ) {
     PlatformBackHandler(onBack = onDismiss)
@@ -104,7 +106,7 @@ fun ConnectModal(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
                 .padding(20.dp)
-                .widthIn(max = 520.dp)
+                .widthIn(max = 540.dp)
                 .fillMaxWidth()
                 .imePadding()
                 .clickable(
@@ -122,19 +124,26 @@ fun ConnectModal(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Icon(
+                        imageVector = SyncIcons.MirrorToDesktop,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp),
+                    )
                     Text(
                         text = when (mode) {
-                            is ConnectModalMode.AndroidClient -> "Connect to Desktop"
-                            is ConnectModalMode.DesktopServer -> "Connect Tablet"
+                            is MirrorModalMode.AndroidClient -> "Mirror to Desktop"
+                            is MirrorModalMode.DesktopServer -> "Mirror from Tablet"
                         },
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
                     )
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(48.dp),
+                        modifier = Modifier.size(44.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -143,14 +152,14 @@ fun ConnectModal(
                     }
                 }
 
-                StatusCard(syncState = syncState, extended = extended)
+                LanStatusCard(syncState = syncState, extended = extended)
 
                 when (mode) {
-                    is ConnectModalMode.AndroidClient -> AndroidClientContent(
+                    is MirrorModalMode.AndroidClient -> AndroidMirrorClientContent(
                         syncState = syncState,
                         mode = mode,
                     )
-                    is ConnectModalMode.DesktopServer -> DesktopServerContent(
+                    is MirrorModalMode.DesktopServer -> DesktopMirrorServerContent(
                         mode = mode,
                     )
                 }
@@ -160,9 +169,9 @@ fun ConnectModal(
 }
 
 @Composable
-private fun StatusCard(
+private fun LanStatusCard(
     syncState: SyncConnectionState,
-    extended: com.whiteboard2.ui.theme.WhiteboardExtendedColors,
+    extended: WhiteboardExtendedColors,
 ) {
     val (statusDotColor, statusLabel) = when (syncState) {
         is SyncConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant to "Disconnected"
@@ -200,9 +209,10 @@ private fun StatusCard(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-            if (syncState is SyncConnectionState.Disconnected && !syncState.error.isNullOrBlank()) {
+            val errorMessage = (syncState as? SyncConnectionState.Disconnected)?.error
+            if (!errorMessage.isNullOrBlank()) {
                 Text(
-                    text = syncState.error,
+                    text = errorMessage,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -212,14 +222,14 @@ private fun StatusCard(
 }
 
 @Composable
-private fun AndroidClientContent(
+private fun AndroidMirrorClientContent(
     syncState: SyncConnectionState,
-    mode: ConnectModalMode.AndroidClient,
+    mode: MirrorModalMode.AndroidClient,
 ) {
     var urlText by remember(mode.initialUrl) { mutableStateOf(mode.initialUrl) }
 
     Text(
-        text = "Real-time ink streaming and full SQLite notebook sync over LAN or USB (adb reverse tcp:9876 tcp:9876).",
+        text = "Real-time ink streaming and local notebook mirroring over Wi-Fi or USB (adb reverse tcp:9876 tcp:9876).",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -375,8 +385,8 @@ private fun AndroidClientContent(
 }
 
 @Composable
-private fun DesktopServerContent(
-    mode: ConnectModalMode.DesktopServer,
+private fun DesktopMirrorServerContent(
+    mode: MirrorModalMode.DesktopServer,
 ) {
     Text(
         text = "Connect from Whiteboard2 on your Android tablet using a LAN URL below, or tap USB adb reverse for zero-latency wired sync.",
@@ -483,7 +493,7 @@ private fun DesktopServerContent(
 }
 
 @Composable
-private fun QrMatrixCanvas(
+internal fun QrMatrixCanvas(
     matrix: List<BooleanArray>,
     modifier: Modifier = Modifier,
 ) {

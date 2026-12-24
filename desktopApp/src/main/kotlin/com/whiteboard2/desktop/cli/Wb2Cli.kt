@@ -2,15 +2,18 @@ package com.whiteboard2.desktop.cli
 
 import androidx.ink.geometry.MutableVec
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
+import com.whiteboard2.desktop.data.ReadOnlyWhiteboardStore
 import com.whiteboard2.desktop.data.WorkspaceDb
+import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.ink.buildWbInkStroke
 import com.whiteboard2.ink.resolveWbBrushColorArgb
-import com.whiteboard2.model.NotebookMeta
-import com.whiteboard2.model.NotebookPdfMeta
+import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
+import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
+import com.whiteboard2.sync.wire.DeviceRole
 import com.whiteboard2.ui.theme.DarkWhiteboardExtendedColors
 import com.whiteboard2.ui.theme.LightWhiteboardExtendedColors
 import com.whiteboard2.ui.theme.WhiteboardExtendedColors
@@ -25,6 +28,9 @@ import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import javax.imageio.ImageIO
 import kotlin.io.encoding.Base64
 import kotlin.math.roundToInt
@@ -39,8 +45,19 @@ Usage:
   wb2 ls [--source android|local]
   wb2 context [--source android|local]
   wb2 render [--source android|local] [--notebook <name|id>] [--section <name|id>] [--page <N|start-end|a,b-c>] [--theme dark|light] [-o <path.png>]
+  wb2 mcp
+  wb2 sync status
+  wb2 sync join <WB2:...|wb2-setup:...> [--name <device-name>]
+  wb2 sync pull
+  wb2 sync devices
+  wb2 sync revoke <device-id>
+  wb2 sync promote <device-id> [--force]
+  wb2 sync reset
   wb2 skill [--install]
 """.trimIndent()
+
+private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    .withZone(ZoneId.systemDefault())
 
 fun main(args: Array<String>) {
     System.setProperty("java.awt.headless", "true")
@@ -50,9 +67,19 @@ fun main(args: Array<String>) {
         "ls" -> runLs(args.drop(1))
         "context" -> runContext(args.drop(1))
         "render" -> runRender(args.drop(1))
+        "mcp" -> runStdioMcp()
+        "sync" -> runSync(args.drop(1))
         "skill" -> runSkill(args.drop(1))
         else -> die("Unknown command: ${args[0]}\n\n$USAGE")
     }
+}
+
+private fun openReadOnlyStore(): ReadOnlyWhiteboardStore {
+    val cfg = InternetSyncClient.loadConfig()
+    return DesktopWhiteboardStore.openReadOnly(
+        preferredMirrorId = cfg?.vaultId,
+        preferredMirrorLabel = cfg?.writerDeviceName?.ifBlank { cfg.writerDeviceId },
+    )
 }
 
 private fun runLs(args: List<String>) {
@@ -66,25 +93,25 @@ private fun runLs(args: List<String>) {
         }
     }
 
-    val store = DesktopWhiteboardStore()
-    try {
+    openReadOnlyStore().use { store ->
         val sources = when (sourceFilter) {
             null -> buildList {
-                if (store.device != null) add("android" to store.device!!)
-                add("local" to store.local)
+                store.device?.let { add("android" to it) }
+                store.local?.let { add("local" to it) }
             }
             "android" -> listOf("android" to (store.device ?: die("No synced android device database found.")))
-            "local" -> listOf("local" to store.local)
+            "local" -> listOf("local" to (store.local ?: die("No local whiteboard database found.")))
             else -> die("Invalid --source: $sourceFilter (expected android or local)")
         }
 
-        val deviceId = store.local.meta("last_device_id")
+        if (sources.isEmpty()) die("No whiteboard databases found.")
+
         for ((name, db) in sources) {
             val header = if (name == "android") {
                 val label = store.deviceLabel
                 val details = listOfNotNull(
                     label.takeIf { it.isNotBlank() },
-                    deviceId?.let { "id=$it" },
+                    store.deviceId?.let { "id=$it" },
                 ).joinToString(", ")
                 if (details.isNotEmpty()) "android ($details)" else "android"
             } else {
@@ -93,9 +120,6 @@ private fun runLs(args: List<String>) {
             println(header)
             printManifest(db)
         }
-    } finally {
-        store.device?.close()
-        store.local.close()
     }
 }
 
@@ -103,7 +127,8 @@ private fun printManifest(db: WorkspaceDb) {
     val manifest = db.manifest()
     for (nb in manifest.notebooks) {
         val nbMark = if (nb.id == manifest.activeNotebookId) "*" else " "
-        println("  $nbMark ${nb.name} [${nb.id}]")
+        val nlmTag = if (nb.origin == "notebooklm" || nb.externalNotebookId.isNotBlank()) " [NotebookLM]" else ""
+        println("  $nbMark ${nb.name} [${nb.id}]$nlmTag")
         for (sec in nb.sections) {
             val secMark = if (sec.id == manifest.activeSectionId) "*" else " "
             val doc = db.document(sec.id)
@@ -126,19 +151,22 @@ private fun runContext(args: List<String>) {
         }
     }
 
-    val store = DesktopWhiteboardStore()
-    try {
+    openReadOnlyStore().use { store ->
         val (sourceName, db) = when (sourceOpt) {
-            null -> if (store.device != null) "android" to store.device!! else "local" to store.local
+            null -> when {
+                store.device != null -> "android" to store.device
+                store.local != null -> "local" to store.local
+                else -> die("No whiteboard databases found.")
+            }
             "android" -> "android" to (store.device ?: die("No synced android device database found."))
-            "local" -> "local" to store.local
+            "local" -> "local" to (store.local ?: die("No local whiteboard database found."))
             else -> die("Invalid --source: $sourceOpt (expected android or local)")
         }
 
         val header = if (sourceName == "android") {
             val details = listOfNotNull(
                 store.deviceLabel.takeIf { it.isNotBlank() },
-                store.local.meta("last_device_id")?.let { "id=$it" },
+                store.deviceId?.let { "id=$it" },
             ).joinToString(", ")
             if (details.isNotEmpty()) "android ($details)" else "android"
         } else {
@@ -163,21 +191,21 @@ private fun runContext(args: List<String>) {
         val manifest = db.manifest()
         val pdfsDir = File(System.getProperty("user.home"), ".local/share/whiteboard2/pdfs")
         val activeNb = manifest.notebooks.firstOrNull { it.id == manifest.activeNotebookId }
-        val activePdf = activeNb?.activePdf
-        println("active pdf:")
-        if (activeNb != null && activePdf != null) {
-            printPdfEntry(activeNb, activePdf, pdfsDir, isActive = true)
+        val activeSource = activeNb?.activeSource
+        println("active source:")
+        if (activeNb != null && activeSource != null) {
+            printSourceEntry(activeNb, activeSource, pdfsDir, isActive = true)
         } else {
             println("  (none)")
         }
-        val otherPdfs = manifest.notebooks
+        val otherSources = manifest.notebooks
             .sortedByDescending { it.id == manifest.activeNotebookId }
-            .flatMap { nb -> nb.pdfs.map { pdf -> nb to pdf } }
-            .filter { (nb, pdf) -> !(nb.id == activeNb?.id && pdf.sha256 == activePdf?.sha256) }
-        if (otherPdfs.isNotEmpty()) {
-            println("other pdfs:")
-            for ((nb, pdf) in otherPdfs) {
-                printPdfEntry(nb, pdf, pdfsDir, isActive = false)
+            .flatMap { nb -> nb.sources.map { src -> nb to src } }
+            .filter { (nb, src) -> !(nb.id == activeNb?.id && src.sha256 == activeSource?.sha256) }
+        if (otherSources.isNotEmpty()) {
+            println("other sources:")
+            for ((nb, src) in otherSources) {
+                printSourceEntry(nb, src, pdfsDir, isActive = false)
             }
         }
 
@@ -201,21 +229,19 @@ private fun runContext(args: List<String>) {
 
         println("tips:")
         println("  multi-page: wb2 render --page 10-13  (or --page 2,5-7,12)")
-    } finally {
-        store.device?.close()
-        store.local.close()
     }
 }
 
-private fun printPdfEntry(nb: NotebookMeta, pdf: NotebookPdfMeta, pdfsDir: File, isActive: Boolean) {
+private fun printSourceEntry(nb: Notebook, src: Source, pdfsDir: File, isActive: Boolean) {
     val mark = if (isActive) "*" else " "
-    val pageWord = if (pdf.pageCount == 1) "page" else "pages"
-    println("  $mark ${nb.name}: ${pdf.name} (${pdf.pageCount} $pageWord, last: p${pdf.lastPage + 1})")
-    val recent = pdf.recentPages.take(5).joinToString(", ") { "p${it + 1}" }.ifEmpty { "(none)" }
-    println("    last 5 pdf pages: $recent")
-    val pdfFile = File(pdfsDir, "${pdf.sha256}.pdf")
-    val status = if (pdf.sha256.isNotBlank() && pdfFile.exists()) "synced" else "not synced yet"
-    println("    file: ${pdfFile.absolutePath} ($status)")
+    val pageWord = if (src.pageCount == 1) "page" else "pages"
+    val nlmTag = if (src.origin == "notebooklm" || src.externalSourceId.isNotBlank()) " [NLM]" else ""
+    println("  $mark ${nb.name}: ${src.name} [${src.kind}]$nlmTag (${src.pageCount} $pageWord, last: p${src.lastPage + 1})")
+    val recent = src.recentPages.take(5).joinToString(", ") { "p${it + 1}" }.ifEmpty { "(none)" }
+    println("    last 5 source pages: $recent")
+    val sourceFile = File(pdfsDir, "${src.sha256}.pdf")
+    val status = if (src.sha256.isNotBlank() && sourceFile.exists()) "synced" else "not synced yet"
+    println("    file: ${sourceFile.absolutePath} ($status)")
 }
 
 private fun quoteArg(value: String): String =
@@ -224,6 +250,177 @@ private fun quoteArg(value: String): String =
     } else {
         "'${value.replace("'", "'\\''")}'"
     }
+
+// -----------------------------------------------------------------------------
+// wb2 sync subcommands
+// -----------------------------------------------------------------------------
+
+private fun runSync(args: List<String>) {
+    if (args.isEmpty()) die(USAGE)
+    when (args[0]) {
+        "-h", "--help" -> println(USAGE)
+        "status" -> runSyncStatus()
+        "join" -> runSyncJoin(args.drop(1))
+        "pull" -> runSyncPull()
+        "devices" -> runSyncDevices()
+        "revoke" -> runSyncRevoke(args.drop(1))
+        "promote" -> runSyncPromote(args.drop(1))
+        "reset" -> runSyncReset()
+        else -> die("Unknown sync command: ${args[0]}\n\n$USAGE")
+    }
+}
+
+private fun runSyncReset() {
+    val cfg = InternetSyncClient.loadConfig()
+    if (cfg == null) {
+        println("status: not paired")
+        return
+    }
+    InternetSyncClient().use { client ->
+        client.unpair()
+    }
+    println("unbound: ${cfg.serverOrigin} (vault ${cfg.vaultId}; local databases preserved)")
+}
+
+private fun runSyncStatus() {
+    val cfg = InternetSyncClient.loadConfig()
+    if (cfg == null) {
+        println("status: not paired")
+        println("hint: wb2 sync join <WB2:...>")
+        return
+    }
+    InternetSyncClient().use { client ->
+        val remote = runCatching { client.listDevices() }.getOrNull()
+        val updated = client.config ?: cfg
+        val writer = remote?.devices?.firstOrNull { it.deviceId == remote.activeWriterDeviceId }
+        val writerText = when {
+            writer != null -> "${writer.deviceName} (${writer.deviceId})"
+            updated.writerDeviceName.isNotBlank() -> "${updated.writerDeviceName} (${updated.writerDeviceId})"
+            updated.writerDeviceId.isNotBlank() -> updated.writerDeviceId
+            else -> "(none)"
+        }
+        println("server:     ${updated.serverOrigin}")
+        println("vault:      ${updated.vaultId}")
+        println("device:     ${updated.deviceName} (${updated.deviceId})")
+        println("role:       ${updated.role.name}")
+        println("writer:     $writerText")
+        println("epoch:      ${remote?.writerEpoch ?: updated.writerEpoch}")
+        println("head_seq:   local=${updated.lastSeq}" + (remote?.let { " remote=${it.headSeq}" } ?: ""))
+        println("source_seq: local=${updated.lastSourceSeq}" + (remote?.let { " remote=${it.sourceSeq}" } ?: ""))
+    }
+}
+
+private fun runSyncJoin(args: List<String>) {
+    var token: String? = null
+    var deviceName = InternetSyncClient.defaultDeviceName()
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-h", "--help" -> { println(USAGE); return }
+            "--name" -> { deviceName = requireArg(args, ++i, "--name"); i++ }
+            else -> {
+                if (token == null && !a.startsWith("-")) {
+                    token = a
+                    i++
+                } else {
+                    die("Unknown option: $a\n\n$USAGE")
+                }
+            }
+        }
+    }
+    val rawToken = token ?: die("Missing invite token.\n\nUsage: wb2 sync join <WB2:...>")
+    val store = DesktopWhiteboardStore()
+    try {
+        InternetSyncClient(store = store).use { client ->
+            val cfg = client.pairWithToken(rawToken, deviceName)
+            println("paired:     ${cfg.deviceName} (${cfg.deviceId})")
+            println("server:     ${cfg.serverOrigin}")
+            println("vault:      ${cfg.vaultId}")
+            println("role:       ${cfg.role.name}")
+            println("epoch:      ${cfg.writerEpoch}")
+            println("head_seq:   ${cfg.lastSeq}")
+            println("source_seq: ${cfg.lastSourceSeq}")
+        }
+    } finally {
+        store.device?.close()
+        store.local.close()
+    }
+}
+
+private fun runSyncPull() {
+    val store = DesktopWhiteboardStore()
+    try {
+        InternetSyncClient(store = store).use { client ->
+            val cfg = client.pullOnce(downloadBaselineIfMissing = true)
+            val nbCount = store.device?.manifest()?.notebooks?.size ?: 0
+            println("synced:     ${cfg.serverOrigin} (vault ${cfg.vaultId})")
+            println("role:       ${cfg.role.name}")
+            println("epoch:      ${cfg.writerEpoch}")
+            println("head_seq:   ${cfg.lastSeq}")
+            println("source_seq: ${cfg.lastSourceSeq}")
+            println("notebooks:  $nbCount")
+        }
+    } finally {
+        store.device?.close()
+        store.local.close()
+    }
+}
+
+private fun runSyncDevices() {
+    InternetSyncClient().use { client ->
+        val resp = client.listDevices()
+        val selfId = client.config?.deviceId
+        println("vault: ${resp.vaultId}  epoch: ${resp.writerEpoch}  head_seq: ${resp.headSeq}  source_seq: ${resp.sourceSeq}")
+        for (d in resp.devices) {
+            val writerMark = if (d.deviceId == resp.activeWriterDeviceId) "*" else " "
+            val selfTag = if (d.deviceId == selfId) " (self)" else ""
+            val revokedTag = if (d.revokedAt > 0L) " [REVOKED]" else ""
+            val seen = if (d.lastSeenAt > 0L) TIME_FMT.format(Instant.ofEpochMilli(d.lastSeenAt)) else "never"
+            println("  $writerMark ${d.deviceId}  ${d.role.name.padEnd(14)}  ${d.deviceName}$selfTag$revokedTag  last_seen=$seen")
+        }
+    }
+}
+
+private fun runSyncRevoke(args: List<String>) {
+    val deviceId = args.firstOrNull()?.takeIf { !it.startsWith("-") }
+        ?: die("Missing device-id.\n\nUsage: wb2 sync revoke <device-id>")
+    InternetSyncClient().use { client ->
+        client.revokeDevice(deviceId)
+        println("revoked: $deviceId")
+    }
+}
+
+private fun runSyncPromote(args: List<String>) {
+    var targetDeviceId: String? = null
+    var force = false
+    for (a in args) {
+        when (a) {
+            "-h", "--help" -> { println(USAGE); return }
+            "--force" -> force = true
+            else -> {
+                if (targetDeviceId == null && !a.startsWith("-")) {
+                    targetDeviceId = a
+                } else {
+                    die("Unknown option: $a\n\n$USAGE")
+                }
+            }
+        }
+    }
+    val deviceId = targetDeviceId ?: die("Missing device-id.\n\nUsage: wb2 sync promote <device-id> [--force]")
+    InternetSyncClient().use { client ->
+        val cfg = client.config ?: die("Not paired with an Internet Sync server.")
+        val resp = if (force) {
+            client.promoteWriter(deviceId, force = true)
+        } else if (cfg.role == DeviceRole.WRITER) {
+            client.handoffWriter(deviceId)
+        } else {
+            client.promoteWriter(deviceId, force = false)
+        }
+        println("active_writer: ${resp.activeWriterDeviceId}")
+        println("writer_epoch:  ${resp.writerEpoch}")
+        println("head_seq:      ${resp.headSeq}")
+    }
+}
 
 private fun runSkill(args: List<String>) {
     var install = false
@@ -276,12 +473,11 @@ private fun runRender(args: List<String>) {
         else -> die("Invalid --theme: $themeOpt (expected dark or light)")
     }
 
-    val store = DesktopWhiteboardStore()
-    try {
+    openReadOnlyStore().use { store ->
         val db = when (sourceOpt) {
-            null -> store.device ?: store.local
+            null -> store.device ?: store.local ?: die("No whiteboard databases found.")
             "android" -> store.device ?: die("No synced android device database found.")
-            "local" -> store.local
+            "local" -> store.local ?: die("No local whiteboard database found.")
             else -> die("Invalid --source: $sourceOpt (expected android or local)")
         }
 
@@ -319,9 +515,6 @@ private fun runRender(args: List<String>) {
             ImageIO.write(image, "png", outFile)
             println(outFile.absolutePath)
         }
-    } finally {
-        store.device?.close()
-        store.local.close()
     }
 }
 
@@ -373,6 +566,7 @@ private fun renderPage(page: WbPage, canvasHeight: Float, ext: WhiteboardExtende
         drawPaper(g2, page.background, w, h, ext.whiteboardGridArgb)
 
         for (pageImg in page.images) {
+            if (pageImg.pngBase64.isBlank()) continue
             val decoded = ImageIO.read(ByteArrayInputStream(Base64.decode(pageImg.pngBase64)))
             g2.drawImage(
                 decoded,

@@ -1,6 +1,8 @@
 package com.whiteboard2.app
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import androidx.core.content.edit
@@ -12,30 +14,46 @@ import com.whiteboard2.app.export.cleanupStaleExports
 import com.whiteboard2.app.export.copyWhiteboardContextToClipboard
 import com.whiteboard2.app.export.exportWhiteboardToPdf
 import com.whiteboard2.app.export.shareWhiteboardPdf
-import com.whiteboard2.app.sync.AndroidSyncClient
-import com.whiteboard2.app.sync.LanDiscoveryClient
-import com.whiteboard2.model.NotebookManifest
-import com.whiteboard2.model.NotebookMeta
-import com.whiteboard2.model.WbDocument
-import com.whiteboard2.sync.DiscoveredHost
-import com.whiteboard2.sync.SyncConnectionState
-import com.whiteboard2.sync.SyncMessage
-import com.whiteboard2.sync.SyncPage
-import com.whiteboard2.sync.SyncStroke
 import com.whiteboard2.app.ink.InkDocument
 import com.whiteboard2.app.ink.InkImage
 import com.whiteboard2.app.ink.InkPoint
 import com.whiteboard2.app.ink.InkStroke
 import com.whiteboard2.app.ink.InkTool
 import com.whiteboard2.app.ink.PaperTemplate
+import com.whiteboard2.app.notebooklm.NotebookLmAuthConfig
+import com.whiteboard2.app.notebooklm.NotebookLmAuthStore
+import com.whiteboard2.app.notebooklm.NotebookLmSyncManager
+import com.whiteboard2.app.notebooklm.NotebookLmSyncProgress
+import com.whiteboard2.app.sync.AndroidSyncClient
+import com.whiteboard2.app.sync.InternetWriterSyncClient
+import com.whiteboard2.app.sync.InternetWriterSyncState
+import com.whiteboard2.app.sync.LanDiscoveryClient
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.whiteboard2.model.Notebook
+import com.whiteboard2.model.NotebookManifest
+import com.whiteboard2.model.WbDocument
+import com.whiteboard2.sync.DiscoveredHost
+import com.whiteboard2.sync.SyncConnectionState
+import com.whiteboard2.sync.SyncMessage
+import com.whiteboard2.sync.SyncPage
+import com.whiteboard2.sync.SyncStroke
+import com.whiteboard2.sync.wire.DeviceRole
+import com.whiteboard2.sync.wire.WbOpPayload
+import com.whiteboard2.ui.connect.InternetSyncDeviceItem
+import com.whiteboard2.ui.connect.InternetSyncUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,6 +63,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -54,12 +75,15 @@ data class SectionKey(val notebookId: String, val sectionId: String)
 data class DocumentLoadEvent(val version: Long, val sectionKey: SectionKey, val document: InkDocument)
 
 data class AndroidWhiteboardUiState(
-    val notebooks: List<NotebookMeta> = emptyList(),
+    val notebooks: List<Notebook> = emptyList(),
     val activeNotebookId: String = "",
     val activeSectionId: String = "",
     val isDark: Boolean = true,
     val showNotebooksDrawer: Boolean = false,
-    val showConnectModal: Boolean = false,
+    val showMirrorModal: Boolean = false,
+    val showInternetSyncModal: Boolean = false,
+    val showNotebookLmDialog: Boolean = false,
+    val showNotebookLmAuthDialog: Boolean = false,
     val exportPreviewDocument: InkDocument? = null,
     val isExporting: Boolean = false,
     val snackbarMessage: String? = null,
@@ -87,6 +111,32 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     )
     private val lanDiscovery = LanDiscoveryClient(application)
 
+    val internetSyncClient = InternetWriterSyncClient(
+        context = application,
+        store = store,
+        deviceName = Build.MODEL,
+        onManifestUpdated = { manifest ->
+            applyManifestToState(manifest)
+        },
+        onToast = { msg ->
+            _pdfTransferToasts.tryEmit(msg)
+        },
+    )
+
+    val notebookLmAuthStore = NotebookLmAuthStore(application)
+    val notebookLmSyncManager = NotebookLmSyncManager(
+        authStore = notebookLmAuthStore,
+        store = store,
+        pdfFileResolver = ::pdfFileFor,
+        onManifestUpdated = { manifest ->
+            applyManifestToState(manifest)
+            viewModelScope.launch {
+                pushWorkspaceSync(manifest)
+                syncClient.sendDatabaseSnapshot()
+            }
+        },
+    )
+
     @OptIn(ExperimentalCoroutinesApi::class)
     private val dbDispatcher = Dispatchers.IO.limitedParallelism(1)
 
@@ -95,6 +145,21 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     val syncState: StateFlow<SyncConnectionState> = syncClient.connectionState
     val discoveredHosts: StateFlow<List<DiscoveredHost>> = lanDiscovery.discoveredHosts
+
+    val internetSyncRawState: StateFlow<InternetWriterSyncState> = internetSyncClient.state
+    val internetSyncUiState: StateFlow<InternetSyncUiState> = internetSyncClient.state
+        .map(::toInternetSyncUiState)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, toInternetSyncUiState(internetSyncClient.state.value))
+
+    private val _notebookLmAuthConfig = MutableStateFlow(notebookLmAuthStore.load())
+    val notebookLmAuthConfig: StateFlow<NotebookLmAuthConfig> = _notebookLmAuthConfig.asStateFlow()
+    val notebookLmProgress: StateFlow<NotebookLmSyncProgress> = notebookLmSyncManager.progress
+
+    private val _notebookLmTestStatus = MutableStateFlow<String?>(null)
+    val notebookLmTestStatus: StateFlow<String?> = _notebookLmTestStatus.asStateFlow()
+
+    private val _notebookLmIsTesting = MutableStateFlow(false)
+    val notebookLmIsTesting: StateFlow<Boolean> = _notebookLmIsTesting.asStateFlow()
 
     private val _documentLoadEvent = MutableStateFlow<DocumentLoadEvent?>(null)
     val documentLoadEvent: StateFlow<DocumentLoadEvent?> = _documentLoadEvent.asStateFlow()
@@ -177,9 +242,178 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     fun onAppBackgrounded() {
         flushActiveDocument()
         syncClient.pauseForBackground()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { internetSyncClient.flushOutboxNow() }
+            internetSyncClient.pauseForBackground()
+        }
     }
 
-    fun onAppForegrounded() = syncClient.resumeFromBackground()
+    fun onAppForegrounded() {
+        syncClient.resumeFromBackground()
+        internetSyncClient.resumeFromBackground()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Internet Sync actions
+    // ---------------------------------------------------------------------------------------
+
+    fun pairInternetSync(token: String) {
+        viewModelScope.launch {
+            try {
+                internetSyncClient.pairWithToken(token.trim())
+            } catch (t: Throwable) {
+                showSnackbar(t.message ?: "Internet Sync pairing failed")
+            }
+        }
+    }
+
+    fun createInternetInvite() {
+        viewModelScope.launch {
+            try {
+                internetSyncClient.createReaderInvite(autoAdmit = true)
+            } catch (t: Throwable) {
+                showSnackbar(t.message ?: "Failed to create invite")
+            }
+        }
+    }
+
+    fun refreshInternetDevices() {
+        viewModelScope.launch {
+            runCatching { internetSyncClient.listDevices() }
+        }
+    }
+
+    fun revokeInternetDevice(deviceId: String) {
+        viewModelScope.launch {
+            try {
+                internetSyncClient.revokeDevice(deviceId)
+            } catch (t: Throwable) {
+                showSnackbar(t.message ?: "Revoke failed")
+            }
+        }
+    }
+
+    fun handoffInternetWriter(targetDeviceId: String) {
+        viewModelScope.launch {
+            try {
+                val creds = internetSyncClient.state.value.credentials
+                if (creds.role == DeviceRole.WRITER && targetDeviceId != creds.deviceId) {
+                    internetSyncClient.handoffWriter(targetDeviceId)
+                } else {
+                    internetSyncClient.promoteDevice(targetDeviceId, force = false)
+                }
+            } catch (t: Throwable) {
+                showSnackbar(t.message ?: "Handoff failed")
+            }
+        }
+    }
+
+    fun promoteInternetWriter(targetDeviceId: String) {
+        viewModelScope.launch {
+            try {
+                internetSyncClient.promoteDevice(targetDeviceId, force = true)
+            } catch (t: Throwable) {
+                showSnackbar(t.message ?: "Promote Writer failed")
+            }
+        }
+    }
+
+    fun syncInternetNow() {
+        viewModelScope.launch {
+            try {
+                internetSyncClient.syncNow()
+            } catch (t: Throwable) {
+                showSnackbar(t.message ?: "Sync failed")
+            }
+        }
+    }
+
+    fun unbindInternetSync() {
+        viewModelScope.launch(dbDispatcher) {
+            internetSyncClient.unpair()
+            showSnackbar("Unbound from sync server. Local notes stay safe.")
+        }
+    }
+
+    fun copyTextToClipboard(text: String) {
+        val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Whiteboard2", text))
+        showSnackbar("Copied to clipboard")
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Mobile-Only NotebookLM Sync actions (gated behind BuildConfig.ENABLE_NOTEBOOKLM)
+    // ---------------------------------------------------------------------------------------
+
+    fun openNotebookLmDialog() {
+        if (!BuildConfig.ENABLE_NOTEBOOKLM) return
+        _notebookLmAuthConfig.value = notebookLmAuthStore.load()
+        _uiState.update { it.copy(showNotebookLmDialog = true) }
+    }
+
+    fun dismissNotebookLmDialog() = _uiState.update { it.copy(showNotebookLmDialog = false) }
+
+    fun openNotebookLmAuthDialog() {
+        if (!BuildConfig.ENABLE_NOTEBOOKLM) return
+        _notebookLmAuthConfig.value = notebookLmAuthStore.load()
+        _notebookLmTestStatus.value = null
+        _uiState.update { it.copy(showNotebookLmAuthDialog = true) }
+    }
+
+    fun dismissNotebookLmAuthDialog() = _uiState.update { it.copy(showNotebookLmAuthDialog = false) }
+
+    fun importNotebookLmAdcJson(rawJson: String) {
+        if (!BuildConfig.ENABLE_NOTEBOOKLM) return
+        try {
+            val saved = notebookLmAuthStore.importAdcJson(rawJson)
+            _notebookLmAuthConfig.value = saved
+            _notebookLmTestStatus.value = "Imported credentials for project ${saved.projectId}"
+        } catch (t: Throwable) {
+            _notebookLmTestStatus.value = "Failed to import ADC JSON: ${t.message}"
+        }
+    }
+
+    fun saveNotebookLmAuth(projectId: String, clientId: String, clientSecret: String, refreshToken: String) {
+        if (!BuildConfig.ENABLE_NOTEBOOKLM) return
+        val saved = notebookLmAuthStore.save(projectId, clientId, clientSecret, refreshToken)
+        _notebookLmAuthConfig.value = saved
+        _notebookLmTestStatus.value = "Saved credentials"
+    }
+
+    fun clearNotebookLmAuth() {
+        if (!BuildConfig.ENABLE_NOTEBOOKLM) return
+        notebookLmAuthStore.clear()
+        _notebookLmAuthConfig.value = notebookLmAuthStore.load()
+        _notebookLmTestStatus.value = "Cleared credentials"
+    }
+
+    fun testNotebookLmConnection() {
+        if (!BuildConfig.ENABLE_NOTEBOOKLM) return
+        viewModelScope.launch {
+            _notebookLmIsTesting.value = true
+            _notebookLmTestStatus.value = null
+            try {
+                val count = notebookLmSyncManager.testConnection()
+                _notebookLmTestStatus.value = "Connected ($count notebooks found)"
+            } catch (t: Throwable) {
+                _notebookLmTestStatus.value = "Failed: ${t.message ?: t.javaClass.simpleName}"
+            } finally {
+                _notebookLmIsTesting.value = false
+            }
+        }
+    }
+
+    fun syncNotebookToNotebookLm(notebookId: String) {
+        if (!BuildConfig.ENABLE_NOTEBOOKLM) return
+        viewModelScope.launch {
+            try {
+                notebookLmSyncManager.syncNotebook(notebookId)
+                _pdfTransferToasts.tryEmit("NotebookLM sync complete")
+            } catch (t: Throwable) {
+                showSnackbar("NotebookLM sync failed: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
 
     // ---------------------------------------------------------------------------------------
     // UI overlays & theme
@@ -187,16 +421,29 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     fun openNotebooksDrawer() = _uiState.update { it.copy(showNotebooksDrawer = true) }
     fun dismissNotebooksDrawer() = _uiState.update { it.copy(showNotebooksDrawer = false) }
-    fun openConnectModal() = _uiState.update { it.copy(showConnectModal = true) }
-    fun dismissConnectModal() = _uiState.update { it.copy(showConnectModal = false) }
+    fun openMirrorModal() = _uiState.update { it.copy(showMirrorModal = true, showInternetSyncModal = false) }
+    fun dismissMirrorModal() = _uiState.update { it.copy(showMirrorModal = false) }
+    fun openInternetSyncModal() {
+        _uiState.update { it.copy(showInternetSyncModal = true, showMirrorModal = false) }
+        if (internetSyncClient.state.value.credentials.isPaired) {
+            refreshInternetDevices()
+        }
+    }
+    fun dismissInternetSyncModal() = _uiState.update { it.copy(showInternetSyncModal = false) }
     fun showSnackbar(message: String) = _uiState.update { it.copy(snackbarMessage = message) }
     fun clearSnackbar() = _uiState.update { it.copy(snackbarMessage = null) }
 
     fun toggleTheme() {
         val next = !_uiState.value.isDark
+        val themeStr = if (next) "dark" else "light"
         prefs.edit { putBoolean(KEY_IS_DARK, next) }
         _uiState.update { it.copy(isDark = next) }
-        syncClient.send(SyncMessage.SetTheme(theme = if (next) "dark" else "light"))
+        syncClient.send(SyncMessage.SetTheme(theme = themeStr))
+        if (store.recordOutboxOps) {
+            viewModelScope.launch(dbDispatcher) {
+                store.enqueueOutboxOp(WbOpPayload.SetActiveState(theme = themeStr))
+            }
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -222,49 +469,51 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         }
     }
 
-    fun addNotebookPdf(notebookId: String, pdfName: String, pdfSha256: String, pageCount: Int) {
+    fun addNotebookSource(notebookId: String, sourceName: String, sourceSha256: String, pageCount: Int, kind: String = "pdf") {
         viewModelScope.launch {
             val manifest = withContext(dbDispatcher) {
-                store.addNotebookPdf(
+                store.addNotebookSource(
                     notebookId = notebookId,
-                    sha256 = pdfSha256,
-                    name = pdfName,
+                    sha256 = sourceSha256,
+                    name = sourceName,
+                    kind = kind,
                     pageCount = pageCount,
                 )
             }
             applyManifestToState(manifest)
             val nb = manifest.notebooks.first { it.id == notebookId }
-            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
+            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
+            syncClient.sendDatabaseSnapshot()
+            internetSyncClient.uploadSourceBlobAsync(notebookId, sourceSha256)
+        }
+    }
+
+    fun selectNotebookSource(notebookId: String, sourceSha256: String) {
+        viewModelScope.launch {
+            val manifest = withContext(dbDispatcher) { store.selectNotebookSource(notebookId, sourceSha256) }
+            applyManifestToState(manifest)
+            val nb = manifest.notebooks.first { it.id == notebookId }
+            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
+        }
+    }
+
+    fun removeNotebookSource(notebookId: String, sourceSha256: String) {
+        viewModelScope.launch {
+            val manifest = withContext(dbDispatcher) { store.removeNotebookSource(notebookId, sourceSha256) }
+            applyManifestToState(manifest)
+            val nb = manifest.notebooks.first { it.id == notebookId }
+            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
             syncClient.sendDatabaseSnapshot()
         }
     }
 
-    fun selectNotebookPdf(notebookId: String, pdfSha256: String) {
+    fun recordSourcePageOpened(notebookId: String, sourceSha256: String, pageIndex: Int) {
+        if (notebookId.isBlank() || sourceSha256.isBlank()) return
         viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.selectNotebookPdf(notebookId, pdfSha256) }
-            applyManifestToState(manifest)
-            val nb = manifest.notebooks.first { it.id == notebookId }
-            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
-        }
-    }
-
-    fun removeNotebookPdf(notebookId: String, pdfSha256: String) {
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.removeNotebookPdf(notebookId, pdfSha256) }
-            applyManifestToState(manifest)
-            val nb = manifest.notebooks.first { it.id == notebookId }
-            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
-            syncClient.sendDatabaseSnapshot()
-        }
-    }
-
-    fun recordPdfPageOpened(notebookId: String, pdfSha256: String, pageIndex: Int) {
-        if (notebookId.isBlank() || pdfSha256.isBlank()) return
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.recordPdfPageOpened(notebookId, pdfSha256, pageIndex) }
+            val manifest = withContext(dbDispatcher) { store.recordSourcePageOpened(notebookId, sourceSha256, pageIndex) }
             applyManifestToState(manifest)
             val nb = manifest.notebooks.firstOrNull { it.id == notebookId } ?: return@launch
-            syncClient.send(SyncMessage.SyncNotebookPdfs(nb.id, nb.pdfs, nb.activePdfSha256))
+            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
         }
     }
 
@@ -287,7 +536,10 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         )
         val wb = image.toWb()
         val msg = SyncMessage.AddImage(sectionId = section, pageIndex = pageIndex, image = wb)
-        viewModelScope.launch(dbDispatcher) { store.insertPageImage(section, pageIndex, wb) }
+        viewModelScope.launch(dbDispatcher) {
+            val sha = store.insertPageImage(section, pageIndex, wb)
+            internetSyncClient.uploadImageBlobAsync(sha, pngBytes)
+        }
         _remoteCanvasEvents.tryEmit(msg)
         syncClient.send(msg)
     }
@@ -377,7 +629,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     // ---------------------------------------------------------------------------------------
-    // Outbound: local InkCanvasView -> SQLite + desktop
+    // Outbound: local InkCanvasView -> SQLite + desktop + internet outbox
     // ---------------------------------------------------------------------------------------
 
     private fun sectionId(): String = _uiState.value.activeSectionId
@@ -409,7 +661,8 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         val wb = image.toWb()
         viewModelScope.launch(dbDispatcher) {
             store.deletePageImage(section, image.id)
-            store.insertPageImage(section, toPageIndex, wb)
+            val sha = store.insertPageImage(section, toPageIndex, wb)
+            internetSyncClient.uploadImageBlobAsync(sha, image.pngBytes)
         }
         syncClient.send(SyncMessage.DeleteImage(section, fromPageIndex, image.id))
         syncClient.send(SyncMessage.AddImage(section, toPageIndex, wb))
@@ -519,7 +772,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private fun currentSectionKey(): SectionKey =
         _uiState.value.let { SectionKey(it.activeNotebookId, it.activeSectionId) }
 
-    private fun sectionTitle(notebooks: List<NotebookMeta>, key: SectionKey): String =
+    private fun sectionTitle(notebooks: List<Notebook>, key: SectionKey): String =
         notebooks.first { it.id == key.notebookId }.sections.first { it.id == key.sectionId }.name
 
     private fun sendSectionSnapshot(key: SectionKey, title: String, document: WbDocument) {
@@ -563,7 +816,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         }
     }
 
-    /** Switch the canvas to the manifest's active section: reuse the live canvas if already applied, else load from SQLite. */
     private suspend fun activateSection(manifest: NotebookManifest) {
         val key = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
         applyManifestToState(manifest)
@@ -703,14 +955,13 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 withContext(dbDispatcher) { store.deletePageImage(message.sectionId, message.imageId) }
                 emitIfActiveSection(message.sectionId, message)
             }
-            is SyncMessage.RequestPdf -> {
+            is SyncMessage.RequestSource -> {
                 viewModelScope.launch(Dispatchers.IO) {
-                    streamPdfToDesktop(message.notebookId, message.pdfSha256)
+                    streamPdfToDesktop(message.notebookId, message.sourceSha256)
                 }
             }
             is SyncMessage.QalcError -> _qalcErrors.emit(message.message)
-            // Android is authoritative: never overwrite local state from these.
-            is SyncMessage.SyncNotebookPdfs,
+            is SyncMessage.SyncNotebookSources,
             is SyncMessage.WorkspaceSync,
             is SyncMessage.SectionSnapshot,
             is SyncMessage.Hello,
@@ -765,9 +1016,47 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         _documentLoadEvent.value = DocumentLoadEvent(docVersionCounter.incrementAndGet(), key, doc.toInk())
     }
 
+    private fun toInternetSyncUiState(s: InternetWriterSyncState): InternetSyncUiState {
+        val creds = s.credentials
+        val statusText = when {
+            !creds.isPaired -> "Not paired"
+            s.isDemotedConflict -> "Demoted (Epoch Conflict · Local DB Safe)"
+            s.isBusy -> "Syncing…"
+            s.isSseConnected -> buildString {
+                append("Live · seq ${creds.lastAckSeq}")
+                if (s.pendingOutboxCount > 0) append(" (${s.pendingOutboxCount} queued)")
+            }
+            else -> "Paired · Offline (${s.pendingOutboxCount} queued)"
+        }
+        val fmt = SimpleDateFormat("MMM d HH:mm", Locale.US)
+        return InternetSyncUiState(
+            paired = creds.isPaired,
+            role = creds.role?.name ?: "Not Paired",
+            writerEpoch = creds.writerEpoch,
+            serverUrl = creds.serverOrigin,
+            statusText = statusText,
+            isConnected = creds.isPaired && s.isSseConnected && !s.isDemotedConflict,
+            isBusy = s.isBusy,
+            error = s.conflictMessage ?: s.lastError,
+            selfDeviceId = creds.deviceId,
+            activeInviteCode = s.activeInviteToken,
+            activeInviteQr = s.activeInviteToken?.let(::encodeQrMatrix),
+            devices = s.devices.map { d ->
+                InternetSyncDeviceItem(
+                    deviceId = d.deviceId,
+                    deviceName = d.deviceName,
+                    role = d.role.name,
+                    lastSeenLabel = if (d.lastSeenAt > 0L) fmt.format(Date(d.lastSeenAt)) else "never",
+                    isSelf = d.deviceId == creds.deviceId,
+                )
+            },
+        )
+    }
+
     override fun onCleared() {
         lanDiscovery.stop()
         syncClient.close()
+        internetSyncClient.close()
         store.close()
         super.onCleared()
     }
@@ -775,5 +1064,13 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private companion object {
         const val PREFS_NAME = "whiteboard2_app_prefs"
         const val KEY_IS_DARK = "is_dark"
+    }
+}
+
+internal fun encodeQrMatrix(content: String): List<BooleanArray> {
+    val hints = mapOf(EncodeHintType.MARGIN to 0)
+    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 0, 0, hints)
+    return List(matrix.height) { row ->
+        BooleanArray(matrix.width) { col -> matrix.get(col, row) }
     }
 }

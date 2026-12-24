@@ -119,7 +119,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import com.whiteboard2.app.ink.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.app.ink.PORTRAIT_SHEET_WIDTH
-import com.whiteboard2.model.NotebookPdfMeta
+import com.whiteboard2.model.Source
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -281,8 +281,8 @@ private fun resolveNotebookPdfFile(
 fun PdfReaderOverlay(
     notebookId: String,
     notebookName: String,
-    pdfs: List<NotebookPdfMeta>,
-    activePdf: NotebookPdfMeta?,
+    pdfs: List<Source>,
+    activePdf: Source?,
     onAddPdf: (pdfName: String, pdfSha256: String, pageCount: Int) -> Unit,
     onSelectPdf: (pdfSha256: String) -> Unit,
     onRemovePdf: (pdfSha256: String) -> Unit,
@@ -373,8 +373,8 @@ fun PdfReaderOverlay(
 private fun PdfDocumentReader(
     pdfFile: File,
     fileReloadNonce: Int,
-    pdfs: List<NotebookPdfMeta>,
-    activePdf: NotebookPdfMeta,
+    pdfs: List<Source>,
+    activePdf: Source,
     notebookName: String,
     colorMode: PdfColorMode,
     isImporting: Boolean,
@@ -939,7 +939,7 @@ private fun PdfDocumentReader(
 
 @Composable
 private fun PdfStackPopover(
-    pdfs: List<NotebookPdfMeta>,
+    pdfs: List<Source>,
     activePdfSha256: String,
     isImporting: Boolean,
     onSelectPdf: (String) -> Unit,

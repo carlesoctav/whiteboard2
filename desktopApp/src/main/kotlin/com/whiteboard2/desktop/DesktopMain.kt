@@ -1,5 +1,6 @@
 package com.whiteboard2.desktop
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,8 +47,10 @@ import com.whiteboard2.desktop.ui.exportActivePagePng
 import com.whiteboard2.model.WbTool
 import com.whiteboard2.ui.canvas.CanvasToolbar
 import com.whiteboard2.ui.canvas.DeletePageConfirmModal
-import com.whiteboard2.ui.connect.ConnectModal
-import com.whiteboard2.ui.connect.ConnectModalMode
+import com.whiteboard2.ui.connect.InternetSyncCallbacks
+import com.whiteboard2.ui.connect.InternetSyncModal
+import com.whiteboard2.ui.connect.MirrorModalMode
+import com.whiteboard2.ui.connect.MirrorToDesktopModal
 import com.whiteboard2.ui.notebook.NotebooksDrawerSheet
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardTheme
@@ -61,7 +65,8 @@ fun main() = application {
     val cache = remember { StrokeRenderCache() }
     val vm = remember { DesktopWhiteboardViewModel() }
     var showNotebooks by remember { mutableStateOf(false) }
-    var showConnect by remember { mutableStateOf(false) }
+    var showMirror by remember { mutableStateOf(false) }
+    var showInternetSync by remember { mutableStateOf(false) }
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     DisposableEffect(Unit) { onDispose { vm.shutdown() } }
 
@@ -73,24 +78,24 @@ fun main() = application {
         title = "Whiteboard 2",
         state = rememberWindowState(size = DpSize(1280.dp, 860.dp)),
         onPreviewKeyEvent = { ev ->
-            if (ev.type != KeyEventType.KeyDown || showNotebooks || showConnect || showDeletePageConfirm) {
+            if (ev.type != KeyEventType.KeyDown || showNotebooks || showMirror || showInternetSync || showDeletePageConfirm) {
                 return@Window false
             }
             when {
                 ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Z -> {
-                    vm.redo(); true
+                    if (!vm.isActiveSourceReadOnly) vm.redo(); true
                 }
                 ev.isCtrlPressed && ev.key == Key.Z -> {
-                    vm.undo(); true
+                    if (!vm.isActiveSourceReadOnly) vm.undo(); true
                 }
                 !ev.isCtrlPressed && ev.key == Key.One -> {
-                    vm.tool = WbTool.PEN; true
+                    if (!vm.isActiveSourceReadOnly) vm.tool = WbTool.PEN; true
                 }
                 !ev.isCtrlPressed && ev.key == Key.Two -> {
-                    vm.tool = WbTool.HIGHLIGHTER; true
+                    if (!vm.isActiveSourceReadOnly) vm.tool = WbTool.HIGHLIGHTER; true
                 }
                 !ev.isCtrlPressed && ev.key == Key.Three -> {
-                    vm.tool = WbTool.ERASER; true
+                    if (!vm.isActiveSourceReadOnly) vm.tool = WbTool.ERASER; true
                 }
                 ev.key == Key.PageUp -> {
                     vm.setActivePage(vm.activePageIndex - 1); true
@@ -108,8 +113,10 @@ fun main() = application {
                 cache = cache,
                 showNotebooks = showNotebooks,
                 onShowNotebooksChange = { showNotebooks = it },
-                showConnect = showConnect,
-                onShowConnectChange = { showConnect = it },
+                showMirror = showMirror,
+                onShowMirrorChange = { showMirror = it },
+                showInternetSync = showInternetSync,
+                onShowInternetSyncChange = { showInternetSync = it },
                 showDeletePageConfirm = showDeletePageConfirm,
                 onShowDeletePageConfirmChange = { showDeletePageConfirm = it },
             )
@@ -123,8 +130,10 @@ private fun DesktopWhiteboardApp(
     cache: StrokeRenderCache,
     showNotebooks: Boolean,
     onShowNotebooksChange: (Boolean) -> Unit,
-    showConnect: Boolean,
-    onShowConnectChange: (Boolean) -> Unit,
+    showMirror: Boolean,
+    onShowMirrorChange: (Boolean) -> Unit,
+    showInternetSync: Boolean,
+    onShowInternetSyncChange: (Boolean) -> Unit,
     showDeletePageConfirm: Boolean,
     onShowDeletePageConfirmChange: (Boolean) -> Unit,
 ) {
@@ -212,23 +221,26 @@ private fun DesktopWhiteboardApp(
             isExporting = false,
             syncState = vm.syncState,
             onOpenNotebooks = { onShowNotebooksChange(true) },
-            onSelectTool = { vm.tool = it },
-            onSelectSwatch = { vm.swatchIndex = it },
-            onCycleSize = { vm.cycleSize() },
+            onSelectTool = { if (!vm.isActiveSourceReadOnly) vm.tool = it },
+            onSelectSwatch = { if (!vm.isActiveSourceReadOnly) vm.swatchIndex = it },
+            onCycleSize = { if (!vm.isActiveSourceReadOnly) vm.cycleSize() },
             onUndo = { vm.undo() },
             onRedo = { vm.redo() },
             onCyclePaper = { vm.cyclePaper() },
             onPrevPage = { vm.setActivePage(vm.activePageIndex - 1) },
             onNextPage = { vm.setActivePage(vm.activePageIndex + 1) },
             onAddPage = { vm.addPage() },
-            onRequestDeletePage = { onShowDeletePageConfirmChange(true) },
+            onRequestDeletePage = { if (!vm.isActiveSourceReadOnly) onShowDeletePageConfirmChange(true) },
             onExportPdf = ::saveActivePagePng,
             onExportPng = ::saveActivePagePng,
-            onOpenConnect = { onShowConnectChange(true) },
+            onOpenMirror = { onShowMirrorChange(true) },
+            onOpenInternetSync = { onShowInternetSyncChange(true) },
             onToggleTheme = { vm.isDark = !vm.isDark },
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 12.dp, start = 16.dp, end = 16.dp),
+            internetSyncPaired = vm.internetSyncUiState.paired,
+            internetSyncConnected = vm.internetSyncUiState.isConnected,
         )
 
         if (showNotebooks) {
@@ -236,7 +248,7 @@ private fun DesktopWhiteboardApp(
                 notebooks = vm.manifest.notebooks,
                 activeNotebookId = vm.activeNotebookId,
                 activeSectionId = vm.activeSectionId,
-                syncState = vm.syncState,
+                syncState = vm.effectiveSyncState,
                 onSelectSection = { nbId, secId ->
                     vm.selectSection(nbId, secId)
                     onShowNotebooksChange(false)
@@ -251,13 +263,14 @@ private fun DesktopWhiteboardApp(
                 selectedSource = vm.activeSource,
                 onSelectSource = { vm.selectSource(it) },
                 onPickPath = ::pickNotebookFolder,
+                readOnly = vm.isActiveSourceReadOnly,
             )
         }
 
-        if (showConnect) {
-            ConnectModal(
+        if (showMirror) {
+            MirrorToDesktopModal(
                 syncState = vm.syncState,
-                mode = ConnectModalMode.DesktopServer(
+                mode = MirrorModalMode.DesktopServer(
                     lanUrls = vm.lanUrls,
                     qrMatrix = vm.qr,
                     adbReverseStatus = vm.adbStatus,
@@ -265,8 +278,56 @@ private fun DesktopWhiteboardApp(
                     onRunAdbReverse = { vm.runAdb() },
                     onCopyUrl = { clipboard.setText(AnnotatedString(it)) },
                 ),
-                onDismiss = { onShowConnectChange(false) },
+                onDismiss = { onShowMirrorChange(false) },
             )
+        }
+
+        if (showInternetSync) {
+            InternetSyncModal(
+                state = vm.internetSyncUiState,
+                callbacks = InternetSyncCallbacks(
+                    onPairWithToken = { vm.pairInternetSync(it) },
+                    onCreateInvite = { vm.createInternetSyncInvite() },
+                    onRefreshDevices = { vm.refreshInternetSyncDevices() },
+                    onRevokeDevice = { vm.revokeInternetSyncDevice(it) },
+                    onRequestHandoff = { vm.handoffInternetSyncWriter(it) },
+                    onForceTakeover = { vm.promoteInternetSyncWriter(it, force = true) },
+                    onCopyText = { clipboard.setText(AnnotatedString(it)) },
+                    onSyncNow = { vm.syncInternetNow() },
+                    onUnbind = vm::unbindInternetSync,
+                ),
+                onDismiss = { onShowInternetSyncChange(false) },
+            )
+        }
+
+        if (vm.isActiveSourceReadOnly) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 20.dp, bottom = 20.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "Read-Only Mirror (Writer: ${vm.remoteWriterName})",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
         }
 
         if (showDeletePageConfirm) {

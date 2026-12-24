@@ -228,6 +228,7 @@ private fun PageCanvas(
     style: PageStyle,
     cache: StrokeRenderCache,
     remote: List<RemoteStroke>,
+    readOnly: Boolean,
     onCommit: (WbStroke) -> Unit,
     onErase: (Set<String>) -> Unit,
 ) {
@@ -245,65 +246,71 @@ private fun PageCanvas(
     // Strokes committed by the erase gesture are already gone from the page once the VM updates.
     LaunchedEffect(page.strokes) { hidden = emptySet() }
 
-    Canvas(
-        Modifier
-            .size(with(density) { (PORTRAIT_SHEET_WIDTH * scale).toDp() }, with(density) { (canvasHeight * scale).toDp() })
-            .pointerInput(tool, scale) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
-                    down.consume()
-                    val t0 = down.uptimeMillis
-                    val start = down.position / scale
-                    var last = start
-                    val erased = HashSet<String>()
+    val baseModifier = Modifier.size(
+        with(density) { (PORTRAIT_SHEET_WIDTH * scale).toDp() },
+        with(density) { (canvasHeight * scale).toDp() },
+    )
+    val canvasModifier = if (readOnly) {
+        baseModifier
+    } else {
+        baseModifier.pointerInput(tool, scale) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+                down.consume()
+                val t0 = down.uptimeMillis
+                val start = down.position / scale
+                var last = start
+                val erased = HashSet<String>()
 
-                    fun sample(pos: Offset, uptime: Long, pressure: Float, type: PointerType) {
-                        val p = pos / scale
-                        when {
-                            tool == WbTool.ERASER -> {
-                                for (s in pageNow.strokes) {
-                                    if (s.id in erased) continue
-                                    val ink = cache.get(s).stroke ?: continue
-                                    if (strokeIntersectsEraserSegment(ink, last.x, last.y, p.x, p.y, ERASER_RADIUS)) erased.add(s.id)
-                                }
-                                hidden = erased.toSet()
+                fun sample(pos: Offset, uptime: Long, pressure: Float, type: PointerType) {
+                    val p = pos / scale
+                    when {
+                        tool == WbTool.ERASER -> {
+                            for (s in pageNow.strokes) {
+                                if (s.id in erased) continue
+                                val ink = cache.get(s).stroke ?: continue
+                                if (strokeIntersectsEraserSegment(ink, last.x, last.y, p.x, p.y, ERASER_RADIUS)) erased.add(s.id)
                             }
-                            isFreehandTool(tool) -> {
-                                val pr = if (type == PointerType.Mouse || pressure <= 0f) 0.5f else pressure.coerceIn(0f, 1f)
-                                livePoints.add(WbPoint(p.x, p.y, pr, uptime - t0))
-                                liveVersion++
-                            }
-                            else -> {
-                                livePoints.clear()
-                                shapeOutline(tool, start, p).forEach { livePoints.add(WbPoint(it.x, it.y)) }
-                                liveVersion++
-                            }
+                            hidden = erased.toSet()
                         }
-                        last = p
+                        isFreehandTool(tool) -> {
+                            val pr = if (type == PointerType.Mouse || pressure <= 0f) 0.5f else pressure.coerceIn(0f, 1f)
+                            livePoints.add(WbPoint(p.x, p.y, pr, uptime - t0))
+                            liveVersion++
+                        }
+                        else -> {
+                            livePoints.clear()
+                            shapeOutline(tool, start, p).forEach { livePoints.add(WbPoint(it.x, it.y)) }
+                            liveVersion++
+                        }
                     }
-
-                    sample(down.position, down.uptimeMillis, down.pressure, down.type)
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val c = event.changes.first { it.id == down.id }
-                        c.historical.forEach { sample(it.position, it.uptimeMillis, c.pressure, c.type) }
-                        sample(c.position, c.uptimeMillis, c.pressure, c.type)
-                        c.consume()
-                        if (!c.pressed) break
-                    }
-
-                    if (tool == WbTool.ERASER) {
-                        if (erased.isNotEmpty()) onEraseNow(erased) else hidden = emptySet()
-                    } else if (livePoints.isNotEmpty()) {
-                        val points = livePoints.toList()
-                        livePoints.clear()
-                        liveVersion++
-                        onCommitNow(WbStroke(WorkspaceDb.newId("s"), colorNow, sizeNow, tool, points))
-                    }
+                    last = p
                 }
-            },
-    ) {
+
+                sample(down.position, down.uptimeMillis, down.pressure, down.type)
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val c = event.changes.first { it.id == down.id }
+                    c.historical.forEach { sample(it.position, it.uptimeMillis, c.pressure, c.type) }
+                    sample(c.position, c.uptimeMillis, c.pressure, c.type)
+                    c.consume()
+                    if (!c.pressed) break
+                }
+
+                if (tool == WbTool.ERASER) {
+                    if (erased.isNotEmpty()) onEraseNow(erased) else hidden = emptySet()
+                } else if (livePoints.isNotEmpty()) {
+                    val points = livePoints.toList()
+                    livePoints.clear()
+                    liveVersion++
+                    onCommitNow(WbStroke(WorkspaceDb.newId("s"), colorNow, sizeNow, tool, points))
+                }
+            }
+        }
+    }
+
+    Canvas(canvasModifier) {
         liveVersion
         val live = if (livePoints.isEmpty()) null else WbStroke("live", colorNow, sizeNow, tool, livePoints.toList())
         scale(scale, Offset.Zero) {
@@ -378,6 +385,7 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
                     style = style,
                     cache = cache,
                     remote = remote,
+                    readOnly = vm.isActiveSourceReadOnly,
                     onCommit = { vm.commitStroke(index, it) },
                     onErase = { vm.eraseStrokes(index, it) },
                 )

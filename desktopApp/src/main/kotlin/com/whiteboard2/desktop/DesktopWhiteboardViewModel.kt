@@ -7,6 +7,9 @@ import androidx.compose.runtime.setValue
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.WorkspaceDb
 import com.whiteboard2.desktop.sync.DesktopSyncServer
+import com.whiteboard2.desktop.sync.InternetSyncClient
+import com.whiteboard2.desktop.sync.InternetSyncConfig
+import com.whiteboard2.desktop.sync.InternetSyncStatusSnapshot
 import com.whiteboard2.desktop.sync.LanDiscoveryBeacon
 import com.whiteboard2.desktop.sync.PdfHttpServer
 import com.whiteboard2.desktop.sync.QalcLauncher
@@ -28,7 +31,14 @@ import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.sync.SyncPoint
 import com.whiteboard2.sync.SyncStroke
+import com.whiteboard2.sync.wire.DeviceInfo
+import com.whiteboard2.sync.wire.DeviceRole
+import com.whiteboard2.ui.connect.InternetSyncDeviceItem
+import com.whiteboard2.ui.connect.InternetSyncUiState
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import javax.swing.SwingUtilities
 import kotlin.concurrent.thread
 
@@ -65,6 +75,8 @@ class DesktopWhiteboardViewModel {
         private set
     var remoteStrokes by mutableStateOf<Map<String, RemoteStroke>>(emptyMap())
         private set
+    var internetSyncUiState by mutableStateOf(InternetSyncUiState())
+        private set
 
     var tool by mutableStateOf(WbTool.PEN)
     var swatchIndex by mutableIntStateOf(0)
@@ -78,6 +90,11 @@ class DesktopWhiteboardViewModel {
         private set
     var pdfSyncStatus by mutableStateOf<String?>(null)
         private set
+
+    // Local viewing overrides when browsing a read-only remote mirror (never mutates mirror SQLite)
+    private var readOnlyNotebookId: String? = null
+    private var readOnlySectionId: String? = null
+    private var readOnlyPageIndex: Int? = null
 
     fun dismissQalcError() {
         qalcError = null
@@ -129,32 +146,356 @@ class DesktopWhiteboardViewModel {
 
     private val beacon = LanDiscoveryBeacon()
 
-    val activeNotebookId get() = manifest.activeNotebookId
-    val activeSectionId get() = manifest.activeSectionId
+    private val internetSyncClient: InternetSyncClient = InternetSyncClient(
+        store = store,
+        onStatusChanged = { snapshot ->
+            SwingUtilities.invokeLater { applyInternetStatus(snapshot) }
+        },
+        onMirrorUpdated = {
+            SwingUtilities.invokeLater {
+                val cfg = internetSyncClient.config
+                if (cfg != null) {
+                    deviceLabel = cfg.writerDeviceName.ifBlank { cfg.writerDeviceId.ifBlank { "Remote Writer" } }
+                    if (activeSource == NotebookSource.ANDROID) {
+                        reload()
+                    }
+                }
+            }
+        },
+    )
+
+    val internetSyncConfig: InternetSyncConfig?
+        get() = internetSyncClient.config
+
+    val isRemoteMirrorReadOnly: Boolean
+        get() {
+            val role = internetSyncConfig?.role ?: return false
+            return role == DeviceRole.READER || role == DeviceRole.SERVICE_READER
+        }
+
+    val isActiveSourceReadOnly: Boolean
+        get() = activeSource == NotebookSource.ANDROID && isRemoteMirrorReadOnly
+
+    val remoteWriterName: String
+        get() = internetSyncConfig?.writerDeviceName?.ifBlank { null }
+            ?: internetSyncConfig?.writerDeviceId?.ifBlank { null }
+            ?: deviceLabel.ifBlank { "Remote" }
+
+    val effectiveSyncState: SyncConnectionState
+        get() = when {
+            syncState !is SyncConnectionState.Disconnected -> syncState
+            internetSyncUiState.isConnected -> SyncConnectionState.Connected(
+                url = internetSyncUiState.serverUrl,
+                peerName = "Cloud · ${internetSyncUiState.role}",
+            )
+            else -> syncState
+        }
+
+    val activeNotebookId: String
+        get() = if (isActiveSourceReadOnly) {
+            readOnlyNotebookId ?: manifest.activeNotebookId
+        } else {
+            manifest.activeNotebookId
+        }
+
+    val activeSectionId: String
+        get() = if (isActiveSourceReadOnly) {
+            readOnlySectionId ?: manifest.activeSectionId
+        } else {
+            manifest.activeSectionId
+        }
+
     val activePageIndex get() = document.activePage
     val activePage: WbPage get() = document.pages[document.activePage]
 
     val sectionLabel: String
         get() {
-            val nb = manifest.notebooks.first { it.id == activeNotebookId }
-            return "${nb.name} / ${nb.sections.first { it.id == activeSectionId }.name}"
+            val nb = manifest.notebooks.firstOrNull { it.id == activeNotebookId } ?: return "Empty Mirror"
+            val sec = nb.sections.firstOrNull { it.id == activeSectionId } ?: return nb.name
+            return "${nb.name} / ${sec.name}"
         }
 
-    val canUndo: Boolean get() = historyTick >= 0 && histories[activePage.id]?.undo?.isNotEmpty() == true
-    val canRedo: Boolean get() = historyTick >= 0 && histories[activePage.id]?.redo?.isNotEmpty() == true
+    val canUndo: Boolean get() = !isActiveSourceReadOnly && historyTick >= 0 && histories[activePage.id]?.undo?.isNotEmpty() == true
+    val canRedo: Boolean get() = !isActiveSourceReadOnly && historyTick >= 0 && histories[activePage.id]?.redo?.isNotEmpty() == true
 
     init {
         server.start()
         pdfHttpServer.start()
         beacon.start()
         store.device?.let { deviceLabel = store.deviceLabel }
+        internetSyncClient.config?.let { cfg ->
+            internetSyncUiState = buildInternetUiState(
+                config = cfg,
+                sseConnected = false,
+                statusText = "Connecting...",
+                error = null,
+                devices = emptyList(),
+            )
+            internetSyncClient.startIfPaired()
+        }
         reload()
     }
 
     fun shutdown() {
+        internetSyncClient.stop()
         beacon.stop()
         pdfHttpServer.stop()
         server.stop(200)
+    }
+
+    // ---- internet sync actions --------------------------------------------------------------
+
+    private fun applyInternetStatus(snapshot: InternetSyncStatusSnapshot) {
+        internetSyncUiState = buildInternetUiState(
+            config = snapshot.config,
+            sseConnected = snapshot.sseConnected,
+            statusText = snapshot.statusText,
+            error = snapshot.error,
+            devices = snapshot.devices,
+            keepInvite = true,
+        )
+    }
+
+    private fun buildInternetUiState(
+        config: InternetSyncConfig?,
+        sseConnected: Boolean,
+        statusText: String,
+        error: String?,
+        devices: List<DeviceInfo>,
+        isBusy: Boolean = false,
+        keepInvite: Boolean = false,
+    ): InternetSyncUiState {
+        val current = internetSyncUiState
+        return InternetSyncUiState(
+            paired = config != null,
+            role = config?.role?.name ?: "Not Paired",
+            writerEpoch = config?.writerEpoch ?: 0L,
+            serverUrl = config?.serverOrigin.orEmpty(),
+            statusText = statusText,
+            isConnected = sseConnected,
+            isBusy = isBusy,
+            error = error,
+            selfDeviceId = config?.deviceId.orEmpty(),
+            activeInviteCode = if (keepInvite && config != null) current.activeInviteCode else null,
+            activeInviteQr = if (keepInvite && config != null) current.activeInviteQr else null,
+            devices = devices.filter { it.revokedAt == 0L }.map { d ->
+                InternetSyncDeviceItem(
+                    deviceId = d.deviceId,
+                    deviceName = d.deviceName,
+                    role = d.role.name,
+                    lastSeenLabel = formatTimestamp(d.lastSeenAt),
+                    isSelf = d.deviceId == config?.deviceId,
+                )
+            },
+        )
+    }
+
+    fun unbindInternetSync() {
+        internetSyncClient.unpair()
+        readOnlyNotebookId = null
+        readOnlySectionId = null
+        readOnlyPageIndex = null
+        internetSyncUiState = InternetSyncUiState()
+    }
+
+    fun pairInternetSync(token: String) {
+        internetSyncUiState = internetSyncUiState.copy(isBusy = true, error = null)
+        thread(isDaemon = true, name = "wb2-internet-pair") {
+            try {
+                val cfg = internetSyncClient.pairWithToken(token)
+                val devices = runCatching { internetSyncClient.listDevices().devices }.getOrDefault(emptyList())
+                internetSyncClient.startSseLoop()
+                SwingUtilities.invokeLater {
+                    deviceLabel = cfg.writerDeviceName.ifBlank { cfg.writerDeviceId.ifBlank { "Remote Writer" } }
+                    if (store.device != null) {
+                        store.activeSource = NotebookSource.ANDROID
+                        readOnlyNotebookId = null
+                        readOnlySectionId = null
+                        readOnlyPageIndex = null
+                        reload()
+                    }
+                    internetSyncUiState = buildInternetUiState(
+                        config = internetSyncClient.config,
+                        sseConnected = true,
+                        statusText = "Paired (${cfg.role.name})",
+                        error = null,
+                        devices = devices,
+                    )
+                }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = e.message ?: e.toString(),
+                    )
+                }
+            }
+        }
+    }
+
+    fun createInternetSyncInvite() {
+        internetSyncUiState = internetSyncUiState.copy(isBusy = true, error = null)
+        thread(isDaemon = true, name = "wb2-internet-invite") {
+            try {
+                val code = internetSyncClient.createInvite(role = DeviceRole.READER)
+                val matrix = qrMatrix(code)
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = null,
+                        activeInviteCode = code,
+                        activeInviteQr = matrix,
+                    )
+                }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = e.message ?: e.toString(),
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshInternetSyncDevices() {
+        internetSyncUiState = internetSyncUiState.copy(isBusy = true, error = null)
+        thread(isDaemon = true, name = "wb2-internet-devices") {
+            try {
+                val resp = internetSyncClient.listDevices()
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = buildInternetUiState(
+                        config = internetSyncClient.config,
+                        sseConnected = internetSyncUiState.isConnected,
+                        statusText = internetSyncUiState.statusText,
+                        error = null,
+                        devices = resp.devices,
+                        keepInvite = true,
+                    )
+                }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = e.message ?: e.toString(),
+                    )
+                }
+            }
+        }
+    }
+
+    fun syncInternetNow() {
+        internetSyncUiState = internetSyncUiState.copy(isBusy = true, error = null)
+        thread(isDaemon = true, name = "wb2-internet-pull") {
+            try {
+                internetSyncClient.pullOnce(downloadBaselineIfMissing = true)
+                val devices = runCatching { internetSyncClient.listDevices().devices }.getOrDefault(emptyList())
+                SwingUtilities.invokeLater {
+                    if (activeSource == NotebookSource.ANDROID) reload()
+                    internetSyncUiState = buildInternetUiState(
+                        config = internetSyncClient.config,
+                        sseConnected = internetSyncUiState.isConnected,
+                        statusText = "Synced · seq ${internetSyncClient.config?.lastSeq ?: 0L}",
+                        error = null,
+                        devices = devices,
+                        keepInvite = true,
+                    )
+                }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = e.message ?: e.toString(),
+                    )
+                }
+            }
+        }
+    }
+
+    fun revokeInternetSyncDevice(deviceId: String) {
+        internetSyncUiState = internetSyncUiState.copy(isBusy = true, error = null)
+        thread(isDaemon = true, name = "wb2-internet-revoke") {
+            try {
+                internetSyncClient.revokeDevice(deviceId)
+                val devices = internetSyncClient.listDevices().devices
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = buildInternetUiState(
+                        config = internetSyncClient.config,
+                        sseConnected = internetSyncUiState.isConnected,
+                        statusText = internetSyncUiState.statusText,
+                        error = null,
+                        devices = devices,
+                        keepInvite = true,
+                    )
+                }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = e.message ?: e.toString(),
+                    )
+                }
+            }
+        }
+    }
+
+    fun handoffInternetSyncWriter(targetDeviceId: String) {
+        internetSyncUiState = internetSyncUiState.copy(isBusy = true, error = null)
+        thread(isDaemon = true, name = "wb2-internet-handoff") {
+            try {
+                val cfg = internetSyncClient.config ?: error("Not paired")
+                if (cfg.role == DeviceRole.WRITER) {
+                    internetSyncClient.handoffWriter(targetDeviceId)
+                } else {
+                    internetSyncClient.promoteWriter(targetDeviceId, force = false)
+                }
+                val devices = internetSyncClient.listDevices().devices
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = buildInternetUiState(
+                        config = internetSyncClient.config,
+                        sseConnected = internetSyncUiState.isConnected,
+                        statusText = "Epoch ${internetSyncClient.config?.writerEpoch ?: 0L}",
+                        error = null,
+                        devices = devices,
+                        keepInvite = true,
+                    )
+                }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = e.message ?: e.toString(),
+                    )
+                }
+            }
+        }
+    }
+
+    fun promoteInternetSyncWriter(targetDeviceId: String, force: Boolean) {
+        internetSyncUiState = internetSyncUiState.copy(isBusy = true, error = null)
+        thread(isDaemon = true, name = "wb2-internet-promote") {
+            try {
+                internetSyncClient.promoteWriter(targetDeviceId, force = force)
+                val devices = internetSyncClient.listDevices().devices
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = buildInternetUiState(
+                        config = internetSyncClient.config,
+                        sseConnected = internetSyncUiState.isConnected,
+                        statusText = "Promoted · epoch ${internetSyncClient.config?.writerEpoch ?: 0L}",
+                        error = null,
+                        devices = devices,
+                        keepInvite = true,
+                    )
+                }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    internetSyncUiState = internetSyncUiState.copy(
+                        isBusy = false,
+                        error = e.message ?: e.toString(),
+                    )
+                }
+            }
+        }
     }
 
     // ---- loading ----------------------------------------------------------------------------
@@ -163,9 +504,25 @@ class DesktopWhiteboardViewModel {
         if (source == NotebookSource.ANDROID) store.device!! else store.local
 
     private fun reload() {
-        manifest = store.active.manifest()
-        document = store.active.document(manifest.activeSectionId)
+        val loadedManifest = store.active.manifest()
+        manifest = loadedManifest
         activeSource = store.activeSource
+        if (loadedManifest.notebooks.isEmpty()) {
+            document = WbDocument()
+        } else if (isActiveSourceReadOnly) {
+            val secId = readOnlySectionId?.takeIf { sid ->
+                loadedManifest.notebooks.any { n -> n.sections.any { it.id == sid } }
+            } ?: loadedManifest.activeSectionId
+            val nbId = loadedManifest.notebooks.first { n -> n.sections.any { it.id == secId } }.id
+            readOnlyNotebookId = nbId
+            readOnlySectionId = secId
+            val doc = store.active.document(secId)
+            val pageIdx = readOnlyPageIndex?.coerceIn(0, doc.pages.lastIndex) ?: doc.activePage
+            readOnlyPageIndex = pageIdx
+            document = doc.copy(activePage = pageIdx)
+        } else {
+            document = store.active.document(loadedManifest.activeSectionId)
+        }
         histories.clear()
         historyTick++
         remoteStrokes = emptyMap()
@@ -174,10 +531,20 @@ class DesktopWhiteboardViewModel {
     fun selectSource(source: NotebookSource) {
         if (source == NotebookSource.ANDROID && store.device == null) return
         store.activeSource = source
+        readOnlyNotebookId = null
+        readOnlySectionId = null
+        readOnlyPageIndex = null
         reload()
     }
 
     fun selectSection(notebookId: String, sectionId: String) {
+        if (isActiveSourceReadOnly) {
+            readOnlyNotebookId = notebookId
+            readOnlySectionId = sectionId
+            readOnlyPageIndex = null
+            reload()
+            return
+        }
         store.active.setActive(notebookId, sectionId)
         reload()
         if (activeSource == NotebookSource.ANDROID) {
@@ -188,6 +555,7 @@ class DesktopWhiteboardViewModel {
     // ---- notebooks --------------------------------------------------------------------------
 
     fun createNotebook(name: String, color: String, workDir: String = "") {
+        if (isActiveSourceReadOnly) return
         val nbId = WorkspaceDb.newId("nb")
         val secId = WorkspaceDb.newId("sec")
         val trimmed = workDir.trim()
@@ -201,6 +569,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun setNotebookPath(notebookId: String, workDir: String) {
+        if (isActiveSourceReadOnly) return
         val trimmed = workDir.trim()
         store.active.setNotebookPath(notebookId, trimmed)
         manifest = store.active.manifest()
@@ -208,6 +577,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun createSection(notebookId: String, name: String) {
+        if (isActiveSourceReadOnly) return
         val secId = WorkspaceDb.newId("sec")
         store.active.createSection(secId, notebookId, name)
         if (activeSource == NotebookSource.ANDROID) {
@@ -217,12 +587,14 @@ class DesktopWhiteboardViewModel {
     }
 
     fun deleteNotebook(notebookId: String) {
+        if (isActiveSourceReadOnly) return
         store.active.deleteNotebook(notebookId)
         if (activeSource == NotebookSource.ANDROID) server.broadcast(SyncMessage.DeleteNotebook(notebookId))
         afterStructuralDelete()
     }
 
     fun deleteSection(notebookId: String, sectionId: String) {
+        if (isActiveSourceReadOnly) return
         store.active.deleteSection(sectionId)
         if (activeSource == NotebookSource.ANDROID) server.broadcast(SyncMessage.DeleteSection(notebookId, sectionId))
         afterStructuralDelete()
@@ -346,6 +718,7 @@ class DesktopWhiteboardViewModel {
     // ---- UI actions -------------------------------------------------------------------------
 
     fun commitStroke(pageIndex: Int, stroke: WbStroke) {
+        if (isActiveSourceReadOnly) return
         val page = document.pages[pageIndex]
         applyAddStrokes(activeSource, activeSectionId, pageIndex, listOf(stroke))
         record(Edit(page.id, listOf(stroke), emptyList()))
@@ -353,6 +726,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun eraseStrokes(pageIndex: Int, ids: Set<String>) {
+        if (isActiveSourceReadOnly) return
         val page = document.pages[pageIndex]
         val removed = page.strokes.filter { it.id in ids }
         applyEraseStrokes(activeSource, activeSectionId, pageIndex, ids)
@@ -376,6 +750,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun undo() {
+        if (isActiveSourceReadOnly) return
         val h = histories[activePage.id] ?: return
         val edit = h.undo.removeLastOrNull() ?: return
         applyEdit(edit, forward = false)
@@ -384,6 +759,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun redo() {
+        if (isActiveSourceReadOnly) return
         val h = histories[activePage.id] ?: return
         val edit = h.redo.removeLastOrNull() ?: return
         applyEdit(edit, forward = true)
@@ -392,6 +768,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun addPage() {
+        if (isActiveSourceReadOnly) return
         val pageId = WorkspaceDb.newId("page")
         val bg = activePage.background
         applyAddPage(activeSource, activeSectionId, pageId, bg)
@@ -400,6 +777,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun deleteActivePage() {
+        if (isActiveSourceReadOnly) return
         if (document.pages.size == 1) {
             val i = activePageIndex
             applyClearPage(activeSource, activeSectionId, i)
@@ -416,11 +794,17 @@ class DesktopWhiteboardViewModel {
     fun setActivePage(index: Int) {
         val i = index.coerceIn(0, document.pages.lastIndex)
         if (i == document.activePage) return
+        if (isActiveSourceReadOnly) {
+            readOnlyPageIndex = i
+            document = document.copy(activePage = i)
+            return
+        }
         applySelectPage(activeSource, activeSectionId, i)
         sendIfAndroid(SyncMessage.SelectPage(activeSectionId, i))
     }
 
     fun cyclePaper() {
+        if (isActiveSourceReadOnly) return
         val bg = activePage.background.next()
         applySetBackground(activeSource, activeSectionId, activePageIndex, bg)
         sendIfAndroid(SyncMessage.SetBackground(activeSectionId, activePageIndex, bg))
@@ -446,26 +830,29 @@ class DesktopWhiteboardViewModel {
     private fun onDeviceDatabaseLoaded(deviceName: String) {
         deviceLabel = deviceName
         store.activeSource = NotebookSource.ANDROID
+        readOnlyNotebookId = null
+        readOnlySectionId = null
+        readOnlyPageIndex = null
         reload()
         inFlightPdfRequests.clear()
-        requestMissingPdfs()
+        requestMissingSources()
     }
 
-    private fun requestMissingPdfs() {
+    private fun requestMissingSources() {
         val deviceDb = store.device ?: return
         pdfsDir.mkdirs()
         val m = deviceDb.manifest()
         val notebooks = m.notebooks.sortedByDescending { it.id == m.activeNotebookId }
         for (nb in notebooks) {
-            val activeSha = nb.activePdf?.sha256
-            val orderedPdfs = nb.pdfs.sortedByDescending { it.sha256 == activeSha }
-            for (pdf in orderedPdfs) {
-                val sha = pdf.sha256
+            val activeSha = nb.activeSource?.sha256
+            val orderedSources = nb.sources.sortedByDescending { it.sha256 == activeSha }
+            for (src in orderedSources) {
+                val sha = src.sha256
                 if (sha.isBlank()) continue
                 val target = File(pdfsDir, "$sha.pdf")
                 if (!target.exists() && sha !in inFlightPdfRequests) {
                     inFlightPdfRequests.add(sha)
-                    server.broadcast(SyncMessage.RequestPdf(nb.id, sha))
+                    server.broadcast(SyncMessage.RequestSource(nb.id, sha))
                 }
             }
         }
@@ -505,14 +892,14 @@ class DesktopWhiteboardViewModel {
                 src, msg.sectionId, msg.pageIndex, msg.imageId, msg.x, msg.y, msg.width, msg.height,
             )
             is SyncMessage.DeleteImage -> applyDeleteImage(src, msg.sectionId, msg.pageIndex, msg.imageId)
-            is SyncMessage.SyncNotebookPdfs -> {
-                store.device!!.syncNotebookPdfs(
+            is SyncMessage.SyncNotebookSources -> {
+                store.device!!.syncNotebookSources(
                     msg.notebookId,
-                    msg.pdfs,
-                    msg.activePdfSha256,
+                    msg.sources,
+                    msg.activeSourceSha256,
                 )
                 if (activeSource == src) manifest = store.device!!.manifest()
-                requestMissingPdfs()
+                requestMissingSources()
             }
             is SyncMessage.SetTheme -> isDark = msg.theme == "dark"
             is SyncMessage.OpenQalc -> {
@@ -532,5 +919,13 @@ class DesktopWhiteboardViewModel {
             // Notebook/section structure changes arrive with the next full database presync.
             else -> Unit
         }
+    }
+
+    companion object {
+        private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+            .withZone(ZoneId.systemDefault())
+
+        private fun formatTimestamp(epochMs: Long): String =
+            if (epochMs <= 0L) "never" else TIME_FMT.format(Instant.ofEpochMilli(epochMs))
     }
 }
