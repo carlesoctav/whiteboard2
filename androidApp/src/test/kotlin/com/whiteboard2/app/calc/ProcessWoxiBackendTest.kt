@@ -1,7 +1,13 @@
 package com.whiteboard2.app.calc
 
 import java.io.File
+import java.nio.file.Files
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -50,5 +56,69 @@ class ProcessWoxiBackendTest {
         assertNotNull("Expected timeout error", timeout.error)
         assertTrue(timeout.error!!.contains("timed out"))
         assertTrue("Timeout took too long: ${timeout.elapsedMs}ms", timeout.elapsedMs < 2_500L)
+    }
+
+    @Test
+    fun kernelMessagesAreErrorsAndNotPartOfTheOutput() = runBlocking {
+        val backend = ProcessWoxiBackend(woxiBin)
+        val expected = mapOf(
+            "1/0" to ("Power::infy" to "ComplexInfinity"),
+            "Det[{{1, 2, 3}, {4, 5, 6}}]" to ("Det::matsq" to "Det[{{1, 2, 3}, {4, 5, 6}}]"),
+            "Inverse[{{1/2, 2/3}, {1/2, 2/3}}]" to ("Inverse::sing" to "Inverse[{{1/2, 2/3}, {1/2, 2/3}}]"),
+            "N = 5" to ("Set::wrsym" to "5"),
+            "0/0" to ("Infinity::indet" to "Indeterminate"),
+            "Integrate[(x+1)/(x (x-2)), {x, 0, 1}]" to
+                ("Integrate::idiv" to "Integrate[(1 + x)/((-2 + x)*x), {x, 0, 1}]"),
+        )
+        for ((program, want) in expected) {
+            val result = backend.evaluate(program)
+            assertTrue("$program: ${result.error}", result.error.orEmpty().contains(want.first))
+            assertEquals(program, want.second, result.output)
+        }
+        val repeated = backend.evaluate("{1/0, 2/0}")
+        assertEquals(1, Regex("Power::infy: ").findAll(repeated.error!!).count())
+    }
+
+    @Test
+    fun splitsMultiLineMessagesFromPrintedTextAndResult() {
+        val stdout = """
+            |hi
+            |
+            |                                 1
+            |Power::infy: Infinite expression - encountered.
+            |                                 0
+            |
+            |f::foo: a 3
+            |        b
+            |Foo::bar: printed
+            |   x
+            |
+        """.trimMargin()
+        val (output, messages) = splitKernelMessages(stdout)
+        assertEquals("hi\nFoo::bar: printed\n   x", output)
+        assertEquals(2, messages.size)
+        assertEquals("f::foo: a 3\n        b", messages[1])
+        assertEquals("Power::infy: x" to emptyList<String>(), splitKernelMessages("Power::infy: x\n"))
+    }
+
+    @Test
+    fun cancellingKillsTheProcess() = runBlocking {
+        val dir = Files.createTempDirectory("woxi-cancel").toFile()
+        try {
+            val pidFile = File(dir, "pid")
+            val script = File(dir, "slow").apply {
+                writeText("#!/bin/sh\necho $$ > '${pidFile.absolutePath}'\nexec sleep 30\n")
+                setExecutable(true)
+            }
+            val job = launch(Dispatchers.Default) { ProcessWoxiBackend(script).evaluate("1", timeoutMs = 30_000L) }
+            withTimeout(5_000L) { while (!pidFile.isFile || pidFile.readText().isBlank()) delay(10L) }
+            val process = ProcessHandle.of(pidFile.readText().trim().toLong()).get()
+            withTimeout(2_000L) {
+                job.cancelAndJoin()
+                while (process.isAlive) delay(10L)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

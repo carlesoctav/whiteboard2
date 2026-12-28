@@ -7,7 +7,7 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runInterruptible
 
 open class ProcessWoxiBackend(
     val executable: File,
@@ -16,7 +16,8 @@ open class ProcessWoxiBackend(
     fun isBinaryAvailable(): Boolean = executable.isFile && executable.canExecute()
 
     override suspend fun evaluate(program: String, timeoutMs: Long): WoxiEvalResult =
-        withContext(Dispatchers.IO) {
+        // Cancelling interrupts the blocking wait below, which then kills the process.
+        runInterruptible(Dispatchers.IO) {
             require(executable.isFile) { "Woxi binary not found: ${executable.absolutePath}" }
             val startNanos = System.nanoTime()
             val process = ProcessBuilder(executable.absolutePath, "eval", "-")
@@ -42,7 +43,7 @@ open class ProcessWoxiBackend(
                     process.destroyForcibly()
                     stdoutReader.join(500)
                     stderrReader.join(500)
-                    return@withContext WoxiEvalResult(
+                    return@runInterruptible WoxiEvalResult(
                         output = "",
                         error = "Evaluation timed out after ${timeoutMs}ms",
                         elapsedMs = elapsedMs,
@@ -52,7 +53,7 @@ open class ProcessWoxiBackend(
                 stdoutReader.join()
                 stderrReader.join()
                 val exitCode = process.exitValue()
-                val out = stdoutText.trim()
+                val (out, messages) = splitKernelMessages(stdoutText)
                 val err = stderrText.trim()
 
                 if (exitCode != 0 || err.isNotEmpty()) {
@@ -64,7 +65,7 @@ open class ProcessWoxiBackend(
                 } else {
                     WoxiEvalResult(
                         output = out,
-                        error = null,
+                        error = messages.distinct().joinToString("\n").ifEmpty { null },
                         elapsedMs = elapsedMs,
                     )
                 }
@@ -74,6 +75,45 @@ open class ProcessWoxiBackend(
             }
         }
 }
+
+private val KERNEL_MESSAGE = Regex("""[A-Za-z$][\w$`]*::[A-Za-z]\w*: """)
+
+/**
+ * Separates kernel messages from the result, because Woxi prints both to stdout and exits with 0.
+ *
+ * A message is a blank line and then `Symbol::tag: text`. Fractions and powers in the text use extra
+ * lines above and below it, which are indented at least as far as the text:
+ *
+ *                                      1
+ *     Power::infy: Infinite expression - encountered.
+ *                                      0
+ *     ComplexInfinity
+ */
+internal fun splitKernelMessages(stdout: String): Pair<String, List<String>> {
+    val lines = stdout.lines()
+    val output = ArrayList<String>()
+    val messages = ArrayList<String>()
+    var i = 0
+    while (i < lines.size) {
+        var head = i + 1
+        while (head < lines.size && lines[head].startsWith(" ")) head++
+        val prefix = lines.getOrNull(head)?.let { KERNEL_MESSAGE.matchAt(it, 0) }?.value
+        fun belongsToText(line: String) = prefix != null && line.isNotBlank() && line.indentWidth() >= prefix.length
+
+        if (lines[i].isEmpty() && prefix != null && (i + 1 until head).all { belongsToText(lines[it]) }) {
+            var end = head + 1
+            while (end < lines.size && belongsToText(lines[end])) end++
+            messages.add(lines.subList(i + 1, end).joinToString("\n"))
+            i = end
+        } else {
+            output.add(lines[i])
+            i++
+        }
+    }
+    return output.joinToString("\n").trim() to messages
+}
+
+private fun String.indentWidth(): Int = length - trimStart().length
 
 class AndroidWoxiBackend(
     context: Context,
