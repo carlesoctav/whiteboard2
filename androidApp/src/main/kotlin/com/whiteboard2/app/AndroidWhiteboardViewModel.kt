@@ -34,6 +34,7 @@ import com.whiteboard2.app.sync.AndroidSyncClient
 import com.whiteboard2.app.sync.InternetWriterSyncClient
 import com.whiteboard2.app.sync.InternetWriterSyncState
 import com.whiteboard2.app.sync.LanDiscoveryClient
+import com.whiteboard2.calc.CalcDocument
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -154,7 +155,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         ocrBackend = pix2TextOcrBackend,
         woxiBackend = woxiBackend,
         isOcrModelReady = pix2TextModelManager::isReady,
-        onPersist = { doc -> withContext(dbDispatcher) { store.saveCalcDocument(doc) } },
+        onPersist = { doc -> withContext(dbDispatcher) { saveCalcDocument(doc) } },
     )
     val calcUiState: StateFlow<WoxiCalcUiState> = calcController.state
     val pix2TextModelState: StateFlow<Pix2TextModelState> = pix2TextModelManager.state
@@ -360,6 +361,12 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Whiteboard2", text))
         showSnackbar("Copied to clipboard")
+    }
+
+    /** Saves come with a delay, so the section may have been deleted in the meantime. */
+    private fun saveCalcDocument(doc: CalcDocument) {
+        val notebook = store.loadManifest().notebooks.firstOrNull { it.id == doc.notebookId } ?: return
+        if (notebook.sections.any { it.id == doc.sectionId }) store.saveCalcDocument(doc)
     }
 
     fun downloadPix2TextModel() {
@@ -1087,7 +1094,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     override fun onCleared() {
-        calcController.unsavedDocument()?.let(store::saveCalcDocument)
+        calcController.unsavedDocument()?.let(::saveCalcDocument)
         pix2TextOcrBackend.close()
         lanDiscovery.stop()
         syncClient.close()
