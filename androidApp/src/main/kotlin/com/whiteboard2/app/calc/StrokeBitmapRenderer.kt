@@ -1,13 +1,8 @@
 package com.whiteboard2.app.calc
 
-import androidx.ink.storage.decode
-import androidx.ink.strokes.StrokeInput
-import androidx.ink.strokes.StrokeInputBatch
 import com.whiteboard2.model.PEN_WIDTH_MULTIPLIER
 import com.whiteboard2.model.WbStroke
 import com.whiteboard2.model.WbTool
-import java.io.ByteArrayInputStream
-import java.util.Base64
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
@@ -129,29 +124,8 @@ object StrokeBitmapRenderer {
         for (stroke in strokes) {
             if (stroke.tool == WbTool.ERASER) continue
             val strokeWidth = max(2f, stroke.size * PEN_WIDTH_MULTIPLIER)
-            if (stroke.points.isNotEmpty()) {
-                val pts = stroke.points
-                val xs = FloatArray(pts.size)
-                val ys = FloatArray(pts.size)
-                for (i in pts.indices) {
-                    xs[i] = pts[i].x
-                    ys[i] = pts[i].y
-                }
-                result.add(Polyline(xs, ys, strokeWidth))
-            } else if (stroke.encodedInputs != null) {
-                val bytes = Base64.getDecoder().decode(stroke.encodedInputs)
-                val batch = StrokeInputBatch.decode(ByteArrayInputStream(bytes))
-                if (batch.isEmpty()) continue
-                val scratch = StrokeInput()
-                val xs = FloatArray(batch.size)
-                val ys = FloatArray(batch.size)
-                for (i in 0 until batch.size) {
-                    batch.populate(i, scratch)
-                    xs[i] = scratch.x
-                    ys[i] = scratch.y
-                }
-                result.add(Polyline(xs, ys, strokeWidth))
-            }
+            val (xs, ys) = stroke.penPath() ?: continue
+            result.add(Polyline(xs, ys, strokeWidth))
         }
         return result
     }

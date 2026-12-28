@@ -26,9 +26,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Undo
@@ -40,6 +37,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Button
@@ -61,28 +59,25 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.whiteboard2.app.calc.Pix2TextModelState
+import com.whiteboard2.app.calc.OcrModelState
+import com.whiteboard2.app.calc.WoxiLanguageServer
 import com.whiteboard2.app.ink.INK_PALETTE
 import com.whiteboard2.app.ink.INK_SIZES
 import com.whiteboard2.app.ink.InkCanvasView
@@ -131,7 +126,8 @@ internal fun Flow<WoxiCalcUiState>.ignoringPenState(): Flow<WoxiCalcUiState> =
 @Composable
 fun WoxiCalcOverlay(
     uiState: WoxiCalcUiState,
-    modelState: Pix2TextModelState,
+    modelState: OcrModelState,
+    languageServer: WoxiLanguageServer,
     isDark: Boolean,
     penOnlyMode: Boolean,
     penBindings: PenButtonBindings,
@@ -172,6 +168,20 @@ fun WoxiCalcOverlay(
 
     val cells = uiState.activePage.cells
     val activeCell = uiState.activeCell
+
+    var isTyping by rememberSaveable { mutableStateOf(true) }
+    val currentOnUpdateWoxi by rememberUpdatedState(onUpdateWoxiOverride)
+    val activeText = activeCell?.effectiveWoxiInput.orEmpty()
+    val editor = remember(uiState.activeCellId) {
+        val cellId = uiState.activeCellId
+        WoxiEditorState(activeText) { currentOnUpdateWoxi(cellId, it) }
+    }
+    LaunchedEffect(editor, activeText) { editor.onCellText(activeText) }
+
+    fun startTyping() {
+        padCanvasRef?.commitPendingStrokes()
+        isTyping = true
+    }
 
     fun executePadAction(action: PenButtonAction) {
         val canvas = padCanvasRef ?: return
@@ -267,9 +277,9 @@ fun WoxiCalcOverlay(
                 onClose = onClose,
             )
 
-            // Non-blocking Pix2Text Model Status Banner
-            if (modelState !is Pix2TextModelState.Ready) {
-                Pix2TextModelBanner(
+            // Non-blocking OCR Model Status Banner
+            if (!isTyping && modelState !is OcrModelState.Ready) {
+                OcrModelBanner(
                     modelState = modelState,
                     onDownload = onDownloadModel,
                 )
@@ -293,8 +303,8 @@ fun WoxiCalcOverlay(
                         isActive = cell.id == uiState.activeCellId,
                         onSelect = { onSelectCell(cell.id) },
                         onDelete = { onDeleteCell(cell.id) },
-                        onUpdateWoxi = { text -> onUpdateWoxiOverride(cell.id, text) },
-                        onSubmitWoxi = { onRunCellDirect(cell.id) },
+                        editor = editor.takeIf { cell.id == uiState.activeCellId },
+                        onStartTyping = ::startTyping,
                         onSelectModifier = { mod -> onApplyModifierToCell(cell.id, mod) },
                         onCopyOutput = { onCopyOutput(cell.output) },
                     )
@@ -303,114 +313,130 @@ fun WoxiCalcOverlay(
 
             HorizontalDivider(color = extendedColors.borderDivider)
 
-            // Live Recognized LaTeX & Woxi Preview Strip right above the writing pad
-            ActiveCellPreviewStrip(
-                activeCell = activeCell,
-                isRecognizing = uiState.isRecognizing,
-                ocrError = uiState.ocrError,
-                onRecognizeNow = onRecognizeNow,
-            )
+            if (!isTyping) {
+                // Live Recognized LaTeX & Woxi Preview Strip right above the writing pad
+                ActiveCellPreviewStrip(
+                    activeCell = activeCell,
+                    isRecognizing = uiState.isRecognizing,
+                    ocrError = uiState.ocrError,
+                    onRecognizeNow = onRecognizeNow,
+                )
 
-            HorizontalDivider(color = extendedColors.borderDivider)
+                HorizontalDivider(color = extendedColors.borderDivider)
+            }
 
             // Part 2 (Bottom, fixed height): androidx.ink Drawing Section (left) + Context-Aware Woxi Triggers (right)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(padSectionHeight),
-            ) {
-                // Left/Main Writing Area: Mini tool strip + real InkCanvasView
-                Column(
+            if (isTyping) {
+                WoxiKeyboard(
+                    editor = editor,
+                    ownNames = cells.filter { it.id != uiState.activeCellId }.flatMap { it.definedSymbols }.distinct(),
+                    languageServer = languageServer,
+                    onRun = { onRunCellDirect(uiState.activeCellId) },
+                    onNextCell = onAddCell,
+                    onSwitchToPen = { isTyping = false },
+                    modifier = Modifier.fillMaxWidth().height(padSectionHeight),
+                )
+            } else {
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
+                        .fillMaxWidth()
+                        .height(padSectionHeight),
                 ) {
-                    DrawingPadMiniBar(
-                        activeTool = padTool,
-                        canUndo = padCanUndo,
-                        hasStrokes = activeCell?.strokes?.isNotEmpty() == true,
-                        onSelectPen = { padTool = InkTool.PEN },
-                        onSelectEraser = { padTool = InkTool.ERASER },
-                        onUndo = {
-                            padCanvasRef?.let { canvas ->
-                                if (canvas.undo()) {
-                                    padCanUndo = canvas.canUndo()
-                                }
-                            }
-                        },
-                        onClear = {
-                            padCanvasRef?.let { canvas ->
-                                canvas.clearCurrentPage()
-                                padCanUndo = canvas.canUndo()
-                            }
-                        },
-                        onRecognizeNow = onRecognizeNow,
-                        onCommitAndNext = onAddCell,
-                    )
-
-                    HorizontalDivider(color = extendedColors.borderDivider)
-
-                    Box(
+                    // Left/Main Writing Area: Mini tool strip + real InkCanvasView
+                    Column(
                         modifier = Modifier
-                            .fillMaxSize(),
+                            .weight(1f)
+                            .fillMaxHeight(),
                     ) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                InkCanvasView(ctx).apply {
-                                    activeTool = padTool
-                                    activeSwatchIndex = 0
-                                    activeColorHex = INK_PALETTE[0].hexFor(isLight = !isDark)
-                                    activeSize = INK_SIZES[0].size
-                                    this.penOnlyMode = penOnlyMode
-                                    this.fingerNavigationEnabled = false
-                                    this.penBindings = penBindings
-                                    setThemeColors(
-                                        canvasBg = extendedColors.whiteboardCanvasBgArgb,
-                                        gridColor = extendedColors.whiteboardGridArgb,
-                                        defaultInkColor = extendedColors.whiteboardDefaultInkArgb,
-                                    )
-                                    this.onWritingStateChanged = { writing ->
-                                        currentOnWritingStateChanged(writing)
+                        DrawingPadMiniBar(
+                            activeTool = padTool,
+                            canUndo = padCanUndo,
+                            hasStrokes = activeCell?.strokes?.isNotEmpty() == true,
+                            onSelectPen = { padTool = InkTool.PEN },
+                            onSelectEraser = { padTool = InkTool.ERASER },
+                            onUndo = {
+                                padCanvasRef?.let { canvas ->
+                                    if (canvas.undo()) {
+                                        padCanUndo = canvas.canUndo()
                                     }
-                                    this.onDocumentMutated = {
-                                        // The page id is the cell the pad has loaded. After a cell switch that
-                                        // is not yet the active cell. Ids that are no cell are ignored.
-                                        val page = exportDocument().pages.first()
-                                        currentOnStrokesChanged(page.id, page.strokes.map { it.toWb() })
-                                    }
-                                    this.onUndoRedoStateChanged = { canUndo, _ ->
-                                        padCanUndo = canUndo
-                                    }
-                                    this.onStylusButtonTriggered = ::executePadAction
-                                    padCanvasRef = this
                                 }
                             },
+                            onClear = {
+                                padCanvasRef?.let { canvas ->
+                                    canvas.clearCurrentPage()
+                                    padCanUndo = canvas.canUndo()
+                                }
+                            },
+                            onRecognizeNow = onRecognizeNow,
+                            onCommitAndNext = onAddCell,
+                            onStartTyping = ::startTyping,
                         )
 
-                        if (activeCell != null && activeCell.strokes.isEmpty() && activeCell.effectiveWoxiInput.isBlank()) {
-                            Text(
-                                text = "Write expression for In[${activeCell.order + 1}]",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = extendedColors.textFaint,
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .padding(16.dp),
+                        HorizontalDivider(color = extendedColors.borderDivider)
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize(),
+                        ) {
+                            AndroidView(
+                                modifier = Modifier.fillMaxSize(),
+                                onRelease = { if (padCanvasRef === it) padCanvasRef = null },
+                                factory = { ctx ->
+                                    InkCanvasView(ctx).apply {
+                                        activeTool = padTool
+                                        activeSwatchIndex = 0
+                                        activeColorHex = INK_PALETTE[0].hexFor(isLight = !isDark)
+                                        activeSize = INK_SIZES[0].size
+                                        this.penOnlyMode = penOnlyMode
+                                        this.fingerNavigationEnabled = false
+                                        this.penBindings = penBindings
+                                        setThemeColors(
+                                            canvasBg = extendedColors.whiteboardCanvasBgArgb,
+                                            gridColor = extendedColors.whiteboardGridArgb,
+                                            defaultInkColor = extendedColors.whiteboardDefaultInkArgb,
+                                        )
+                                        this.onWritingStateChanged = { writing ->
+                                            currentOnWritingStateChanged(writing)
+                                        }
+                                        this.onDocumentMutated = {
+                                            // The page id is the cell the pad has loaded. After a cell switch that
+                                            // is not yet the active cell. Ids that are no cell are ignored.
+                                            val page = exportDocument().pages.first()
+                                            currentOnStrokesChanged(page.id, page.strokes.map { it.toWb() })
+                                        }
+                                        this.onUndoRedoStateChanged = { canUndo, _ ->
+                                            padCanUndo = canUndo
+                                        }
+                                        this.onStylusButtonTriggered = ::executePadAction
+                                        padCanvasRef = this
+                                    }
+                                },
                             )
+
+                            if (activeCell != null && activeCell.strokes.isEmpty() && activeCell.effectiveWoxiInput.isBlank()) {
+                                Text(
+                                    text = "Write expression for In[${activeCell.order + 1}]",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extendedColors.textFaint,
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .padding(16.dp),
+                                )
+                            }
                         }
                     }
+
+                    VerticalDivider(color = extendedColors.borderDivider)
+
+                    // Right Strip: Context-Aware Woxi Action Triggers
+                    WoxiActionTriggerStrip(
+                        suggestions = uiState.suggestedActions,
+                        hasInput = activeCell?.effectiveWoxiInput?.isNotBlank() == true,
+                        isEvaluating = uiState.isEvaluating,
+                        onTriggerAction = onTriggerAction,
+                        onRunDirect = onRunActiveCell,
+                    )
                 }
-
-                VerticalDivider(color = extendedColors.borderDivider)
-
-                // Right Strip: Context-Aware Woxi Action Triggers
-                WoxiActionTriggerStrip(
-                    suggestions = uiState.suggestedActions,
-                    hasInput = activeCell?.effectiveWoxiInput?.isNotBlank() == true,
-                    isEvaluating = uiState.isEvaluating,
-                    onTriggerAction = onTriggerAction,
-                    onRunDirect = onRunActiveCell,
-                )
             }
         }
     }
@@ -626,17 +652,17 @@ private fun WoxiCalcHeaderBar(
 }
 
 @Composable
-private fun Pix2TextModelBanner(
-    modelState: Pix2TextModelState,
+private fun OcrModelBanner(
+    modelState: OcrModelState,
     onDownload: () -> Unit,
 ) {
     val extendedColors = LocalWhiteboardColors.current
     val bgColor = when (modelState) {
-        is Pix2TextModelState.Error -> extendedColors.dangerSoft
+        is OcrModelState.Error -> extendedColors.dangerSoft
         else -> extendedColors.warningSoft
     }
     val borderColor = when (modelState) {
-        is Pix2TextModelState.Error -> extendedColors.dangerBorder
+        is OcrModelState.Error -> extendedColors.dangerBorder
         else -> extendedColors.warningBorder
     }
 
@@ -660,18 +686,18 @@ private fun Pix2TextModelBanner(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val message = when (modelState) {
-                    Pix2TextModelState.NotDownloaded ->
-                        "Pix2Text OCR model (~76 MB) not downloaded · Manual Woxi input still works"
-                    is Pix2TextModelState.Downloading ->
+                    OcrModelState.NotDownloaded ->
+                        "Handwriting model (~40 MB) not downloaded · Manual Woxi input still works"
+                    is OcrModelState.Downloading ->
                         "Downloading ${modelState.currentFile} · ${(modelState.progress * 100).toInt()}%"
-                    is Pix2TextModelState.Error ->
+                    is OcrModelState.Error ->
                         "OCR model download failed: ${modelState.message}"
-                    Pix2TextModelState.Ready -> ""
+                    OcrModelState.Ready -> ""
                 }
                 Text(
                     text = message,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (modelState is Pix2TextModelState.Error) {
+                    color = if (modelState is OcrModelState.Error) {
                         extendedColors.dangerText
                     } else {
                         extendedColors.warningText
@@ -681,7 +707,7 @@ private fun Pix2TextModelBanner(
                     overflow = TextOverflow.Ellipsis,
                 )
 
-                if (modelState !is Pix2TextModelState.Downloading) {
+                if (modelState !is OcrModelState.Downloading) {
                     Button(
                         onClick = onDownload,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -694,14 +720,14 @@ private fun Pix2TextModelBanner(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = if (modelState is Pix2TextModelState.Error) "Retry" else "Download Pix2Text",
+                            text = if (modelState is OcrModelState.Error) "Retry" else "Download model",
                             style = MaterialTheme.typography.labelSmall,
                         )
                     }
                 }
             }
 
-            if (modelState is Pix2TextModelState.Downloading) {
+            if (modelState is OcrModelState.Downloading) {
                 LinearProgressIndicator(
                     progress = { modelState.progress.coerceIn(0f, 1f) },
                     modifier = Modifier
@@ -720,20 +746,12 @@ private fun CalcCellCard(
     isActive: Boolean,
     onSelect: () -> Unit,
     onDelete: () -> Unit,
-    onUpdateWoxi: (String) -> Unit,
-    onSubmitWoxi: () -> Unit,
+    editor: WoxiEditorState?,
+    onStartTyping: () -> Unit,
     onSelectModifier: (CalcModifier) -> Unit,
     onCopyOutput: () -> Unit,
 ) {
     val extendedColors = LocalWhiteboardColors.current
-    val focusManager = LocalFocusManager.current
-    var isFieldFocused by remember { mutableStateOf(false) }
-
-    // The focused field and the active cell must be the same cell, or typing edits one cell while
-    // the pad and Run act on another.
-    LaunchedEffect(isActive) {
-        if (!isActive && isFieldFocused) focusManager.clearFocus()
-    }
 
     val borderColor = if (isActive) {
         MaterialTheme.colorScheme.primary
@@ -903,33 +921,30 @@ private fun CalcCellCard(
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 ) {
-                    if (cell.effectiveWoxiInput.isEmpty()) {
+                    if (cell.effectiveWoxiInput.isEmpty() && editor?.edit?.text.isNullOrEmpty()) {
                         Text(
-                            text = "Type Woxi expression (e.g. a = 5, Solve[x^2 - 4 == 0]) or write below…",
+                            text = "Type or write an expression, such as Integrate[x^2, x]",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                             color = extendedColors.textFaint,
                         )
                     }
-                    BasicTextField(
-                        value = cell.effectiveWoxiInput,
-                        onValueChange = onUpdateWoxi,
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { onSubmitWoxi() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { focus ->
-                                isFieldFocused = focus.isFocused
-                                if (focus.isFocused) onSelect()
+                    if (editor != null) {
+                        WoxiExpressionField(
+                            edit = editor.edit,
+                            onPlaceCaret = { offset ->
+                                editor.update(editor.edit.moveTo(offset))
+                                onStartTyping()
                             },
-                    )
+                        )
+                    } else {
+                        Text(
+                            text = cell.effectiveWoxiInput,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
 
@@ -1159,6 +1174,7 @@ private fun DrawingPadMiniBar(
     onClear: () -> Unit,
     onRecognizeNow: () -> Unit,
     onCommitAndNext: () -> Unit,
+    onStartTyping: () -> Unit,
 ) {
     val extendedColors = LocalWhiteboardColors.current
     Row(
@@ -1232,6 +1248,19 @@ private fun DrawingPadMiniBar(
         }
 
         Spacer(modifier = Modifier.weight(1f))
+
+        PadToolChip(
+            label = "Keyboard",
+            selected = false,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Keyboard,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+            },
+            onClick = onStartTyping,
+        )
 
         Surface(
             shape = RoundedCornerShape(12.dp),

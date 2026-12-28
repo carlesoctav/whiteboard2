@@ -2,7 +2,6 @@ package com.whiteboard2.app.calc
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
-import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import com.whiteboard2.calc.MathOcrBackend
 import com.whiteboard2.calc.MathOcrResult
@@ -14,14 +13,9 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -36,7 +30,7 @@ class Pix2TextOcrBackend(
 ) : MathOcrBackend, AutoCloseable {
 
     constructor(
-        modelManager: Pix2TextModelManager,
+        modelManager: OcrModelManager,
         intraOpNumThreads: Int = DEFAULT_INTRA_OP_THREADS,
         maxNewTokens: Int = DEFAULT_MAX_NEW_TOKENS,
     ) : this(modelManager.modelDir, intraOpNumThreads, maxNewTokens)
@@ -64,9 +58,9 @@ class Pix2TextOcrBackend(
     private fun ensureLoaded(): LoadedSessions {
         check(!closed) { "OCR backend is closed" }
         loaded?.let { return it }
-        val encoderFile = File(modelDir, Pix2TextModelManager.ENCODER_FILENAME)
-        val decoderFile = File(modelDir, Pix2TextModelManager.DECODER_FILENAME)
-        val tokenizerFile = File(modelDir, Pix2TextModelManager.TOKENIZER_FILENAME)
+        val encoderFile = File(modelDir, ENCODER_FILENAME)
+        val decoderFile = File(modelDir, DECODER_FILENAME)
+        val tokenizerFile = File(modelDir, TOKENIZER_FILENAME)
         require(encoderFile.isFile) { "Missing encoder model: ${encoderFile.absolutePath}" }
         require(decoderFile.isFile) { "Missing decoder model: ${decoderFile.absolutePath}" }
         require(tokenizerFile.isFile) { "Missing tokenizer file: ${tokenizerFile.absolutePath}" }
@@ -118,28 +112,6 @@ class Pix2TextOcrBackend(
                 loaded?.close()
                 loaded = null
             }
-        }
-    }
-
-    /** Runs [block], and makes ONNX Runtime abort calls that use [runOptions] when the coroutine is cancelled. */
-    private suspend fun <T> terminateOnCancel(
-        runOptions: OrtSession.RunOptions,
-        block: suspend () -> T,
-    ): T = coroutineScope {
-        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                awaitCancellation()
-            } finally {
-                runOptions.setTerminate(true)
-            }
-        }
-        try {
-            block()
-        } catch (e: OrtException) {
-            ensureActive() // a terminated run is a cancellation, not an error
-            throw e
-        } finally {
-            withContext(NonCancellable) { watcher.cancelAndJoin() }
         }
     }
 
@@ -261,6 +233,21 @@ class Pix2TextOcrBackend(
     }
 
     companion object {
+        private const val REVISION = "928261a34750281cffa45927c743468453486907"
+        const val ENCODER_FILENAME = "encoder_model.onnx"
+        const val DECODER_FILENAME = "decoder_model_merged.onnx"
+        const val TOKENIZER_FILENAME = "tokenizer.json"
+
+        internal val MODEL = OcrModel(
+            directory = "pix2text-mfr-1.5",
+            baseUrl = "https://huggingface.co/strangelab/pix2text-mfr-1.5-onnx-cache-fp16-storage/resolve/$REVISION",
+            files = listOf(
+                ModelFileSpec(ENCODER_FILENAME, 43_908_677L, "f8d8123a6cbfbbf6fc3c6a128a0b22813969e6ed76e3db53afe0a380e69a844e"),
+                ModelFileSpec(DECODER_FILENAME, 32_196_694L, "bdaca28c930e12a3d1149cac5327047fc3e63f32ea62c3cd88f578b74199662f"),
+                ModelFileSpec(TOKENIZER_FILENAME, 113_168L, "4ffbeb2143e6a38324bb6111b7a8109530d38a076a8439aa5777535f0a32758a"),
+            ),
+        )
+
         const val IMAGE_SIZE = 384
         const val DEFAULT_INTRA_OP_THREADS = 2
         const val DEFAULT_MAX_NEW_TOKENS = 256

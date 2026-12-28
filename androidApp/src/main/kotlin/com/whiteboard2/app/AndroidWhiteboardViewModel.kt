@@ -9,9 +9,10 @@ import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.whiteboard2.app.calc.AndroidWoxiBackend
-import com.whiteboard2.app.calc.Pix2TextModelManager
-import com.whiteboard2.app.calc.Pix2TextModelState
-import com.whiteboard2.app.calc.Pix2TextOcrBackend
+import com.whiteboard2.app.calc.Ink2LatexOcrBackend
+import com.whiteboard2.app.calc.OcrModelManager
+import com.whiteboard2.app.calc.OcrModelState
+import com.whiteboard2.app.calc.WoxiLanguageServer
 import com.whiteboard2.app.data.AndroidWhiteboardStore
 import com.whiteboard2.app.ui.calc.WoxiCalcController
 import com.whiteboard2.app.ui.calc.WoxiCalcUiState
@@ -147,18 +148,19 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     @OptIn(ExperimentalCoroutinesApi::class)
     private val dbDispatcher = Dispatchers.IO.limitedParallelism(1)
 
-    val pix2TextModelManager = Pix2TextModelManager(application)
-    private val pix2TextOcrBackend = Pix2TextOcrBackend(pix2TextModelManager)
+    val ocrModelManager = OcrModelManager(application, Ink2LatexOcrBackend.MODEL)
+    private val ocrBackend = Ink2LatexOcrBackend(ocrModelManager)
     private val woxiBackend = AndroidWoxiBackend(application)
+    val woxiLanguageServer = WoxiLanguageServer(woxiBackend.executable)
     val calcController = WoxiCalcController(
         scope = viewModelScope,
-        ocrBackend = pix2TextOcrBackend,
+        ocrBackend = ocrBackend,
         woxiBackend = woxiBackend,
-        isOcrModelReady = pix2TextModelManager::isReady,
+        isOcrModelReady = ocrModelManager::isReady,
         onPersist = { doc -> withContext(dbDispatcher) { saveCalcDocument(doc) } },
     )
     val calcUiState: StateFlow<WoxiCalcUiState> = calcController.state
-    val pix2TextModelState: StateFlow<Pix2TextModelState> = pix2TextModelManager.state
+    val ocrModelState: StateFlow<OcrModelState> = ocrModelManager.state
 
     private val _uiState = MutableStateFlow(AndroidWhiteboardUiState(isDark = prefs.getBoolean(KEY_IS_DARK, true)))
     val uiState: StateFlow<AndroidWhiteboardUiState> = _uiState.asStateFlow()
@@ -373,9 +375,9 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         if (notebook.sections.any { it.id == doc.sectionId }) store.saveCalcDocument(doc)
     }
 
-    fun downloadPix2TextModel() {
+    fun downloadOcrModel() {
         viewModelScope.launch {
-            pix2TextModelManager.download()
+            ocrModelManager.download()
         }
     }
 
@@ -1104,7 +1106,8 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     override fun onCleared() {
         calcController.unsavedDocument()?.let(::saveCalcDocument)
-        pix2TextOcrBackend.close()
+        ocrBackend.close()
+        woxiLanguageServer.close()
         lanDiscovery.stop()
         syncClient.close()
         internetSyncClient.close()

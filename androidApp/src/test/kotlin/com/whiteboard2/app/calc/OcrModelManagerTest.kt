@@ -1,6 +1,5 @@
 package com.whiteboard2.app.calc
 
-import com.whiteboard2.app.calc.Pix2TextModelManager.ModelFileSpec
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -15,8 +14,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class Pix2TextModelManagerTest {
-    private val dir = Files.createTempDirectory("pix2text-models").toFile()
+class OcrModelManagerTest {
+    private val dir = Files.createTempDirectory("ocr-models").toFile()
     private val requested = mutableListOf<String>()
     private var served = mapOf("a" to "model a", "b" to "model b")
 
@@ -25,14 +24,14 @@ class Pix2TextModelManagerTest {
         ModelFileSpec(name, content.length.toLong(), hash.joinToString("") { "%02x".format(it) })
     }
 
-    private fun manager(): Pix2TextModelManager {
+    private fun manager(): OcrModelManager {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val name = chain.request().url.pathSegments.last()
             requested += name
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .body(served.getValue(name).toResponseBody()).build()
         }.build()
-        return Pix2TextModelManager(dir, client, "https://example.invalid/models", specs)
+        return OcrModelManager(dir, OcrModel("test", "https://example.invalid/models", specs), client)
     }
 
     @After
@@ -49,7 +48,7 @@ class Pix2TextModelManagerTest {
         assertTrue(manager.download())
         assertEquals(listOf("b"), requested)
         assertEquals("model b", File(dir, "b").readText())
-        assertEquals(Pix2TextModelState.Ready, manager().state.value)
+        assertEquals(OcrModelState.Ready, manager().state.value)
     }
 
     @Test
@@ -57,7 +56,7 @@ class Pix2TextModelManagerTest {
         served = served + ("b" to "other b")
         val manager = manager()
         assertFalse(manager.download())
-        assertTrue(manager.state.value is Pix2TextModelState.Error)
+        assertTrue(manager.state.value is OcrModelState.Error)
         assertEquals(listOf("a"), dir.list()!!.toList())
     }
 }

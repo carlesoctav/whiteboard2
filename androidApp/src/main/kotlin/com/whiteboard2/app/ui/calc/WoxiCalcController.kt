@@ -8,6 +8,7 @@ import com.whiteboard2.calc.CalcDocument
 import com.whiteboard2.calc.CalcModifier
 import com.whiteboard2.calc.CalcPage
 import com.whiteboard2.calc.CalcSessionEngine
+import com.whiteboard2.calc.EMPTY_BOX
 import com.whiteboard2.calc.LatexToWoxiTranspiler
 import com.whiteboard2.calc.MathOcrBackend
 import com.whiteboard2.calc.TranspileResult
@@ -360,7 +361,7 @@ class WoxiCalcController(
         val strokes = findCell(cellId)?.strokes.orEmpty()
         if (strokes.isEmpty()) return false
         if (!isOcrModelReady()) {
-            updateState { it.copy(ocrError = "Download Pix2Text model to recognize handwriting") }
+            updateState { it.copy(ocrError = "Download the handwriting model to recognize handwriting") }
             return false
         }
         return try {
@@ -451,6 +452,12 @@ class WoxiCalcController(
                 return@launchEval
             }
             cancelOcr(cellId)
+            if (EMPTY_BOX in prepared.effectiveWoxiInput) {
+                updateCell(cellId) {
+                    it.copy(status = CalcCellStatus.ERROR, error = "Fill in the empty boxes ($EMPTY_BOX) first")
+                }
+                return@launchEval
+            }
             updateCell(cellId) {
                 prepared.copy(status = CalcCellStatus.EVALUATING, error = null, updatedAt = nowMs())
             }

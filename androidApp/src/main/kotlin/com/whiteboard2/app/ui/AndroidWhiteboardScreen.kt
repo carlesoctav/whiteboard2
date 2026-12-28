@@ -1120,15 +1120,16 @@ private fun WoxiCalcHost(
     val calc = viewModel.calcController
     val calcUiState by remember(viewModel) { viewModel.calcUiState.ignoringPenState() }
         .collectAsStateWithLifecycle(initialValue = viewModel.calcUiState.value)
-    val pix2TextModelState by viewModel.pix2TextModelState.collectAsStateWithLifecycle()
+    val ocrModelState by viewModel.ocrModelState.collectAsStateWithLifecycle()
 
     WoxiCalcOverlay(
         uiState = calcUiState,
-        modelState = pix2TextModelState,
+        modelState = ocrModelState,
+        languageServer = viewModel.woxiLanguageServer,
         isDark = isDark,
         penOnlyMode = penOnlyMode,
         penBindings = penBindings,
-        onDownloadModel = viewModel::downloadPix2TextModel,
+        onDownloadModel = viewModel::downloadOcrModel,
         onToggleAutoOcr = calc::setAutoOcrEnabled,
         onCycleAutoOcrDelay = calc::cycleAutoOcrDelay,
         onRunActiveCell = calc::runActiveCell,
