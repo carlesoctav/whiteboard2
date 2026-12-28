@@ -1,8 +1,6 @@
 package com.whiteboard2.calc
 
 import kotlinx.coroutines.runBlocking
-import java.io.File
-import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -10,33 +8,9 @@ import kotlin.test.assertTrue
 
 class WoxiLiveIntegrationTest {
 
-    private val woxiBin = File("/home/carlesoctav/.local/bin/woxi")
-
-    private val liveWoxiBackend = object : WoxiBackend {
-        override suspend fun evaluate(program: String, timeoutMs: Long): WoxiEvalResult {
-            val start = System.nanoTime()
-            val proc = ProcessBuilder(woxiBin.absolutePath, "eval", program)
-                .redirectErrorStream(true)
-                .start()
-            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            val elapsedMs = (System.nanoTime() - start) / 1_000_000L
-            if (!finished) {
-                proc.destroyForcibly()
-                return WoxiEvalResult("", "Timed out after ${timeoutMs}ms", elapsedMs)
-            }
-            val text = proc.inputStream.bufferedReader().readText().trim()
-            val isError = proc.exitValue() != 0 || text.startsWith("Error:")
-            return if (isError) {
-                WoxiEvalResult("", text, elapsedMs)
-            } else {
-                WoxiEvalResult(text, null, elapsedMs)
-            }
-        }
-    }
-
     @Test
     fun transpiledLatexEvaluatesCorrectlyInRealWoxi() = runBlocking {
-        if (!woxiBin.exists()) return@runBlocking
+        val liveWoxiBackend = LiveWoxiBackend.orSkipTest()
 
         val cases = listOf(
             Triple("""\frac{1}{2} + \frac{1}{3}""", CalcModifier.AUTO, "5/6"),
@@ -86,7 +60,7 @@ class WoxiLiveIntegrationTest {
 
     @Test
     fun marimoMultiCellCascadeAndDeleteWithRealWoxi() = runBlocking {
-        if (!woxiBin.exists()) return@runBlocking
+        val liveWoxiBackend = LiveWoxiBackend.orSkipTest()
 
         val engine = CalcSessionEngine(liveWoxiBackend)
 
