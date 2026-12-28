@@ -1069,7 +1069,14 @@ class InkCanvasView @JvmOverloads constructor(
             strokesPending = !pendingWetStrokes.isIdle,
         )
         if (!stuck) return
-        if (inProgressStrokesView.flush(50L, TimeUnit.MILLISECONDS, false)) {
+        val flushed = try {
+            inProgressStrokesView.flush(50L, TimeUnit.MILLISECONDS, false)
+        } catch (e: IllegalStateException) {
+            // Ink has no spare buffer yet. Handoff is resumed, but do not leave the strokes to chance.
+            commitPendingStrokes()
+            false
+        }
+        if (flushed) {
             // Everything ink still had is committed by now; anything left here no longer exists.
             pendingWetStrokes.clear()
         } else {
