@@ -12,14 +12,21 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class ProcessWoxiBackendTest {
-    private val woxiBin = File("/home/carlesoctav/.local/bin/woxi")
+    /** `woxi` from `WOXI_BIN` or the `PATH`. Skips the test if there is none. */
+    private val woxiBin: File by lazy {
+        val candidates = System.getenv("WOXI_BIN")?.let { listOf(File(it)) }
+            ?: System.getenv("PATH").orEmpty().split(File.pathSeparator).map { File(it, "woxi") }
+        val executable = candidates.firstOrNull { it.isFile && it.canExecute() }
+        assumeTrue("woxi not found, set WOXI_BIN or add it to PATH", executable != null)
+        executable!!
+    }
 
     @Test
     fun evaluatesArithmeticSolveIntegrateAndVariables() = runBlocking {
-        assertTrue("Host woxi binary missing at ${woxiBin.absolutePath}", woxiBin.isFile)
         val backend = ProcessWoxiBackend(woxiBin)
         assertTrue(backend.isBinaryAvailable())
 

@@ -4,6 +4,7 @@ import android.content.Context
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -24,10 +25,11 @@ sealed interface Pix2TextModelState {
     data class Error(val message: String) : Pix2TextModelState
 }
 
-class Pix2TextModelManager(
+class Pix2TextModelManager internal constructor(
     val modelDir: File,
     private val client: OkHttpClient = defaultHttpClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
+    private val files: List<ModelFileSpec> = REQUIRED_FILES,
 ) {
     constructor(context: Context) : this(File(context.filesDir, "models/pix2text-mfr-1.5"))
 
@@ -41,10 +43,10 @@ class Pix2TextModelManager(
     )
     val state: StateFlow<Pix2TextModelState> = _state.asStateFlow()
 
-    fun isReady(): Boolean = REQUIRED_FILES.all { spec ->
-        val file = File(modelDir, spec.name)
-        file.isFile && file.length() > 0L
-    }
+    // The hash is checked when downloading; hashing 76 MB here would be too slow.
+    fun isReady(): Boolean = files.all { it.isDownloaded() }
+
+    private fun ModelFileSpec.isDownloaded(): Boolean = File(modelDir, name).length() == expectedBytes
 
     suspend fun download(): Boolean = downloadMutex.withLock {
         if (isReady()) {
@@ -56,13 +58,13 @@ class Pix2TextModelManager(
                 if (!modelDir.exists() && !modelDir.mkdirs()) {
                     throw IOException("Failed to create model directory: ${modelDir.absolutePath}")
                 }
-                val totalExpectedBytes = REQUIRED_FILES.sumOf { it.expectedBytes }
+                val totalExpectedBytes = files.sumOf { it.expectedBytes }
                 var completedBytes = 0L
 
-                for (spec in REQUIRED_FILES) {
+                for (spec in files) {
                     ensureActive()
                     val target = File(modelDir, spec.name)
-                    if (target.isFile && target.length() > 0L) {
+                    if (spec.isDownloaded()) {
                         completedBytes += spec.expectedBytes
                         continue
                     }
@@ -73,7 +75,7 @@ class Pix2TextModelManager(
                     downloadFileAtomically(
                         url = "${baseUrl.trimEnd('/')}/${spec.name}",
                         target = target,
-                        expectedBytes = spec.expectedBytes,
+                        spec = spec,
                         completedBefore = completedBytes,
                         totalExpectedBytes = totalExpectedBytes,
                     )
@@ -93,7 +95,7 @@ class Pix2TextModelManager(
     }
 
     fun deleteModels() {
-        for (spec in REQUIRED_FILES) {
+        for (spec in files) {
             File(modelDir, spec.name).delete()
             File(modelDir, "${spec.name}.tmp").delete()
         }
@@ -103,7 +105,7 @@ class Pix2TextModelManager(
     private suspend fun downloadFileAtomically(
         url: String,
         target: File,
-        expectedBytes: Long,
+        spec: ModelFileSpec,
         completedBefore: Long,
         totalExpectedBytes: Long,
     ) {
@@ -116,7 +118,8 @@ class Pix2TextModelManager(
                     throw IOException("HTTP ${response.code} downloading ${target.name}")
                 }
                 val body = response.body ?: throw IOException("Empty response body for ${target.name}")
-                val fileTotal = body.contentLength().takeIf { it > 0L } ?: expectedBytes
+                val fileTotal = body.contentLength().takeIf { it > 0L } ?: spec.expectedBytes
+                val digest = MessageDigest.getInstance("SHA-256")
                 val buffer = ByteArray(64 * 1024)
                 var downloaded = 0L
                 var lastReportedProgress = -1f
@@ -128,10 +131,11 @@ class Pix2TextModelManager(
                             val read = input.read(buffer)
                             if (read == -1) break
                             output.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
                             downloaded += read
 
                             val fileFraction = (downloaded.toFloat() / fileTotal).coerceIn(0f, 1f)
-                            val overall = ((completedBefore + fileFraction * expectedBytes) / totalExpectedBytes)
+                            val overall = ((completedBefore + fileFraction * spec.expectedBytes) / totalExpectedBytes)
                                 .coerceIn(0f, 0.999f)
                             if (overall - lastReportedProgress >= 0.005f) {
                                 lastReportedProgress = overall
@@ -140,6 +144,10 @@ class Pix2TextModelManager(
                         }
                         output.flush()
                     }
+                }
+                val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+                if (sha256 != spec.sha256) {
+                    throw IOException("${target.name} is damaged or is not the expected version")
                 }
             }
             if (!tmp.renameTo(target)) {
@@ -151,19 +159,20 @@ class Pix2TextModelManager(
         }
     }
 
-    private data class ModelFileSpec(val name: String, val expectedBytes: Long)
+    internal data class ModelFileSpec(val name: String, val expectedBytes: Long, val sha256: String)
 
     companion object {
+        private const val REVISION = "928261a34750281cffa45927c743468453486907"
         const val DEFAULT_BASE_URL =
-            "https://huggingface.co/strangelab/pix2text-mfr-1.5-onnx-cache-fp16-storage/resolve/main"
+            "https://huggingface.co/strangelab/pix2text-mfr-1.5-onnx-cache-fp16-storage/resolve/$REVISION"
         const val ENCODER_FILENAME = "encoder_model.onnx"
         const val DECODER_FILENAME = "decoder_model_merged.onnx"
         const val TOKENIZER_FILENAME = "tokenizer.json"
 
         private val REQUIRED_FILES = listOf(
-            ModelFileSpec(ENCODER_FILENAME, 43_908_677L),
-            ModelFileSpec(DECODER_FILENAME, 32_196_694L),
-            ModelFileSpec(TOKENIZER_FILENAME, 113_168L),
+            ModelFileSpec(ENCODER_FILENAME, 43_908_677L, "f8d8123a6cbfbbf6fc3c6a128a0b22813969e6ed76e3db53afe0a380e69a844e"),
+            ModelFileSpec(DECODER_FILENAME, 32_196_694L, "bdaca28c930e12a3d1149cac5327047fc3e63f32ea62c3cd88f578b74199662f"),
+            ModelFileSpec(TOKENIZER_FILENAME, 113_168L, "4ffbeb2143e6a38324bb6111b7a8109530d38a076a8439aa5777535f0a32758a"),
         )
 
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()

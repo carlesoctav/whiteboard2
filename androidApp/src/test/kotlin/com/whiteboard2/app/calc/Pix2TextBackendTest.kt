@@ -16,24 +16,22 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class Pix2TextBackendTest {
     private val cacheDir = File("/tmp/pix2text-test-cache")
 
-    private suspend fun ensureModelsCached(): Pix2TextModelManager {
+    /** Skips the test if the model (76 MB) is not cached. Never downloads it. */
+    private fun cachedModels(): Pix2TextModelManager {
         val manager = Pix2TextModelManager(cacheDir)
-        if (!manager.isReady()) {
-            val ok = manager.download()
-            assertTrue("Model download failed: ${manager.state.value}", ok)
-        }
-        assertEquals(Pix2TextModelState.Ready, manager.state.value)
+        assumeTrue("Pix2Text model is not cached in $cacheDir", manager.isReady())
         return manager
     }
 
     @Test
     fun tokenizerDecodesByteLevelBpeAndPostProcessesLatex() = runBlocking {
-        val manager = ensureModelsCached()
+        val manager = cachedModels()
         val tokenizer = Pix2TextTokenizer.fromFile(manager.tokenizerFile)
         assertEquals(0, tokenizer.padTokenId)
         assertEquals(1, tokenizer.bosTokenId)
@@ -91,7 +89,7 @@ class Pix2TextBackendTest {
 
     @Test
     fun endToEndOnnxKvCachedRecognitionOnRenderedFormulas() = runBlocking {
-        val manager = ensureModelsCached()
+        val manager = cachedModels()
         Pix2TextOcrBackend(manager, intraOpNumThreads = 2).use { backend ->
             // 1. Rendered handwritten strokes: "2 + 3"
             val resAdd = backend.recognize(buildTwoPlusThreeStrokes())
@@ -112,7 +110,7 @@ class Pix2TextBackendTest {
 
     @Test
     fun cancelledRecognitionStopsAndFreesTheModel() = runBlocking {
-        Pix2TextOcrBackend(ensureModelsCached()).use { backend ->
+        Pix2TextOcrBackend(cachedModels()).use { backend ->
             val strokes = buildTwoPlusThreeStrokes()
             val fullMs = (1..3).minOf { backend.recognize(strokes).elapsedMs }
             // Cancel at different points: in the encoder and in the decoder loop.
@@ -130,7 +128,7 @@ class Pix2TextBackendTest {
 
     @Test
     fun closingDuringInferenceWaitsForItAndRejectsNewWork() = runBlocking {
-        val backend = Pix2TextOcrBackend(ensureModelsCached())
+        val backend = Pix2TextOcrBackend(cachedModels())
         val strokes = buildTwoPlusThreeStrokes()
         val fullMs = backend.recognize(strokes).elapsedMs
         val running = async(Dispatchers.Default) { backend.recognize(strokes) }
@@ -144,7 +142,7 @@ class Pix2TextBackendTest {
     @Test
     fun singleCharactersAndLongFormulasAreRecognized() = runBlocking {
         val styling = Regex("""\\(mathrm|mathbf|bf|[!,:; ])|[ {}]""")
-        Pix2TextOcrBackend(ensureModelsCached()).use { backend ->
+        Pix2TextOcrBackend(cachedModels()).use { backend ->
             for (text in listOf("7", "15", "-1", "3x+25-14=7", "3x+25-14x+72-31+5x=2x+7")) {
                 val latex = backend.recognize(writeLine(text)).latex
                 println("Pix2Text rendered '$text' -> '$latex'")
