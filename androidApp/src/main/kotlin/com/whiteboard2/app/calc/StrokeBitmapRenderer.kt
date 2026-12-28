@@ -29,15 +29,18 @@ class RgbImage(
 }
 
 object StrokeBitmapRenderer {
-    const val DEFAULT_MAX_DIMENSION = 384
-    const val MIN_RENDER_DIMENSION = 64
-    const val DEFAULT_PADDING_FRACTION = 0.14f
+    /** Size of the short side, unless that makes the long side exceed [MAX_LONG_SIDE]. */
+    const val SHORT_SIDE = 384
+    const val MAX_LONG_SIDE = 1536
 
-    fun renderToRgb(
-        strokes: List<WbStroke>,
-        maxDimension: Int = DEFAULT_MAX_DIMENSION,
-        paddingFraction: Float = DEFAULT_PADDING_FRACTION,
-    ): RgbImage {
+    // The model stretches every image to a square. These keep single characters from being blown up
+    // and long formulas from being flattened. Chosen by comparing recognition of synthetic formulas.
+    private const val PADDING_PER_LENGTH = 0.14f
+    private const val PADDING_PER_HEIGHT = 0.5f
+    private const val MIN_ASPECT_RATIO = 1.6f
+    private const val MIN_RADIUS_PER_SHORT_SIDE = 0.016f
+
+    fun renderToRgb(strokes: List<WbStroke>): RgbImage {
         val polylines = extractPolylines(strokes)
         require(polylines.isNotEmpty()) { "Cannot render empty stroke list" }
 
@@ -59,13 +62,14 @@ object StrokeBitmapRenderer {
 
         val rawW = max(maxX - minX, 36f)
         val rawH = max(maxY - minY, 36f)
-        val pad = max(18f, max(rawW, rawH) * paddingFraction)
-        val srcW = rawW + pad * 2f
+        val pad = max(max(rawW, rawH) * PADDING_PER_LENGTH, rawH * PADDING_PER_HEIGHT)
         val srcH = rawH + pad * 2f
+        val srcW = max(rawW + pad * 2f, srcH * MIN_ASPECT_RATIO)
 
-        val scale = maxDimension.toFloat() / max(srcW, srcH)
-        val width = max(MIN_RENDER_DIMENSION, (srcW * scale).roundToInt())
-        val height = max(MIN_RENDER_DIMENSION, (srcH * scale).roundToInt())
+        val scale = min(SHORT_SIDE / min(srcW, srcH), MAX_LONG_SIDE / max(srcW, srcH))
+        val width = (srcW * scale).roundToInt()
+        val height = (srcH * scale).roundToInt()
+        val minRadius = min(width, height) * MIN_RADIUS_PER_SHORT_SIDE
 
         val centerX = (minX + maxX) * 0.5f
         val centerY = (minY + maxY) * 0.5f
@@ -74,7 +78,7 @@ object StrokeBitmapRenderer {
 
         val gray = FloatArray(width * height) { 1f }
         for (line in polylines) {
-            val radius = (line.strokeWidth * scale * 0.55f).coerceIn(2.0f, 6.0f)
+            val radius = (line.strokeWidth * scale * 0.55f).coerceIn(minRadius, 6.2f)
             val n = line.xs.size
             if (n == 1) {
                 rasterizeCapsule(

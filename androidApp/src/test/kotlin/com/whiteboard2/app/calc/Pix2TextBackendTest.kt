@@ -7,6 +7,11 @@ import java.io.File
 import java.nio.file.Files
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.system.measureTimeMillis
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -61,8 +66,8 @@ class Pix2TextBackendTest {
             ),
         )
         val decoded = StrokeBitmapRenderer.renderToRgb(strokes)
-        assertTrue(decoded.width in 64..384)
-        assertTrue(decoded.height in 64..384)
+        assertEquals(384, minOf(decoded.width, decoded.height))
+        assertTrue(decoded.width in 384..1536)
         // Top-left corner in padding must be pure white (255), and stroke pixels must be dark (< 50).
         assertEquals(255, decoded.rgb[0].toInt() and 0xFF)
         var darkCount = 0
@@ -102,6 +107,49 @@ class Pix2TextBackendTest {
             val resAssign = backend.recognize(buildFiveMinusThreeStrokes())
             println("Pix2Text rendered '5-3' -> '${resAssign.latex}' in ${resAssign.elapsedMs}ms")
             assertEquals("5-3", resAssign.latex.replace(" ", ""))
+        }
+    }
+
+    @Test
+    fun cancelledRecognitionStopsAndFreesTheModel() = runBlocking {
+        Pix2TextOcrBackend(ensureModelsCached()).use { backend ->
+            val strokes = buildTwoPlusThreeStrokes()
+            val fullMs = (1..3).minOf { backend.recognize(strokes).elapsedMs }
+            // Cancel at different points: in the encoder and in the decoder loop.
+            for (fraction in listOf(0.1, 0.25, 0.4)) {
+                val job = launch(Dispatchers.Default) { backend.recognize(strokes) }
+                delay((fullMs * fraction).toLong())
+                job.cancel()
+                val stopMs = measureTimeMillis { job.join() }
+                println("Pix2Text cancel at $fraction of ${fullMs}ms took ${stopMs}ms")
+                assertTrue("Cancelling took ${stopMs}ms", job.isCancelled && stopMs < fullMs / 3)
+            }
+            assertEquals("2+3", backend.recognize(strokes).latex.replace(" ", ""))
+        }
+    }
+
+    @Test
+    fun closingDuringInferenceWaitsForItAndRejectsNewWork() = runBlocking {
+        val backend = Pix2TextOcrBackend(ensureModelsCached())
+        val strokes = buildTwoPlusThreeStrokes()
+        val fullMs = backend.recognize(strokes).elapsedMs
+        val running = async(Dispatchers.Default) { backend.recognize(strokes) }
+        delay(fullMs / 3)
+        backend.close()
+        assertEquals("2+3", running.await().latex.replace(" ", ""))
+        assertTrue(runCatching { backend.recognize(strokes) }.exceptionOrNull() is IllegalStateException)
+        backend.close()
+    }
+
+    @Test
+    fun singleCharactersAndLongFormulasAreRecognized() = runBlocking {
+        val styling = Regex("""\\(mathrm|mathbf|bf|[!,:; ])|[ {}]""")
+        Pix2TextOcrBackend(ensureModelsCached()).use { backend ->
+            for (text in listOf("7", "15", "-1", "3x+25-14=7", "3x+25-14x+72-31+5x=2x+7")) {
+                val latex = backend.recognize(writeLine(text)).latex
+                println("Pix2Text rendered '$text' -> '$latex'")
+                assertEquals(text, latex.replace(styling, ""))
+            }
         }
     }
 
@@ -179,4 +227,45 @@ class Pix2TextBackendTest {
             stroke("minus", 105f to 77f, 160f to 77f),
             digitThree("three", 190f, 30f, 55f, 90f),
         )
+
+    /** Writes [text] on one line, with the size of the thinnest pen. */
+    private fun writeLine(text: String): List<WbStroke> {
+        val h = 90f
+        val w = h * 0.6f
+        val y = 30f
+        var x = 20f
+        val out = mutableListOf<WbStroke>()
+        text.forEachIndexed { i, c ->
+            fun add(vararg points: Pair<Float, Float>) {
+                out += stroke("g$i-${out.size}", *points.map { (px, py) -> (x + px * w) to (y + py * h) }.toTypedArray())
+            }
+            when (c) {
+                '1' -> add(0.3f to 0.15f, 0.5f to 0f, 0.5f to 1f)
+                '2' -> out += digitTwo("g$i", x, y, w, h)
+                '3' -> out += digitThree("g$i", x, y, w, h)
+                '4' -> {
+                    add(0.6f to 0f, 0f to 0.65f, 1f to 0.65f)
+                    add(0.7f to 0.3f, 0.7f to 1f)
+                }
+                '5' -> out += digitFive("g$i", x, y, w, h)
+                '7' -> add(0f to 0f, 1f to 0f, 0.35f to 1f)
+                '+' -> {
+                    add(0.5f to 0.25f, 0.5f to 0.8f)
+                    add(0f to 0.52f, 1f to 0.52f)
+                }
+                '-' -> add(0f to 0.52f, 1f to 0.52f)
+                '=' -> {
+                    add(0f to 0.4f, 1f to 0.4f)
+                    add(0f to 0.65f, 1f to 0.65f)
+                }
+                'x' -> {
+                    add(0f to 0.4f, 0.9f to 1f)
+                    add(0.9f to 0.4f, 0f to 1f)
+                }
+                else -> error("No shape for $c")
+            }
+            x += w + h * 0.22f
+        }
+        return out.map { it.copy(size = 3f) }
+    }
 }

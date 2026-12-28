@@ -2,6 +2,7 @@ package com.whiteboard2.app.calc
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import com.whiteboard2.calc.MathOcrBackend
 import com.whiteboard2.calc.MathOcrResult
@@ -13,7 +14,17 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -30,9 +41,12 @@ class Pix2TextOcrBackend(
         maxNewTokens: Int = DEFAULT_MAX_NEW_TOKENS,
     ) : this(modelManager.modelDir, intraOpNumThreads, maxNewTokens)
 
-    private val loadMutex = Mutex()
+    /** Guards the sessions: loading, inference and closing never overlap. */
     private val inferMutex = Mutex()
     private var loaded: LoadedSessions? = null
+
+    @Volatile
+    private var closed = false
 
     private class LoadedSessions(
         val env: OrtEnvironment,
@@ -46,7 +60,9 @@ class Pix2TextOcrBackend(
         }
     }
 
-    private suspend fun ensureLoaded(): LoadedSessions = loadMutex.withLock {
+    // Call with inferMutex held.
+    private fun ensureLoaded(): LoadedSessions {
+        check(!closed) { "OCR backend is closed" }
         loaded?.let { return it }
         val encoderFile = File(modelDir, Pix2TextModelManager.ENCODER_FILENAME)
         val decoderFile = File(modelDir, Pix2TextModelManager.DECODER_FILENAME)
@@ -75,28 +91,63 @@ class Pix2TextOcrBackend(
             opts.close()
         }
         loaded = sessions
-        sessions
+        return sessions
     }
 
     override suspend fun recognize(strokes: List<WbStroke>): MathOcrResult =
         withContext(Dispatchers.Default) {
-            val sessions = ensureLoaded()
             inferMutex.withLock {
+                val sessions = ensureLoaded()
                 val startNanos = System.nanoTime()
                 val pixelValues = preprocessImage(StrokeBitmapRenderer.renderToRgb(strokes))
-                val tokenIds = runEncoderDecoder(sessions, pixelValues)
+                val tokenIds = OrtSession.RunOptions().use { runOptions ->
+                    terminateOnCancel(runOptions) { runEncoderDecoder(sessions, pixelValues, runOptions) }
+                }
                 val latex = sessions.tokenizer.decode(tokenIds, postProcess = true)
                 val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
                 MathOcrResult(latex = latex, elapsedMs = elapsedMs)
             }
         }
 
+    /** Returns at once. The sessions are freed when the running inference, if any, has ended. */
+    @OptIn(DelicateCoroutinesApi::class)
     override fun close() {
-        loaded?.close()
-        loaded = null
+        closed = true
+        GlobalScope.launch(Dispatchers.Default) {
+            inferMutex.withLock {
+                loaded?.close()
+                loaded = null
+            }
+        }
     }
 
-    private fun runEncoderDecoder(sessions: LoadedSessions, pixelValues: FloatArray): IntArray {
+    /** Runs [block], and makes ONNX Runtime abort calls that use [runOptions] when the coroutine is cancelled. */
+    private suspend fun <T> terminateOnCancel(
+        runOptions: OrtSession.RunOptions,
+        block: suspend () -> T,
+    ): T = coroutineScope {
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runOptions.setTerminate(true)
+            }
+        }
+        try {
+            block()
+        } catch (e: OrtException) {
+            ensureActive() // a terminated run is a cancellation, not an error
+            throw e
+        } finally {
+            withContext(NonCancellable) { watcher.cancelAndJoin() }
+        }
+    }
+
+    private suspend fun runEncoderDecoder(
+        sessions: LoadedSessions,
+        pixelValues: FloatArray,
+        runOptions: OrtSession.RunOptions,
+    ): IntArray {
         val env = sessions.env
         val pixelTensor = OnnxTensor.createTensor(
             env,
@@ -116,7 +167,7 @@ class Pix2TextOcrBackend(
         var prevResult: OrtSession.Result? = null
 
         try {
-            encoderResult = sessions.encoder.run(mapOf("pixel_values" to pixelTensor))
+            encoderResult = sessions.encoder.run(mapOf("pixel_values" to pixelTensor), runOptions)
             val encoderHidden = encoderResult.get("last_hidden_state").get() as OnnxTensor
 
             val encoderKeyCache = arrayOfNulls<OnnxTensor>(NUM_DECODER_LAYERS)
@@ -130,6 +181,7 @@ class Pix2TextOcrBackend(
             val eosId = sessions.tokenizer.eosTokenId
 
             for (step in 0 until maxNewTokens) {
+                currentCoroutineContext().ensureActive()
                 val inputIdsTensor = OnnxTensor.createTensor(
                     env,
                     LongBuffer.wrap(longArrayOf(currentToken.toLong())),
@@ -146,7 +198,7 @@ class Pix2TextOcrBackend(
                         feeds[PAST_ENC_KEY[layer]] = if (step == 0) emptyKv else encoderKeyCache[layer]!!
                         feeds[PAST_ENC_VAL[layer]] = if (step == 0) emptyKv else encoderValCache[layer]!!
                     }
-                    sessions.decoder.run(feeds)
+                    sessions.decoder.run(feeds, runOptions)
                 } finally {
                     inputIdsTensor.close()
                 }
