@@ -150,6 +150,9 @@ class CalcDependencyAndSessionTest {
         assertEquals(listOf("F"), referenced("F[3]"))
         assertEquals(listOf("X1"), referenced("X1 + Sin[Pi]"))
         assertEquals(listOf("A"), referenced("Eigenvalues[A]"))
+        assertEquals(listOf("cUpper", "xHat", "R1", "qrevUpper"), referenced("cUpper*xHat + R1/qrevUpper"))
+        assertEquals(listOf("K", "x"), referenced("K'[x]"))
+        assertEquals(listOf("A", "aHUpper"), referenced("A . aHUpper"))
         // Woxi refuses to assign these
         assertEquals(emptyList(), defined("N = 5"))
 
@@ -242,6 +245,33 @@ class CalcDependencyAndSessionTest {
         assertEquals("a = 5; a + 1", updated.cells[1].output)
         assertNull(updated.cells[1].error)
         assertEquals("OCR: no model", updated.cells[0].error)
+    }
+
+    @Test
+    fun latexErrorIsKeptAndBlocksDependentsOfWhatItDefines() = runBlocking {
+        fun failed(id: String, order: Int, latex: String) =
+            CalcCell(id = id, order = order, latex = latex, status = CalcCellStatus.ERROR, error = "Cannot read this")
+        val page = CalcPage(
+            cells = listOf(
+                failed("c0", 0, """a = 5 \foo"""),
+                failed("c1", 1, """f(x) = \foo"""),
+                failed("c2", 2, """\foo + 1"""),
+                CalcCell(id = "c3", order = 3, woxiInput = "a + 1"),
+                CalcCell(id = "c4", order = 4, woxiInput = "f[2]"),
+                CalcCell(id = "c5", order = 5, woxiInput = "x + 1"),
+                CalcCell(id = "c6", order = 6, output = "6", error = "old", status = CalcCellStatus.ERROR),
+                failed("c7", 7, "b = 5").copy(woxiOverride = ""),
+            ),
+        )
+        val updated = CalcSessionEngine(EchoBackend()).evaluateAll(page).cells
+        assertEquals(page.cells.take(3), updated.take(3))
+        assertEquals("Blocked by In[1]", updated[3].error)
+        assertEquals("Blocked by In[2]", updated[4].error)
+        assertEquals("x + 1", updated[5].output)
+        for (empty in updated.takeLast(2)) {
+            assertEquals(CalcCellStatus.IDLE, empty.status)
+            assertNull(empty.error)
+        }
     }
 
     private fun cells(vararg woxi: String): List<CalcCell> =

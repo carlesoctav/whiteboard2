@@ -6,6 +6,10 @@ data class CalcSymbolInfo(
     val definedFunctions: Set<String> = emptySet(),
 )
 
+/** The LaTeX was recognized, but could not be turned into an expression. */
+internal val CalcCell.hasLatexError: Boolean
+    get() = status == CalcCellStatus.ERROR && latex.isNotBlank() && woxiOverride == null && woxiInput.isBlank()
+
 data class CalcDependencyGraph(
     val edges: Map<String, List<String>>,
     val reverseEdges: Map<String, List<String>>,
@@ -140,7 +144,7 @@ data class CalcDependencyGraph(
 
         fun build(cells: List<CalcCell>): CalcDependencyGraph {
             val sorted = cells.sortedBy { it.order }
-            val analysisById = sorted.associate { it.id to CellAnalysis(it.effectiveWoxiInput) }
+            val analysisById = sorted.associate { it.id to CellAnalysis(definingInput(it)) }
             val definersBySymbol = LinkedHashMap<String, MutableList<Definer>>()
             for ((idx, cell) in sorted.withIndex()) {
                 for (definition in analysisById.getValue(cell.id).definitions) {
@@ -194,6 +198,12 @@ data class CalcDependencyGraph(
                 duplicateDefinitions = duplicateDefinitions,
                 upstreamCells = sorted.associate { it.id to upstreamOf(it.id, linksById, cyclicCellIds) },
             )
+        }
+
+        /** The cell's input. If its LaTeX was not understood, only what the left side of its first `=` defines. */
+        private fun definingInput(cell: CalcCell): String {
+            if (!cell.hasLatexError || '=' !in cell.latex) return cell.effectiveWoxiInput
+            return LatexToWoxiTranspiler.transpile(cell.latex.substringBefore('=') + "= 1")
         }
 
         /**

@@ -24,6 +24,9 @@ class WoxiSessionLiveTest {
     fun capitalizedNamesFromOtherCells() {
         assertOutputs("F[x_] := x^2" to null, "F[3]" to "9")
         assertOutputs("X1 = 5" to "5", "X1 + 1" to "6")
+        assertOutputs("cUpper = 2" to "2", "R1 = 3" to "3", "cUpper*R1" to "6")
+        assertOutputs("K[x_] := x^3" to null, "K'[2]" to "12")
+        assertOutputs("A = {{1, 2}, {3, 4}}" to null, "xHat = {1, 1}" to null, "A . xHat" to "{3, 7}")
         assertOutputs("Rate = 2" to "2", "Rate*3" to "6")
     }
 

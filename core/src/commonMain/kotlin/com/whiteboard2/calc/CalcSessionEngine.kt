@@ -79,7 +79,7 @@ class CalcSessionEngine(
             val isRequested = cellId in requestedCellIds
 
             if (cell.effectiveWoxiInput.isBlank()) {
-                if (isRequested || cell.showsEvaluation) {
+                if (!cell.hasLatexError && (isRequested || cell.showsEvaluation)) {
                     cellsById[cellId] = cell.copy(
                         output = "",
                         error = null,
