@@ -54,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -65,10 +66,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -147,6 +150,7 @@ fun WoxiCalcOverlay(
     onWritingStateChanged: (Boolean) -> Unit,
     onStrokesChanged: (List<com.whiteboard2.model.WbStroke>) -> Unit,
     onCopyOutput: (String) -> Unit,
+    onRegisterPenActionHandler: (((PenButtonAction) -> Unit)?) -> Unit,
     onSwitchToPdf: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -167,6 +171,22 @@ fun WoxiCalcOverlay(
 
     val cells = uiState.activePage.cells
     val activeCell = uiState.activeCell
+
+    fun executePadAction(action: PenButtonAction) {
+        val canvas = padCanvasRef ?: return
+        when (action) {
+            PenButtonAction.UNDO -> if (canvas.undo()) padCanUndo = canvas.canUndo()
+            PenButtonAction.REDO -> if (canvas.redo()) padCanUndo = canvas.canUndo()
+            PenButtonAction.ERASER -> padTool = if (padTool == InkTool.ERASER) InkTool.PEN else InkTool.ERASER
+            PenButtonAction.NONE -> Unit
+        }
+    }
+
+    // Pen buttons delivered as key events reach the pad through the screen's key handler.
+    DisposableEffect(Unit) {
+        onRegisterPenActionHandler(::executePadAction)
+        onDispose { onRegisterPenActionHandler(null) }
+    }
 
     // Reload active cell's strokes into InkCanvasView whenever selection/document changes.
     LaunchedEffect(padCanvasRef, uiState.padLoadVersion) {
@@ -351,20 +371,7 @@ fun WoxiCalcOverlay(
                                     this.onUndoRedoStateChanged = { canUndo, _ ->
                                         padCanUndo = canUndo
                                     }
-                                    this.onStylusButtonTriggered = { action ->
-                                        when (action) {
-                                            PenButtonAction.UNDO -> {
-                                                if (undo()) padCanUndo = canUndo()
-                                            }
-                                            PenButtonAction.REDO -> {
-                                                if (redo()) padCanUndo = canUndo()
-                                            }
-                                            PenButtonAction.ERASER -> {
-                                                padTool = if (padTool == InkTool.ERASER) InkTool.PEN else InkTool.ERASER
-                                            }
-                                            PenButtonAction.NONE -> Unit
-                                        }
-                                    }
+                                    this.onStylusButtonTriggered = ::executePadAction
                                     padCanvasRef = this
                                 }
                             },
@@ -708,6 +715,15 @@ private fun CalcCellCard(
     onCopyOutput: () -> Unit,
 ) {
     val extendedColors = LocalWhiteboardColors.current
+    val focusManager = LocalFocusManager.current
+    var isFieldFocused by remember { mutableStateOf(false) }
+
+    // The focused field and the active cell must be the same cell, or typing edits one cell while
+    // the pad and Run act on another.
+    LaunchedEffect(isActive) {
+        if (!isActive && isFieldFocused) focusManager.clearFocus()
+    }
+
     val borderColor = if (isActive) {
         MaterialTheme.colorScheme.primary
     } else {
@@ -896,7 +912,12 @@ private fun CalcCellCard(
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { onSubmitWoxi() }),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { focus ->
+                                isFieldFocused = focus.isFocused
+                                if (focus.isFocused) onSelect()
+                            },
                     )
                 }
             }

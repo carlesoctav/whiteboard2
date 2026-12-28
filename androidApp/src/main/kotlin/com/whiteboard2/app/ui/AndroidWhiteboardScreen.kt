@@ -129,6 +129,7 @@ fun AndroidWhiteboardScreen(
     var showPenConfigModal by remember { mutableStateOf(false) }
     var showPdfReader by remember { mutableStateOf(false) }
     var showWoxiCalc by remember { mutableStateOf(false) }
+    var calcPenActionHandler by remember { mutableStateOf<((PenButtonAction) -> Unit)?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var learningTarget by remember { mutableStateOf<String?>(null) }
     var lastDetectedNote by remember { mutableStateOf<String?>(null) }
@@ -407,7 +408,7 @@ fun AndroidWhiteboardScreen(
                 return@onRegisterPenKeyHandler true
             }
 
-            val onCanvas = currentUiState.exportPreviewDocument == null &&
+            val noOtherOverlay = currentUiState.exportPreviewDocument == null &&
                 !currentUiState.showNotebooksDrawer &&
                 !currentUiState.showMirrorModal &&
                 !currentUiState.showInternetSyncModal &&
@@ -416,16 +417,19 @@ fun AndroidWhiteboardScreen(
                 !currentShowPenConfig &&
                 !currentShowDeleteConfirm &&
                 !currentShowPdfReader &&
-                !currentShowWoxiCalc &&
                 !currentShowQrScanner
-            if (!onCanvas) {
+            val target = penKeyTarget(otherOverlayOpen = !noOtherOverlay, calcOpen = currentShowWoxiCalc)
+            if (target == PenKeyTarget.NONE) {
                 return@onRegisterPenKeyHandler false
             }
 
             val resolved = resolvePenButtonActionForKeyCode(currentPenBindings, keyCode)
                 ?: return@onRegisterPenKeyHandler false
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                executePenButtonAction(resolved)
+                when (target) {
+                    PenKeyTarget.CALC_PAD -> calcPenActionHandler?.invoke(resolved)
+                    else -> executePenButtonAction(resolved)
+                }
             }
             true
         }
@@ -1049,6 +1053,7 @@ fun AndroidWhiteboardScreen(
                 isDark = uiState.isDark,
                 penOnlyMode = penOnlyMode,
                 penBindings = penBindings,
+                onRegisterPenActionHandler = { handler -> calcPenActionHandler = handler },
                 onSwitchToPdf = {
                     showWoxiCalc = false
                     showPdfReader = true
@@ -1106,6 +1111,7 @@ private fun WoxiCalcHost(
     isDark: Boolean,
     penOnlyMode: Boolean,
     penBindings: PenButtonBindings,
+    onRegisterPenActionHandler: (((PenButtonAction) -> Unit)?) -> Unit,
     onSwitchToPdf: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -1135,9 +1141,19 @@ private fun WoxiCalcHost(
         onWritingStateChanged = calc::onWritingStateChanged,
         onStrokesChanged = calc::onActiveCellStrokesChanged,
         onCopyOutput = viewModel::copyTextToClipboard,
+        onRegisterPenActionHandler = onRegisterPenActionHandler,
         onSwitchToPdf = onSwitchToPdf,
         onClose = onClose,
     )
+}
+
+internal enum class PenKeyTarget { MAIN_CANVAS, CALC_PAD, NONE }
+
+/** Which ink surface receives pen-button key events. */
+internal fun penKeyTarget(otherOverlayOpen: Boolean, calcOpen: Boolean): PenKeyTarget = when {
+    otherOverlayOpen -> PenKeyTarget.NONE
+    calcOpen -> PenKeyTarget.CALC_PAD
+    else -> PenKeyTarget.MAIN_CANVAS
 }
 
 private fun isSystemReservedKey(keyCode: Int): Boolean = when (keyCode) {
