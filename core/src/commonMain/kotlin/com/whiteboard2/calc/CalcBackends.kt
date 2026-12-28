@@ -1,12 +1,14 @@
 package com.whiteboard2.calc
 
+import com.whiteboard2.model.WbStroke
+
 data class MathOcrResult(
     val latex: String,
     val elapsedMs: Long,
 )
 
 interface MathOcrBackend {
-    suspend fun recognize(pngBytes: ByteArray): MathOcrResult
+    suspend fun recognize(strokes: List<WbStroke>): MathOcrResult
 }
 
 data class WoxiEvalResult(

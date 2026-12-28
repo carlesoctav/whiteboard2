@@ -12,7 +12,6 @@ import com.whiteboard2.app.calc.AndroidWoxiBackend
 import com.whiteboard2.app.calc.Pix2TextModelManager
 import com.whiteboard2.app.calc.Pix2TextModelState
 import com.whiteboard2.app.calc.Pix2TextOcrBackend
-import com.whiteboard2.app.calc.StrokeBitmapRenderer
 import com.whiteboard2.app.data.AndroidWhiteboardStore
 import com.whiteboard2.app.ui.calc.WoxiCalcController
 import com.whiteboard2.app.ui.calc.WoxiCalcUiState
@@ -154,7 +153,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         scope = viewModelScope,
         ocrBackend = pix2TextOcrBackend,
         woxiBackend = woxiBackend,
-        strokeRenderer = { strokes -> StrokeBitmapRenderer.renderToPng(strokes) },
         isOcrModelReady = pix2TextModelManager::isReady,
         onPersist = { doc -> withContext(dbDispatcher) { store.saveCalcDocument(doc) } },
     )
@@ -222,7 +220,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             val calcDoc = store.loadCalcDocument(key.notebookId, key.sectionId)
             applyManifestToState(manifest)
             emitDocumentLoad(key, doc)
-            calcController.loadDocument(calcDoc)
+            withContext(Dispatchers.Main) { calcController.loadDocument(calcDoc) }
         }
 
         viewModelScope.launch {
@@ -1089,6 +1087,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     override fun onCleared() {
+        calcController.unsavedDocument()?.let(store::saveCalcDocument)
         pix2TextOcrBackend.close()
         lanDiscovery.stop()
         syncClient.close()

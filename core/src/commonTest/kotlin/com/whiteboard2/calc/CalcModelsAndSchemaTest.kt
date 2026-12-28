@@ -68,6 +68,18 @@ class CalcModelsAndSchemaTest {
     }
 
     @Test
+    fun documentsSavedBeforeCorrectedWoxiExistedStillLoad() {
+        val raw = """{"version":1,"notebookId":"nb","sectionId":"sec","activePageIndex":0,"pages":[{"id":"p","title":"t",
+            "cells":[{"id":"c","order":0,"strokes":[],"latex":"x+1","woxiInput":"Factor[x^2-9]","woxiOverride":null,
+            "modifier":"factor","definedSymbols":[],"referencedSymbols":["x"],"output":"","error":null,
+            "status":"evaluating","ocrMs":1,"evalMs":2,"updatedAt":3}]}],"updatedAt":3}"""
+        val cell = CalcDocument.fromJson(raw).activePage.cells.single()
+        assertEquals("Factor[x^2-9]", cell.effectiveWoxiInput)
+        assertEquals(null, cell.correctedWoxi)
+        assertEquals(false, cell.needsOcr)
+    }
+
+    @Test
     fun schemaIncludesCalcDocumentsTableAndKeepsExistingTables() {
         val allDdl = WhiteboardSchema.ALL_DDL.joinToString("\n")
         assertTrue(allDdl.contains("CREATE TABLE IF NOT EXISTS calc_documents"))

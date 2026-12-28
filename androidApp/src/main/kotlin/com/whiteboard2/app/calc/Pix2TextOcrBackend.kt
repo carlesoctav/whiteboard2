@@ -78,16 +78,12 @@ class Pix2TextOcrBackend(
         sessions
     }
 
-    suspend fun recognizeStrokes(strokes: List<WbStroke>): MathOcrResult =
-        recognize(StrokeBitmapRenderer.renderToPng(strokes))
-
-    override suspend fun recognize(pngBytes: ByteArray): MathOcrResult =
+    override suspend fun recognize(strokes: List<WbStroke>): MathOcrResult =
         withContext(Dispatchers.Default) {
             val sessions = ensureLoaded()
             inferMutex.withLock {
                 val startNanos = System.nanoTime()
-                val rgb = PngCodec.decodePng(pngBytes)
-                val pixelValues = preprocessImage(rgb)
+                val pixelValues = preprocessImage(StrokeBitmapRenderer.renderToRgb(strokes))
                 val tokenIds = runEncoderDecoder(sessions, pixelValues)
                 val latex = sessions.tokenizer.decode(tokenIds, postProcess = true)
                 val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L

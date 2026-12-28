@@ -14,14 +14,24 @@ import com.whiteboard2.calc.WoxiBackend
 import com.whiteboard2.model.WbStroke
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 data class WoxiCalcUiState(
     val document: CalcDocument = CalcDocument(notebookId = "", sectionId = ""),
@@ -47,611 +57,494 @@ data class WoxiCalcUiState(
     }
 }
 
+/**
+ * All public functions, and [scope], must run on one thread (Main in the app).
+ *
+ * OCR and evaluation work on a snapshot. Their results are merged by cell id into the latest state,
+ * and dropped when the input they were computed from has changed.
+ */
 class WoxiCalcController(
     private val scope: CoroutineScope,
     private val ocrBackend: MathOcrBackend,
     woxiBackend: WoxiBackend,
-    private val strokeRenderer: (List<WbStroke>) -> ByteArray,
     private val isOcrModelReady: () -> Boolean,
     private val onPersist: suspend (CalcDocument) -> Unit,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val idGenerator: () -> String = { "cell-${UUID.randomUUID().toString().take(8)}" },
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val sessionEngine = CalcSessionEngine(woxiBackend)
-    private val baseWoxiByCellId = HashMap<String, String>()
 
     private var debounceJob: Job? = null
-    private var ocrJob: Job? = null
-    private var evalJob: Job? = null
-    private var dirtyOcrCellId: String? = null
+    private var manualOcrJob: Job? = null
+    private var persistJob: Job? = null
+
+    // The newest OCR and evaluation per cell. Work that is no longer listed here must not touch the state.
+    private val ocrJobs = HashMap<String, Job>()
+    private val evalJobs = HashMap<String, Job>()
+    private val evalMutex = Mutex()
+    private var pendingEvals = 0
+
+    private var lastSavedDocument: CalcDocument? = null
 
     private val _state = MutableStateFlow(WoxiCalcUiState())
     val state: StateFlow<WoxiCalcUiState> = _state.asStateFlow()
 
     fun loadDocument(doc: CalcDocument) {
         cancelAsyncWork()
-        baseWoxiByCellId.clear()
+        flushSave()
 
         val normalizedDoc = ensureNonEmptyActivePage(doc)
-        val page = normalizedDoc.activePage
-        val annotated = CalcDependencyGraph.annotateCells(page.cells)
-        val annotatedDoc = replaceActivePage(normalizedDoc, page.copy(cells = annotated))
-        val selectedId = annotated.last().id
-
-        for (cell in annotated) {
-            val base = deriveBaseWoxi(cell, CalcDependencyGraph.knownFunctionsIn(annotated, excludeCellId = cell.id))
-            if (base.isNotEmpty()) {
-                baseWoxiByCellId[cell.id] = base
+        val cells = CalcDependencyGraph.annotateCells(normalizedDoc.activePage.cells).map { cell ->
+            // Work that was running when the document was saved is gone.
+            if (cell.status == CalcCellStatus.EVALUATING || cell.status == CalcCellStatus.RECOGNIZING) {
+                cell.copy(status = CalcCellStatus.IDLE)
+            } else {
+                cell
             }
         }
+        val loadedDoc = replaceActiveCells(normalizedDoc, cells)
+        lastSavedDocument = loadedDoc
 
-        val activeCell = annotated.first { it.id == selectedId }
-        val suggestions = computeSuggestions(annotated, activeCell)
-
-        _state.update { prev ->
+        updateState { prev ->
             prev.copy(
-                document = annotatedDoc,
-                activeCellId = selectedId,
+                document = loadedDoc,
+                activeCellId = cells.last().id,
                 padLoadVersion = prev.padLoadVersion + 1L,
-                suggestedActions = suggestions,
                 isWriting = false,
-                isRecognizing = false,
-                isEvaluating = false,
                 ocrError = null,
-            )
+            ).withSuggestions()
         }
     }
 
     fun selectCell(cellId: String) {
-        val current = _state.value
-        if (cellId == current.activeCellId) return
-        val target = current.activePage.cells.firstOrNull { it.id == cellId } ?: return
-        debounceJob?.cancel()
-        debounceJob = null
-        dirtyOcrCellId = null
-
-        val suggestions = computeSuggestions(current.activePage.cells, target)
-        _state.update { prev ->
+        if (cellId == _state.value.activeCellId || findCell(cellId) == null) return
+        updateState { prev ->
             prev.copy(
                 activeCellId = cellId,
                 padLoadVersion = prev.padLoadVersion + 1L,
-                suggestedActions = suggestions,
                 ocrError = null,
-            )
+            ).withSuggestions()
         }
+        recognizeLeftCells()
     }
 
     fun addCell() {
-        debounceJob?.cancel()
-        debounceJob = null
-        dirtyOcrCellId = null
-
-        val current = _state.value
-        val page = current.activePage
         val newCell = CalcCell(
             id = idGenerator(),
-            order = page.cells.size,
+            order = _state.value.activePage.cells.size,
             updatedAt = nowMs(),
         )
-        val updatedDoc = replaceActivePage(
-            current.document,
-            page.copy(cells = page.cells + newCell),
-        )
-        _state.update { prev ->
+        updateState { prev ->
             prev.copy(
-                document = updatedDoc,
+                document = replaceActiveCells(prev.document, prev.activePage.cells + newCell),
                 activeCellId = newCell.id,
                 padLoadVersion = prev.padLoadVersion + 1L,
                 suggestedActions = emptyList(),
                 ocrError = null,
             )
         }
-        persistAsync(updatedDoc)
+        persistSoon()
+        recognizeLeftCells()
     }
 
     fun deleteCell(cellId: String) {
-        val current = _state.value
-        if (cellId == current.activeCellId) {
-            debounceJob?.cancel()
-            debounceJob = null
-            dirtyOcrCellId = null
+        val cellsBefore = _state.value.activePage.cells
+        if (cellsBefore.none { it.id == cellId }) return
+        cancelOcr(cellId)
+        cancelEval(cellId)
+
+        val remaining = cellsBefore
+            .filter { it.id != cellId }
+            .sortedBy { it.order }
+            .mapIndexed { idx, cell -> cell.copy(order = idx) }
+            .ifEmpty { listOf(CalcCell(id = idGenerator(), order = 0, updatedAt = nowMs())) }
+        updateState { prev ->
+            val wasActive = cellId == prev.activeCellId
+            prev.copy(
+                document = replaceActiveCells(prev.document, remaining),
+                activeCellId = if (wasActive) remaining.last().id else prev.activeCellId,
+                padLoadVersion = if (wasActive) prev.padLoadVersion + 1L else prev.padLoadVersion,
+                ocrError = null,
+            ).withSuggestions()
         }
-        baseWoxiByCellId.remove(cellId)
-        evalJob?.cancel()
+        persistSoon()
 
-        evalJob = scope.launch {
-            _state.update { it.copy(isEvaluating = true) }
-            try {
-                val recomputedPage = sessionEngine.removeCellAndRecompute(current.activePage, cellId)
-                val finalPage = if (recomputedPage.cells.isEmpty()) {
-                    recomputedPage.copy(cells = listOf(CalcCell(id = idGenerator(), order = 0, updatedAt = nowMs())))
-                } else {
-                    recomputedPage
-                }
-                val updatedDoc = replaceActivePage(_state.value.document, finalPage)
-                val nextActiveId = if (finalPage.cells.any { it.id == _state.value.activeCellId }) {
-                    _state.value.activeCellId
-                } else {
-                    finalPage.cells.last().id
-                }
-                val nextActiveCell = finalPage.cells.first { it.id == nextActiveId }
-                val needsPadReload = nextActiveId != _state.value.activeCellId || cellId == _state.value.activeCellId
-
-                _state.update { prev ->
-                    prev.copy(
-                        document = updatedDoc,
-                        activeCellId = nextActiveId,
-                        padLoadVersion = if (needsPadReload) prev.padLoadVersion + 1L else prev.padLoadVersion,
-                        suggestedActions = computeSuggestions(finalPage.cells, nextActiveCell),
-                        isEvaluating = false,
-                        ocrError = null,
-                    )
-                }
-                persistAsync(updatedDoc)
-            } catch (e: CancellationException) {
-                throw e
-            } finally {
-                _state.update { it.copy(isEvaluating = false) }
+        launchEval(cellId) {
+            val consumers = withContext(computeDispatcher) {
+                CalcDependencyGraph.build(cellsBefore).edges[cellId].orEmpty().filter { it != cellId }.toSet()
             }
+            if (consumers.isNotEmpty()) evaluate(consumers)
         }
     }
 
     fun setAutoOcrEnabled(enabled: Boolean) {
-        if (!enabled) {
-            debounceJob?.cancel()
-            debounceJob = null
-        }
-        _state.update { it.copy(autoOcrEnabled = enabled) }
+        if (!enabled) cancelAutoOcr()
+        updateState { it.copy(autoOcrEnabled = enabled) }
     }
 
     fun cycleAutoOcrDelay() {
         val options = WoxiCalcUiState.AUTO_OCR_INTERVAL_OPTIONS_MS
         val current = _state.value.autoOcrDelayMs
         val nextIdx = (options.indexOf(current) + 1) % options.size
-        _state.update { it.copy(autoOcrDelayMs = options[nextIdx]) }
+        updateState { it.copy(autoOcrDelayMs = options[nextIdx]) }
     }
 
     fun onWritingStateChanged(writing: Boolean) {
-        if (writing) {
-            debounceJob?.cancel()
-            debounceJob = null
-            _state.update { it.copy(isWriting = true) }
-        } else {
-            _state.update { it.copy(isWriting = false) }
-            val dirtyId = dirtyOcrCellId
-            val current = _state.value
-            if (dirtyId != null && dirtyId == current.activeCellId && current.autoOcrEnabled) {
-                scheduleAutoOcr(dirtyId)
-            }
-        }
+        updateState { it.copy(isWriting = writing) }
+        if (writing) cancelAutoOcr() else scheduleAutoOcr()
     }
 
     fun onActiveCellStrokesChanged(strokes: List<WbStroke>) {
-        val current = _state.value
-        val activeId = current.activeCellId
-        val activeCell = current.activeCell ?: return
-
-        debounceJob?.cancel()
-        debounceJob = null
+        val cellId = _state.value.activeCell?.id ?: return
+        cancelAutoOcr()
+        cancelOcr(cellId)
 
         if (strokes.isEmpty()) {
-            ocrJob?.cancel()
-            ocrJob = null
-            dirtyOcrCellId = null
-            baseWoxiByCellId.remove(activeId)
-
-            val clearedCell = activeCell.copy(
-                strokes = emptyList(),
-                latex = "",
-                woxiInput = "",
-                woxiOverride = null,
-                modifier = CalcModifier.AUTO,
-                definedSymbols = emptyList(),
-                referencedSymbols = emptyList(),
-                output = "",
-                error = null,
-                status = CalcCellStatus.IDLE,
-                ocrMs = 0L,
-                evalMs = 0L,
-                updatedAt = nowMs(),
-            )
-            val updatedDoc = updateCellInDoc(current.document, clearedCell)
-            _state.update { prev ->
-                prev.copy(
-                    document = updatedDoc,
-                    suggestedActions = emptyList(),
-                    isRecognizing = false,
-                    ocrError = null,
-                )
-            }
-            persistAsync(updatedDoc)
-            return
+            cancelEval(cellId)
+            updateCell(cellId) { CalcCell(id = it.id, order = it.order, updatedAt = nowMs()) }
+            updateState { it.copy(suggestedActions = emptyList(), ocrError = null) }
+        } else {
+            updateCell(cellId) { it.copy(strokes = strokes, needsOcr = true, updatedAt = nowMs()) }
+            updateState { it.copy(ocrError = null) }
         }
-
-        val updatedCell = activeCell.copy(
-            strokes = strokes,
-            updatedAt = nowMs(),
-        )
-        val updatedDoc = updateCellInDoc(current.document, updatedCell)
-        dirtyOcrCellId = activeId
-
-        _state.update { prev ->
-            prev.copy(
-                document = updatedDoc,
-                ocrError = null,
-            )
-        }
-        persistAsync(updatedDoc)
-
-        if (_state.value.autoOcrEnabled && !_state.value.isWriting) {
-            scheduleAutoOcr(activeId)
-        }
+        persistSoon()
+        scheduleAutoOcr()
     }
 
     fun recognizeActiveCellNow() {
-        debounceJob?.cancel()
-        debounceJob = null
-        val cellId = _state.value.activeCellId
-        if (cellId.isNotEmpty()) {
-            launchOcr(cellId)
+        val cell = _state.value.activeCell ?: return
+        if (cell.status == CalcCellStatus.RECOGNIZING) return
+        cancelAutoOcr()
+        manualOcrJob?.cancel()
+        manualOcrJob = scope.launch {
+            recognize(cell.id)
+            scheduleAutoOcr()
         }
     }
 
     fun updateWoxiOverride(cellId: String, rawText: String) {
-        val current = _state.value
-        val cell = current.activePage.cells.firstOrNull { it.id == cellId } ?: return
-        baseWoxiByCellId[cellId] = rawText
+        if (findCell(cellId) == null) return
+        cancelOcr(cellId)
+        cancelEval(cellId)
 
         val symInfo = CalcDependencyGraph.extractSymbols(rawText)
-        val updatedCell = cell.copy(
-            woxiOverride = rawText,
-            definedSymbols = symInfo.definedSymbols,
-            referencedSymbols = symInfo.referencedSymbols,
-            updatedAt = nowMs(),
-        )
-        val updatedDoc = updateCellInDoc(current.document, updatedCell)
-        val suggestions = if (cellId == current.activeCellId) {
-            val knownFns = CalcDependencyGraph.knownFunctionsIn(updatedDoc.activePage.cells, excludeCellId = cellId)
-            LatexToWoxiTranspiler.suggestActions("", rawText, knownFns)
-        } else {
-            current.suggestedActions
-        }
-
-        _state.update { prev ->
-            prev.copy(
-                document = updatedDoc,
-                suggestedActions = suggestions,
-                ocrError = null,
+        updateCell(cellId) { cell ->
+            cell.copy(
+                woxiOverride = rawText,
+                correctedWoxi = rawText,
+                needsOcr = false,
+                modifier = CalcModifier.AUTO,
+                definedSymbols = symInfo.definedSymbols,
+                referencedSymbols = symInfo.referencedSymbols,
+                updatedAt = nowMs(),
             )
         }
-        persistAsync(updatedDoc)
+        updateState { prev ->
+            val next = prev.copy(ocrError = null)
+            if (cellId == prev.activeCellId) next.withSuggestions() else next
+        }
+        persistSoon()
     }
 
     fun triggerAction(action: CalcActionSuggestion) {
-        val current = _state.value
-        val cellId = current.activeCellId
-        val cell = current.activeCell ?: return
-        evaluateCellWithExpression(
-            cellId = cellId,
-            modifier = action.modifier,
-            woxiExpression = action.woxiExpression,
-            clearOverride = true,
-            preserveBase = baseWoxiByCellId[cellId] ?: deriveBaseWoxi(
-                cell,
-                CalcDependencyGraph.knownFunctionsIn(current.activePage.cells, excludeCellId = cellId),
-            ),
-        )
+        val cell = _state.value.activeCell ?: return
+        val shownBase = baseWoxi(cell)
+        runCell(cell.id) { latest ->
+            val base = baseWoxi(latest)
+            val expr = if (base == shownBase) {
+                action.woxiExpression
+            } else {
+                LatexToWoxiTranspiler.applyModifier(base, action.modifier)
+            }
+            latest.withExpression(expr, action.modifier)
+        }
     }
 
     fun applyModifierToCell(cellId: String, modifier: CalcModifier) {
-        val current = _state.value
-        val cell = current.activePage.cells.firstOrNull { it.id == cellId } ?: return
-        val knownFns = CalcDependencyGraph.knownFunctionsIn(current.activePage.cells, excludeCellId = cellId)
-        val baseWoxi = baseWoxiByCellId[cellId] ?: deriveBaseWoxi(cell, knownFns)
-        if (baseWoxi.isBlank()) return
-
-        val expr = if (cell.woxiOverride == null && cell.latex.isNotBlank()) {
-            LatexToWoxiTranspiler.transpile(cell.latex, modifier, knownFns)
-        } else {
-            LatexToWoxiTranspiler.applyModifier(baseWoxi, modifier)
+        runCell(cellId) { cell ->
+            cell.withExpression(LatexToWoxiTranspiler.applyModifier(baseWoxi(cell), modifier), modifier)
         }
-        evaluateCellWithExpression(
-            cellId = cellId,
-            modifier = modifier,
-            woxiExpression = expr,
-            clearOverride = true,
-            preserveBase = baseWoxi,
-        )
     }
 
+    /** Evaluates the active cell as written. Only a handwritten equation gets wrapped, in Solve. */
     fun runActiveCell() {
-        debounceJob?.cancel()
-        debounceJob = null
-        val current = _state.value
-        val cell = current.activeCell ?: return
-
-        val needsOcr = cell.strokes.isNotEmpty() &&
-            (dirtyOcrCellId == cell.id || cell.effectiveWoxiInput.isBlank()) &&
-            isOcrModelReady()
-
-        if (needsOcr) {
-            ocrJob?.cancel()
-            evalJob?.cancel()
-            evalJob = scope.launch {
-                val ok = performOcrSuspend(cell.id)
-                if (!ok) return@launch
-                val refreshed = _state.value
-                val target = refreshed.activePage.cells.firstOrNull { it.id == cell.id } ?: return@launch
-                val primary = refreshed.suggestedActions.firstOrNull()
-                if (primary != null) {
-                    runEvaluationSuspend(
-                        cellId = target.id,
-                        modifier = primary.modifier,
-                        woxiExpression = primary.woxiExpression,
-                        clearOverride = true,
-                    )
-                } else if (target.effectiveWoxiInput.isNotBlank()) {
-                    runEvaluationSuspend(
-                        cellId = target.id,
-                        modifier = target.modifier,
-                        woxiExpression = target.effectiveWoxiInput,
-                        clearOverride = false,
-                    )
-                }
+        val cellId = _state.value.activeCell?.id ?: return
+        runCell(cellId) { cell ->
+            if (!cell.woxiOverride.isNullOrBlank() || cell.modifier != CalcModifier.AUTO) {
+                cell
+            } else {
+                val base = baseWoxi(cell)
+                val expr = LatexToWoxiTranspiler.applyModifier(base, CalcModifier.AUTO)
+                cell.withExpression(expr, if (expr == base.trim()) CalcModifier.AUTO else CalcModifier.SOLVE)
             }
-            return
-        }
-
-        if (cell.woxiOverride != null && cell.woxiOverride!!.isNotBlank()) {
-            evaluateCellWithExpression(
-                cellId = cell.id,
-                modifier = cell.modifier,
-                woxiExpression = cell.woxiOverride!!,
-                clearOverride = false,
-                preserveBase = baseWoxiByCellId[cell.id] ?: cell.woxiOverride!!,
-            )
-            return
-        }
-
-        val primary = current.suggestedActions.firstOrNull()
-        if (primary != null && cell.modifier == CalcModifier.AUTO) {
-            triggerAction(primary)
-        } else if (cell.effectiveWoxiInput.isNotBlank()) {
-            evaluateCellWithExpression(
-                cellId = cell.id,
-                modifier = cell.modifier,
-                woxiExpression = cell.effectiveWoxiInput,
-                clearOverride = false,
-                preserveBase = baseWoxiByCellId[cell.id] ?: cell.effectiveWoxiInput,
-            )
         }
     }
 
     fun runCellDirect(cellId: String) {
-        val current = _state.value
-        val cell = current.activePage.cells.firstOrNull { it.id == cellId } ?: return
-        val expr = cell.effectiveWoxiInput.trim()
-        if (expr.isEmpty()) return
-        evaluateCellWithExpression(
-            cellId = cellId,
-            modifier = cell.modifier,
-            woxiExpression = expr,
-            clearOverride = false,
-            preserveBase = baseWoxiByCellId[cellId] ?: expr,
-        )
+        val cell = findCell(cellId) ?: return
+        if (cell.effectiveWoxiInput.isBlank()) return
+        runCell(cellId) { it }
     }
 
-    private fun scheduleAutoOcr(cellId: String) {
-        debounceJob?.cancel()
-        val delayMs = _state.value.autoOcrDelayMs
+    /** The current document if it still has to be saved. For saving synchronously when [scope] has ended. */
+    fun unsavedDocument(): CalcDocument? = _state.value.document.takeIf {
+        it !== lastSavedDocument && it.notebookId.isNotBlank() && it.sectionId.isNotBlank()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // OCR
+    // ---------------------------------------------------------------------------------------
+
+    /** Recognizes every cell with new strokes once the pen has been up for [delayMs]. */
+    private fun scheduleAutoOcr(delayMs: Long = _state.value.autoOcrDelayMs) {
+        cancelAutoOcr()
+        val current = _state.value
+        if (!current.autoOcrEnabled || current.isWriting) return
+        val cellIds = current.activePage.cells.filter { it.needsOcr }.map { it.id }
+            .sortedByDescending { it == current.activeCellId }
+        if (cellIds.isEmpty()) return
         debounceJob = scope.launch {
             delay(delayMs)
-            if (_state.value.isWriting) return@launch
-            if (_state.value.activeCellId != cellId) return@launch
-            performOcrSuspend(cellId)
-        }
-    }
-
-    private fun launchOcr(cellId: String) {
-        ocrJob?.cancel()
-        ocrJob = scope.launch {
-            performOcrSuspend(cellId)
-        }
-    }
-
-    private suspend fun performOcrSuspend(cellId: String): Boolean {
-        val snapshot = _state.value
-        val cell = snapshot.activePage.cells.firstOrNull { it.id == cellId } ?: return false
-        if (cell.strokes.isEmpty()) return false
-
-        if (!isOcrModelReady()) {
-            _state.update {
-                it.copy(
-                    isRecognizing = false,
-                    ocrError = "Download Pix2Text model to recognize handwriting",
-                )
+            for (cellId in cellIds) {
+                val cell = findCell(cellId) ?: continue
+                if (cell.needsOcr && cell.status != CalcCellStatus.RECOGNIZING) recognize(cellId)
             }
+        }
+    }
+
+    private fun recognizeLeftCells() {
+        // OCR that is already running continues, and picks up the other cells afterwards.
+        if (ocrJobs.isEmpty() && isOcrModelReady()) scheduleAutoOcr(delayMs = 0L)
+    }
+
+    private suspend fun recognize(cellId: String): Boolean {
+        val strokes = findCell(cellId)?.strokes.orEmpty()
+        if (strokes.isEmpty()) return false
+        if (!isOcrModelReady()) {
+            updateState { it.copy(ocrError = "Download Pix2Text model to recognize handwriting") }
             return false
         }
-
-        val strokesSnapshot = cell.strokes
-        val recognizingCell = cell.copy(status = CalcCellStatus.RECOGNIZING, error = null)
-        _state.update { prev ->
-            prev.copy(
-                document = updateCellInDoc(prev.document, recognizingCell),
-                isRecognizing = true,
-                ocrError = null,
-            )
-        }
-
         return try {
-            val pngBytes = strokeRenderer(strokesSnapshot)
-            val ocrResult = ocrBackend.recognize(pngBytes)
-
-            val latest = _state.value
-            val latestCell = latest.activePage.cells.firstOrNull { it.id == cellId } ?: return false
-            val knownFns = CalcDependencyGraph.knownFunctionsIn(latest.activePage.cells, excludeCellId = cellId)
-            val analysis = LatexToWoxiTranspiler.analyze(ocrResult.latex, CalcModifier.AUTO, knownFns)
-            baseWoxiByCellId[cellId] = analysis.baseWoxi
-
-            val recognizedCell = latestCell.copy(
-                latex = ocrResult.latex,
-                woxiInput = analysis.baseWoxi,
-                woxiOverride = null,
-                modifier = CalcModifier.AUTO,
-                definedSymbols = analysis.definedSymbols,
-                referencedSymbols = analysis.referencedSymbols,
-                status = CalcCellStatus.IDLE,
-                error = null,
-                ocrMs = ocrResult.elapsedMs,
-                updatedAt = nowMs(),
-            )
-            val updatedDoc = updateCellInDoc(latest.document, recognizedCell)
-            if (dirtyOcrCellId == cellId) {
-                dirtyOcrCellId = null
+            coroutineScope {
+                val job = coroutineContext.job
+                ocrJobs.put(cellId, job)?.cancel()
+                updateCell(cellId) { it.copy(status = CalcCellStatus.RECOGNIZING, error = null) }
+                updateState { it.copy(ocrError = null) }
+                try {
+                    val ocrResult = ocrBackend.recognize(strokes)
+                    val cells = _state.value.activePage.cells
+                    val analysis = withContext(computeDispatcher) {
+                        val knownFns = CalcDependencyGraph.knownFunctionsIn(cells, excludeCellId = cellId)
+                        LatexToWoxiTranspiler.analyze(ocrResult.latex, CalcModifier.AUTO, knownFns)
+                    }
+                    ensureActive()
+                    updateCell(cellId) { cell ->
+                        cell.copy(
+                            latex = ocrResult.latex,
+                            woxiInput = analysis.baseWoxi,
+                            woxiOverride = null,
+                            correctedWoxi = null,
+                            needsOcr = false,
+                            modifier = CalcModifier.AUTO,
+                            definedSymbols = analysis.definedSymbols,
+                            referencedSymbols = analysis.referencedSymbols,
+                            status = CalcCellStatus.IDLE,
+                            error = null,
+                            ocrMs = ocrResult.elapsedMs,
+                            updatedAt = nowMs(),
+                        )
+                    }
+                    updateState { if (it.activeCellId == cellId) it.withSuggestions() else it }
+                    persistSoon()
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = e.message ?: e::class.java.simpleName
+                    updateCell(cellId) { it.copy(status = CalcCellStatus.ERROR, error = "OCR: $msg") }
+                    updateState { it.copy(ocrError = msg) }
+                    false
+                } finally {
+                    if (ocrJobs.remove(cellId, job)) clearStatus(cellId, CalcCellStatus.RECOGNIZING)
+                }
             }
-
-            _state.update { prev ->
-                prev.copy(
-                    document = updatedDoc,
-                    suggestedActions = if (prev.activeCellId == cellId) analysis.suggestedActions else prev.suggestedActions,
-                    isRecognizing = false,
-                    ocrError = null,
-                )
-            }
-            persistAsync(updatedDoc)
-            true
         } catch (e: CancellationException) {
-            _state.update { prev ->
-                val cur = prev.activePage.cells.firstOrNull { it.id == cellId }
-                val reverted = if (cur != null && cur.status == CalcCellStatus.RECOGNIZING) {
-                    updateCellInDoc(prev.document, cur.copy(status = CalcCellStatus.IDLE))
-                } else {
-                    prev.document
-                }
-                prev.copy(document = reverted, isRecognizing = false)
-            }
-            throw e
-        } catch (e: Exception) {
-            val msg = e.message ?: e::class.java.simpleName
-            _state.update { prev ->
-                val cur = prev.activePage.cells.firstOrNull { it.id == cellId }
-                val errored = if (cur != null) {
-                    updateCellInDoc(prev.document, cur.copy(status = CalcCellStatus.ERROR, error = "OCR: $msg"))
-                } else {
-                    prev.document
-                }
-                prev.copy(
-                    document = errored,
-                    isRecognizing = false,
-                    ocrError = msg,
-                )
-            }
+            // Newer input replaced this OCR. Rethrow only if the caller itself was cancelled.
+            currentCoroutineContext().ensureActive()
             false
         }
     }
 
-    private fun evaluateCellWithExpression(
-        cellId: String,
-        modifier: CalcModifier,
-        woxiExpression: String,
-        clearOverride: Boolean,
-        preserveBase: String,
-    ) {
-        if (preserveBase.isNotBlank()) {
-            baseWoxiByCellId[cellId] = preserveBase
-        }
-        evalJob?.cancel()
-        evalJob = scope.launch {
-            runEvaluationSuspend(cellId, modifier, woxiExpression, clearOverride)
-        }
+    private fun cancelAutoOcr() {
+        debounceJob?.cancel()
+        debounceJob = null
     }
 
-    private suspend fun runEvaluationSuspend(
-        cellId: String,
-        modifier: CalcModifier,
-        woxiExpression: String,
-        clearOverride: Boolean,
-    ) {
-        val current = _state.value
-        val cell = current.activePage.cells.firstOrNull { it.id == cellId } ?: return
-        val preparingCell = cell.copy(
-            modifier = modifier,
-            woxiInput = if (clearOverride) woxiExpression else cell.woxiInput,
-            woxiOverride = if (clearOverride) null else woxiExpression,
-            status = CalcCellStatus.EVALUATING,
-            error = null,
-            updatedAt = nowMs(),
-        )
-        val preparingDoc = updateCellInDoc(current.document, preparingCell)
-        _state.update { prev ->
-            prev.copy(
-                document = preparingDoc,
-                isEvaluating = true,
-            )
-        }
+    private fun cancelOcr(cellId: String) {
+        val job = ocrJobs.remove(cellId) ?: return
+        job.cancel()
+        clearStatus(cellId, CalcCellStatus.RECOGNIZING)
+    }
 
+    // ---------------------------------------------------------------------------------------
+    // Evaluation
+    // ---------------------------------------------------------------------------------------
+
+    /** Recognizes the cell first if needed, applies [prepare] to the latest cell and evaluates it. */
+    private fun runCell(cellId: String, prepare: (CalcCell) -> CalcCell) {
+        val cell = findCell(cellId) ?: return
+        val needsOcr = cell.strokes.isNotEmpty() &&
+            (cell.needsOcr || cell.status == CalcCellStatus.RECOGNIZING || cell.effectiveWoxiInput.isBlank()) &&
+            isOcrModelReady()
+        cancelAutoOcr()
+        launchEval(cellId) {
+            if (needsOcr) {
+                val recognized = recognize(cellId)
+                scheduleAutoOcr()
+                if (!recognized) return@launchEval
+            }
+            val prepared = findCell(cellId)?.let(prepare) ?: return@launchEval
+            if (prepared.effectiveWoxiInput.isBlank()) return@launchEval
+            cancelOcr(cellId)
+            updateCell(cellId) {
+                prepared.copy(status = CalcCellStatus.EVALUATING, error = null, updatedAt = nowMs())
+            }
+            evaluate(setOf(cellId))
+        }
+        // Cells other than this one may still wait for recognition.
+        if (!needsOcr) scheduleAutoOcr()
+    }
+
+    private fun launchEval(cellId: String, block: suspend () -> Unit) {
+        cancelEval(cellId)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                block()
+            } finally {
+                if (evalJobs.remove(cellId, currentCoroutineContext().job)) {
+                    clearStatus(cellId, CalcCellStatus.EVALUATING)
+                }
+            }
+        }
+        evalJobs[cellId] = job
+        job.start()
+    }
+
+    /** Evaluations run one after another, so each one sees the results of those before it. */
+    private suspend fun evaluate(cellIds: Set<String>) {
+        pendingEvals++
         try {
-            val evaluatedPage = sessionEngine.evaluateFromCell(preparingDoc.activePage, cellId)
-            val stampedPage = evaluatedPage.copy(
-                cells = evaluatedPage.cells.map { c ->
-                    if (c.id == cellId) c.copy(updatedAt = nowMs()) else c
-                },
-            )
-            val updatedDoc = replaceActivePage(_state.value.document, stampedPage)
-            val activeCell = stampedPage.cells.firstOrNull { it.id == _state.value.activeCellId }
-            val nextSuggestions = if (activeCell != null) {
-                computeSuggestions(stampedPage.cells, activeCell)
-            } else {
-                emptyList()
+            updateState { it }
+            evalMutex.withLock {
+                val snapshot = _state.value.activePage
+                val evaluated = withContext(computeDispatcher) {
+                    sessionEngine.evaluateFromCells(snapshot, cellIds)
+                }
+                mergeResults(snapshot, evaluated)
             }
-            _state.update { prev ->
-                prev.copy(
-                    document = updatedDoc,
-                    suggestedActions = nextSuggestions,
-                    isEvaluating = false,
-                )
-            }
-            persistAsync(updatedDoc)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val msg = e.message ?: e::class.java.simpleName
-            _state.update { prev ->
-                val cur = prev.activePage.cells.firstOrNull { it.id == cellId }
-                val erroredDoc = if (cur != null) {
-                    updateCellInDoc(
-                        prev.document,
-                        cur.copy(status = CalcCellStatus.ERROR, error = msg, updatedAt = nowMs()),
-                    )
-                } else {
-                    prev.document
-                }
-                prev.copy(
-                    document = erroredDoc,
-                    isEvaluating = false,
+            for (cellId in cellIds) {
+                updateCell(cellId) { it.copy(status = CalcCellStatus.ERROR, error = msg, updatedAt = nowMs()) }
+            }
+        } finally {
+            pendingEvals--
+            updateState { it.withSuggestions() }
+        }
+        persistSoon()
+    }
+
+    private fun mergeResults(snapshot: CalcPage, evaluated: CalcPage) {
+        val before = snapshot.cells.associateBy { it.id }
+        for (result in evaluated.cells) {
+            val old = before.getValue(result.id)
+            val isUnchanged = result.output == old.output && result.error == old.error &&
+                result.status == old.status && result.evalMs == old.evalMs
+            if (isUnchanged) continue
+            updateCell(result.id) { latest ->
+                if (latest.effectiveWoxiInput != old.effectiveWoxiInput) return@updateCell latest
+                latest.copy(
+                    output = result.output,
+                    error = result.error,
+                    status = if (latest.status == CalcCellStatus.RECOGNIZING) latest.status else result.status,
+                    evalMs = result.evalMs,
+                    updatedAt = nowMs(),
                 )
             }
         }
     }
 
-    private fun computeSuggestions(
-        cells: List<CalcCell>,
-        target: CalcCell,
-    ): List<CalcActionSuggestion> {
-        val knownFns = CalcDependencyGraph.knownFunctionsIn(cells, excludeCellId = target.id)
-        val base = baseWoxiByCellId[target.id] ?: deriveBaseWoxi(target, knownFns)
-        if (base.isBlank() && target.latex.isBlank()) return emptyList()
-        return LatexToWoxiTranspiler.suggestActions(target.latex, base, knownFns)
+    private fun cancelEval(cellId: String) {
+        val job = evalJobs.remove(cellId) ?: return
+        job.cancel()
+        clearStatus(cellId, CalcCellStatus.EVALUATING)
     }
 
-    private fun deriveBaseWoxi(cell: CalcCell, knownFunctions: Set<String>): String {
-        val override = cell.woxiOverride
-        if (override != null) return override
-        if (cell.latex.isNotBlank()) {
-            return LatexToWoxiTranspiler.analyze(cell.latex, CalcModifier.AUTO, knownFunctions).baseWoxi
+    private fun CalcCell.withExpression(expr: String, modifier: CalcModifier): CalcCell {
+        if (expr.isBlank()) return this
+        val symInfo = CalcDependencyGraph.extractSymbols(expr)
+        return copy(
+            woxiInput = expr,
+            woxiOverride = null,
+            modifier = modifier,
+            definedSymbols = symInfo.definedSymbols,
+            referencedSymbols = symInfo.referencedSymbols,
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // State
+    // ---------------------------------------------------------------------------------------
+
+    private fun updateState(transform: (WoxiCalcUiState) -> WoxiCalcUiState) {
+        _state.update { prev ->
+            val next = transform(prev)
+            next.copy(
+                isRecognizing = next.activePage.cells.any { it.status == CalcCellStatus.RECOGNIZING },
+                isEvaluating = pendingEvals > 0,
+            )
         }
-        return cell.woxiInput
+    }
+
+    private fun findCell(cellId: String): CalcCell? =
+        _state.value.activePage.cells.firstOrNull { it.id == cellId }
+
+    private fun updateCell(cellId: String, transform: (CalcCell) -> CalcCell) {
+        updateState { prev ->
+            val cells = prev.activePage.cells.map { if (it.id == cellId) transform(it) else it }
+            prev.copy(document = replaceActiveCells(prev.document, cells))
+        }
+    }
+
+    private fun clearStatus(cellId: String, status: CalcCellStatus) {
+        if (findCell(cellId)?.status == status) {
+            updateCell(cellId) { it.copy(status = CalcCellStatus.IDLE) }
+        }
+    }
+
+    private fun WoxiCalcUiState.withSuggestions(): WoxiCalcUiState {
+        val cell = activeCell
+        val base = if (cell == null) "" else baseWoxi(cell, activePage.cells)
+        return copy(
+            suggestedActions = if (cell == null || base.isBlank()) {
+                emptyList()
+            } else {
+                val knownFns = CalcDependencyGraph.knownFunctionsIn(activePage.cells, excludeCellId = cell.id)
+                LatexToWoxiTranspiler.suggestActions(cell.latex, base, knownFns)
+            },
+        )
+    }
+
+    /** The expression that modifiers apply to: what the user typed, or else the recognized formula. */
+    private fun baseWoxi(cell: CalcCell, cells: List<CalcCell> = _state.value.activePage.cells): String {
+        val typed = cell.correctedWoxi ?: cell.woxiOverride
+        if (typed != null) return typed
+        if (cell.latex.isBlank()) return cell.woxiInput
+        val knownFns = CalcDependencyGraph.knownFunctionsIn(cells, excludeCellId = cell.id)
+        return LatexToWoxiTranspiler.analyze(cell.latex, CalcModifier.AUTO, knownFns).baseWoxi
     }
 
     private fun ensureNonEmptyActivePage(doc: CalcDocument): CalcDocument {
@@ -667,32 +560,51 @@ class WoxiCalcController(
         return doc.copy(activePageIndex = activeIdx, pages = fixedPages)
     }
 
-    private fun updateCellInDoc(doc: CalcDocument, updatedCell: CalcCell): CalcDocument {
-        val page = doc.activePage
-        val updatedCells = page.cells.map { if (it.id == updatedCell.id) updatedCell else it }
-        return replaceActivePage(doc, page.copy(cells = updatedCells))
-    }
-
-    private fun replaceActivePage(doc: CalcDocument, updatedPage: CalcPage): CalcDocument {
+    private fun replaceActiveCells(doc: CalcDocument, cells: List<CalcCell>): CalcDocument {
         val updatedPages = doc.pages.toMutableList()
-        updatedPages[doc.activePageIndex] = updatedPage
+        updatedPages[doc.activePageIndex] = doc.activePage.copy(cells = cells)
         return doc.copy(pages = updatedPages, updatedAt = nowMs())
     }
 
-    private fun persistAsync(doc: CalcDocument) {
-        if (doc.notebookId.isBlank() || doc.sectionId.isBlank()) return
-        scope.launch {
-            onPersist(doc)
+    // ---------------------------------------------------------------------------------------
+    // Saving
+    // ---------------------------------------------------------------------------------------
+
+    /** Saves the latest document at most once per [SAVE_INTERVAL_MS], because a save writes all strokes. */
+    private fun persistSoon() {
+        if (persistJob != null) return
+        persistJob = scope.launch {
+            delay(SAVE_INTERVAL_MS)
+            persistJob = null
+            saveNow()
         }
     }
 
+    private fun flushSave() {
+        if (persistJob == null) return
+        persistJob?.cancel()
+        persistJob = null
+        val doc = unsavedDocument() ?: return
+        scope.launch { onPersist(doc) }
+    }
+
+    private suspend fun saveNow() {
+        val doc = unsavedDocument() ?: return
+        val previous = lastSavedDocument
+        onPersist(doc)
+        // Another document may have been loaded meanwhile.
+        if (lastSavedDocument === previous) lastSavedDocument = doc
+    }
+
     private fun cancelAsyncWork() {
-        debounceJob?.cancel()
-        debounceJob = null
-        ocrJob?.cancel()
-        ocrJob = null
-        evalJob?.cancel()
-        evalJob = null
-        dirtyOcrCellId = null
+        cancelAutoOcr()
+        manualOcrJob?.cancel()
+        manualOcrJob = null
+        ocrJobs.keys.toList().forEach(::cancelOcr)
+        evalJobs.keys.toList().forEach(::cancelEval)
+    }
+
+    private companion object {
+        const val SAVE_INTERVAL_MS = 500L
     }
 }

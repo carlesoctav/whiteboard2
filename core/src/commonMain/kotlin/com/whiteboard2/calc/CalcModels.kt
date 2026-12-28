@@ -88,6 +88,10 @@ data class CalcCell(
     val ocrMs: Long = 0L,
     val evalMs: Long = 0L,
     val updatedAt: Long = 0L,
+    /** Text the user typed, without the modifier. Null when the formula comes from [latex]. */
+    val correctedWoxi: String? = null,
+    /** The strokes changed after [latex] was recognized. */
+    val needsOcr: Boolean = false,
 ) {
     val effectiveWoxiInput: String
         get() = woxiOverride ?: woxiInput

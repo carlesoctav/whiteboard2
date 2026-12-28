@@ -77,5 +77,6 @@ dependencies {
   implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
   testImplementation(libs.junit)
+  testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.onnxruntime.jvm)
 }

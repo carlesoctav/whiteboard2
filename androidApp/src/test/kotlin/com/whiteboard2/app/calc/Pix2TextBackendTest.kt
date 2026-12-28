@@ -44,7 +44,7 @@ class Pix2TextBackendTest {
     }
 
     @Test
-    fun strokeRendererProducesAntiAliasedPngAndSkipsEraser() {
+    fun strokeRendererProducesAntiAliasedImageAndSkipsEraser() {
         val penPts = listOf(
             WbPoint(10f, 10f),
             WbPoint(90f, 10f),
@@ -60,9 +60,7 @@ class Pix2TextBackendTest {
                 points = listOf(WbPoint(0f, 0f), WbPoint(500f, 500f)),
             ),
         )
-        val png = StrokeBitmapRenderer.renderToPng(strokes)
-        assertTrue(png.size > 100)
-        val decoded = PngCodec.decodePng(png)
+        val decoded = StrokeBitmapRenderer.renderToRgb(strokes)
         assertTrue(decoded.width in 64..384)
         assertTrue(decoded.height in 64..384)
         // Top-left corner in padding must be pure white (255), and stroke pixels must be dark (< 50).
@@ -91,17 +89,17 @@ class Pix2TextBackendTest {
         val manager = ensureModelsCached()
         Pix2TextOcrBackend(manager, intraOpNumThreads = 2).use { backend ->
             // 1. Rendered handwritten strokes: "2 + 3"
-            val resAdd = backend.recognizeStrokes(buildTwoPlusThreeStrokes())
+            val resAdd = backend.recognize(buildTwoPlusThreeStrokes())
             println("Pix2Text rendered '2+3' -> '${resAdd.latex}' in ${resAdd.elapsedMs}ms")
             assertEquals("2+3", resAdd.latex.replace(" ", ""))
 
             // 2. Rendered handwritten strokes: "\frac{3}{2}"
-            val resFrac = backend.recognizeStrokes(buildFracThreeHalvesStrokes())
+            val resFrac = backend.recognize(buildFracThreeHalvesStrokes())
             println("Pix2Text rendered '\\frac{3}{2}' -> '${resFrac.latex}' in ${resFrac.elapsedMs}ms")
             assertEquals("""\frac{3}{2}""", resFrac.latex.replace(" ", ""))
 
             // 3. Rendered handwritten strokes: "a = 5"
-            val resAssign = backend.recognizeStrokes(buildFiveMinusThreeStrokes())
+            val resAssign = backend.recognize(buildFiveMinusThreeStrokes())
             println("Pix2Text rendered '5-3' -> '${resAssign.latex}' in ${resAssign.elapsedMs}ms")
             assertEquals("5-3", resAssign.latex.replace(" ", ""))
         }
