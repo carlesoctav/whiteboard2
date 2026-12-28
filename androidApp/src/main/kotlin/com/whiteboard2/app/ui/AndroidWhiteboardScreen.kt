@@ -56,6 +56,7 @@ import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
 import com.whiteboard2.app.toInk
 import com.whiteboard2.app.toWb
 import com.whiteboard2.app.ui.calc.WoxiCalcOverlay
+import com.whiteboard2.app.ui.calc.ignoringPenState
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
 import com.whiteboard2.app.ui.export.PageSelectionModal
 import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
@@ -99,8 +100,6 @@ fun AndroidWhiteboardScreen(
     val notebookLmIsTesting by viewModel.notebookLmIsTesting.collectAsStateWithLifecycle()
     val discoveredHosts by viewModel.discoveredHosts.collectAsStateWithLifecycle()
     val docLoadEvent by viewModel.documentLoadEvent.collectAsStateWithLifecycle()
-    val calcUiState by viewModel.calcUiState.collectAsStateWithLifecycle()
-    val pix2TextModelState by viewModel.pix2TextModelState.collectAsStateWithLifecycle()
     val extendedColors = LocalWhiteboardColors.current
 
     val penConfigStore = remember(context) { PenConfigStore(context) }
@@ -364,6 +363,13 @@ fun AndroidWhiteboardScreen(
         val canvas = canvasViewRef ?: return@LaunchedEffect
         canvas.penBindings = penBindings
         canvas.captureButtonLearnMode = learningTarget != null
+    }
+
+    // Calc covers the whole canvas: stop drawing it, but keep it attached for saving and sync.
+    // DisposableEffect runs before the next draw, so closing Calc never shows an empty frame.
+    DisposableEffect(canvasViewRef, showWoxiCalc) {
+        canvasViewRef?.setCoveredByOverlay(showWoxiCalc)
+        onDispose {}
     }
 
     val currentUiState by rememberUpdatedState(uiState)
@@ -1038,27 +1044,11 @@ fun AndroidWhiteboardScreen(
 
         // Swipe-Up 2-Part Scientific / Woxi Calc Sheet Overlay
         if (showWoxiCalc) {
-            WoxiCalcOverlay(
-                uiState = calcUiState,
-                modelState = pix2TextModelState,
+            WoxiCalcHost(
+                viewModel = viewModel,
                 isDark = uiState.isDark,
                 penOnlyMode = penOnlyMode,
                 penBindings = penBindings,
-                onDownloadModel = viewModel::downloadPix2TextModel,
-                onToggleAutoOcr = viewModel.calcController::setAutoOcrEnabled,
-                onCycleAutoOcrDelay = viewModel.calcController::cycleAutoOcrDelay,
-                onRunActiveCell = viewModel.calcController::runActiveCell,
-                onRecognizeNow = viewModel.calcController::recognizeActiveCellNow,
-                onAddCell = viewModel.calcController::addCell,
-                onSelectCell = viewModel.calcController::selectCell,
-                onDeleteCell = viewModel.calcController::deleteCell,
-                onUpdateWoxiOverride = viewModel.calcController::updateWoxiOverride,
-                onRunCellDirect = viewModel.calcController::runCellDirect,
-                onApplyModifierToCell = viewModel.calcController::applyModifierToCell,
-                onTriggerAction = viewModel.calcController::triggerAction,
-                onWritingStateChanged = viewModel.calcController::onWritingStateChanged,
-                onStrokesChanged = viewModel.calcController::onActiveCellStrokesChanged,
-                onCopyOutput = viewModel::copyTextToClipboard,
                 onSwitchToPdf = {
                     showWoxiCalc = false
                     showPdfReader = true
@@ -1107,6 +1097,47 @@ fun AndroidWhiteboardScreen(
                 .padding(bottom = 16.dp),
         )
     }
+}
+
+/** Collects Calc state in its own scope, so Calc updates never recompose [AndroidWhiteboardScreen]. */
+@Composable
+private fun WoxiCalcHost(
+    viewModel: AndroidWhiteboardViewModel,
+    isDark: Boolean,
+    penOnlyMode: Boolean,
+    penBindings: PenButtonBindings,
+    onSwitchToPdf: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val calc = viewModel.calcController
+    val calcUiState by remember(viewModel) { viewModel.calcUiState.ignoringPenState() }
+        .collectAsStateWithLifecycle(initialValue = viewModel.calcUiState.value)
+    val pix2TextModelState by viewModel.pix2TextModelState.collectAsStateWithLifecycle()
+
+    WoxiCalcOverlay(
+        uiState = calcUiState,
+        modelState = pix2TextModelState,
+        isDark = isDark,
+        penOnlyMode = penOnlyMode,
+        penBindings = penBindings,
+        onDownloadModel = viewModel::downloadPix2TextModel,
+        onToggleAutoOcr = calc::setAutoOcrEnabled,
+        onCycleAutoOcrDelay = calc::cycleAutoOcrDelay,
+        onRunActiveCell = calc::runActiveCell,
+        onRecognizeNow = calc::recognizeActiveCellNow,
+        onAddCell = calc::addCell,
+        onSelectCell = calc::selectCell,
+        onDeleteCell = calc::deleteCell,
+        onUpdateWoxiOverride = calc::updateWoxiOverride,
+        onRunCellDirect = calc::runCellDirect,
+        onApplyModifierToCell = calc::applyModifierToCell,
+        onTriggerAction = calc::triggerAction,
+        onWritingStateChanged = calc::onWritingStateChanged,
+        onStrokesChanged = calc::onActiveCellStrokesChanged,
+        onCopyOutput = viewModel::copyTextToClipboard,
+        onSwitchToPdf = onSwitchToPdf,
+        onClose = onClose,
+    )
 }
 
 private fun isSystemReservedKey(keyCode: Int): Boolean = when (keyCode) {

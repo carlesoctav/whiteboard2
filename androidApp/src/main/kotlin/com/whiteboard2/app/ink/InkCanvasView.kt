@@ -721,6 +721,8 @@ class InkCanvasView @JvmOverloads constructor(
     private val wetInkGate = WetInkHandoffGate()
     private val resizeWetInkRunnable = Runnable { resizeWetInkWhenIdle() }
     private val recoverStuckHandoffRunnable = Runnable { recoverStuckHandoff() }
+    private val hideWhenIdleRunnable = Runnable { hideWhenIdle() }
+    private var coveredByOverlay: Boolean = false
     private val remoteActiveStrokes: LinkedHashMap<String, RemoteActiveStroke> = LinkedHashMap()
     private var inFlightShape: InFlightShape? = null
 
@@ -857,6 +859,7 @@ class InkCanvasView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         removeCallbacks(resizeWetInkRunnable)
+        removeCallbacks(hideWhenIdleRunnable)
         removeCallbacks(recoverStuckHandoffRunnable)
         stylusHovering = false
         lastStylusButtonState = 0
@@ -929,6 +932,32 @@ class InkCanvasView @JvmOverloads constructor(
     private fun resizeWetInkWhenIdle() {
         val delayMs = wetSurfaceChangeDelayMs()
         if (delayMs == 0L) requestLayout() else postDelayed(resizeWetInkRunnable, delayMs)
+    }
+
+    /**
+     * Stop drawing and release the full-screen ink surface while an opaque overlay covers this view.
+     * The view stays attached and laid out, so document export, saving and remote edits keep working.
+     */
+    fun setCoveredByOverlay(covered: Boolean) {
+        if (coveredByOverlay == covered) return
+        coveredByOverlay = covered
+        removeCallbacks(hideWhenIdleRunnable)
+        if (covered) {
+            hideWhenIdle()
+        } else {
+            if (inProgressStrokesView.parent == null) addView(inProgressStrokesView)
+            visibility = VISIBLE
+        }
+    }
+
+    private fun hideWhenIdle() {
+        val delayMs = wetSurfaceChangeDelayMs()
+        if (delayMs == 0L) {
+            visibility = INVISIBLE
+            removeView(inProgressStrokesView)
+        } else {
+            postDelayed(hideWhenIdleRunnable, delayMs)
+        }
     }
 
     private fun wetSurfaceChangeDelayMs(): Long = wetInkGate.surfaceChangeDelayMs(

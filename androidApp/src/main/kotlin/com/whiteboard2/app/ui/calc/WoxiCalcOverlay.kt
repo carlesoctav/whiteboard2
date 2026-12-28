@@ -97,6 +97,9 @@ import com.whiteboard2.calc.CalcCellStatus
 import com.whiteboard2.calc.CalcModifier
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 private val QUICK_CARD_MODIFIERS = listOf(
     CalcModifier.AUTO,
@@ -117,6 +120,10 @@ private const val PAD_SECTION_WINDOW_FRACTION = 0.49f
  */
 internal fun calcPadSectionHeightPx(windowHeightPx: Int): Int =
     (windowHeightPx * PAD_SECTION_WINDOW_FRACTION).roundToInt()
+
+/** The overlay never shows [WoxiCalcUiState.isWriting], so pen-down and pen-up must not recompose it. */
+internal fun Flow<WoxiCalcUiState>.ignoringPenState(): Flow<WoxiCalcUiState> =
+    map { it.copy(isWriting = false) }.distinctUntilChanged()
 
 @Composable
 fun WoxiCalcOverlay(
