@@ -63,11 +63,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -94,6 +96,7 @@ import com.whiteboard2.calc.CalcCell
 import com.whiteboard2.calc.CalcCellStatus
 import com.whiteboard2.calc.CalcModifier
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
+import kotlin.math.roundToInt
 
 private val QUICK_CARD_MODIFIERS = listOf(
     CalcModifier.AUTO,
@@ -105,6 +108,15 @@ private val QUICK_CARD_MODIFIERS = listOf(
     CalcModifier.DET,
     CalcModifier.EIGENVALUES,
 )
+
+private const val PAD_SECTION_WINDOW_FRACTION = 0.49f
+
+/**
+ * Height of the writing pad row. It depends on the window only, never on banners, previews, cells
+ * or keyboard insets: resizing the ink surface while writing can lose strokes.
+ */
+internal fun calcPadSectionHeightPx(windowHeightPx: Int): Int =
+    (windowHeightPx * PAD_SECTION_WINDOW_FRACTION).roundToInt()
 
 @Composable
 fun WoxiCalcOverlay(
@@ -134,6 +146,9 @@ fun WoxiCalcOverlay(
     val extendedColors = LocalWhiteboardColors.current
     val density = LocalDensity.current
     val dismissThresholdPx = with(density) { 72.dp.toPx() }
+    val padSectionHeight = with(density) {
+        calcPadSectionHeightPx(LocalWindowInfo.current.containerSize.height).toDp()
+    }
     val listState = rememberLazyListState()
 
     var padCanvasRef by remember { mutableStateOf<InkCanvasView?>(null) }
@@ -226,12 +241,12 @@ fun WoxiCalcOverlay(
 
             HorizontalDivider(color = extendedColors.borderDivider)
 
-            // Part 1 (Top ~47%): Calculation History & Output Cells
+            // Part 1 (Top): Calculation History & Output Cells, absorbing every height change
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.47f)
+                    .weight(1f)
                     .background(MaterialTheme.colorScheme.surfaceContainerLow),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -262,11 +277,11 @@ fun WoxiCalcOverlay(
 
             HorizontalDivider(color = extendedColors.borderDivider)
 
-            // Part 2 (Bottom ~53%): androidx.ink Drawing Section (left) + Context-Aware Woxi Triggers (right)
+            // Part 2 (Bottom, fixed height): androidx.ink Drawing Section (left) + Context-Aware Woxi Triggers (right)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.53f),
+                    .height(padSectionHeight),
             ) {
                 // Left/Main Writing Area: Mini tool strip + real InkCanvasView
                 Column(
@@ -1019,6 +1034,8 @@ private fun ActiveCellPreviewStrip(
                 text = "Recognizing handwriting…",
                 style = MaterialTheme.typography.bodySmall,
                 color = extendedColors.infoText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
         } else if (ocrError != null) {
@@ -1061,30 +1078,32 @@ private fun ActiveCellPreviewStrip(
             )
         }
 
-        if (activeCell != null && activeCell.strokes.isNotEmpty() && !isRecognizing) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.clickable(onClick = onRecognizeNow),
+        // Always laid out, so the strip keeps one height through the OCR cycle.
+        val canRecognize = activeCell != null && activeCell.strokes.isNotEmpty() && !isRecognizing
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .alpha(if (canRecognize) 1f else 0f)
+                .clickable(enabled = canRecognize, onClick = onRecognizeNow),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Visibility,
-                        contentDescription = "Recognize Now",
-                        modifier = Modifier.size(13.dp),
-                        tint = extendedColors.infoText,
-                    )
-                    Text(
-                        text = "OCR",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = extendedColors.infoText,
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.Visibility,
+                    contentDescription = "Recognize Now",
+                    modifier = Modifier.size(13.dp),
+                    tint = extendedColors.infoText,
+                )
+                Text(
+                    text = "OCR",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = extendedColors.infoText,
+                )
             }
         }
     }

@@ -14,6 +14,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.os.Build
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
@@ -30,6 +31,7 @@ import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import androidx.input.motionprediction.MotionEventPredictor
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -716,6 +718,9 @@ class InkCanvasView @JvmOverloads constructor(
     private var gestureTool: InkTool = InkTool.PEN
     private var activeInProgressStrokeId: InProgressStrokeId? = null
     private val pendingWetStrokes: MutableMap<InProgressStrokeId, PendingWetStroke> = mutableMapOf()
+    private val wetInkGate = WetInkHandoffGate()
+    private val resizeWetInkRunnable = Runnable { resizeWetInkWhenIdle() }
+    private val recoverStuckHandoffRunnable = Runnable { recoverStuckHandoff() }
     private val remoteActiveStrokes: LinkedHashMap<String, RemoteActiveStroke> = LinkedHashMap()
     private var inFlightShape: InFlightShape? = null
 
@@ -768,6 +773,7 @@ class InkCanvasView @JvmOverloads constructor(
     private val finishedStrokesListener = object : InProgressStrokesFinishedListener {
         override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
             if (strokes.isEmpty()) return
+            wetInkGate.onHandoff(SystemClock.uptimeMillis())
             var activePageMutated = false
             var anyMutated = false
             val activePageId = currentPage().id
@@ -850,6 +856,8 @@ class InkCanvasView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(resizeWetInkRunnable)
+        removeCallbacks(recoverStuckHandoffRunnable)
         stylusHovering = false
         lastStylusButtonState = 0
         cancelPageSlideAnimation(resetOffset = true)
@@ -888,11 +896,78 @@ class InkCanvasView @JvmOverloads constructor(
         }
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        // Backgrounding destroys the ink surface and can leave handoff paused, like a resize does.
+        if (visibility == VISIBLE && pendingWetStrokes.isNotEmpty()) {
+            scheduleStuckHandoffCheck()
+        }
+    }
+
+    /**
+     * Size the wet-ink child explicitly instead of with MATCH_PARENT, so its surface keeps the old
+     * size until the strokes on it have been handed off (see [WetInkHandoffGate]).
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = MeasureSpec.getSize(heightMeasureSpec)
+        val wetParams = inProgressStrokesView.layoutParams
+        if (w > 0 && h > 0) {
+            removeCallbacks(resizeWetInkRunnable)
+            if (wetParams.width != w || wetParams.height != h) {
+                if (wetSurfaceChangeDelayMs() == 0L) {
+                    wetParams.width = w
+                    wetParams.height = h
+                } else {
+                    post(resizeWetInkRunnable)
+                }
+            }
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    private fun resizeWetInkWhenIdle() {
+        val delayMs = wetSurfaceChangeDelayMs()
+        if (delayMs == 0L) requestLayout() else postDelayed(resizeWetInkRunnable, delayMs)
+    }
+
+    private fun wetSurfaceChangeDelayMs(): Long = wetInkGate.surfaceChangeDelayMs(
+        nowMs = SystemClock.uptimeMillis(),
+        strokeActive = activeInProgressStrokeId != null,
+        strokesPending = pendingWetStrokes.isNotEmpty(),
+    )
+
+    private fun scheduleStuckHandoffCheck() {
+        removeCallbacks(recoverStuckHandoffRunnable)
+        postDelayed(recoverStuckHandoffRunnable, WetInkHandoffGate.HANDOFF_STUCK_MS)
+    }
+
+    /** Safety net: flush() resumes a handoff that was left paused and delivers the waiting strokes. */
+    private fun recoverStuckHandoff() {
+        if (windowVisibility != VISIBLE) return
+        val stuck = wetInkGate.isHandoffStuck(
+            nowMs = SystemClock.uptimeMillis(),
+            strokeActive = activeInProgressStrokeId != null,
+            strokesPending = pendingWetStrokes.isNotEmpty(),
+        )
+        if (!stuck) return
+        if (inProgressStrokesView.flush(50L, TimeUnit.MILLISECONDS, false)) {
+            // Everything ink still had is committed by now; anything left here no longer exists.
+            pendingWetStrokes.clear()
+        } else {
+            scheduleStuckHandoffCheck()
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
         if (w != oldw || h != oldh) {
-            if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+            // Pen and shape strokes keep going. The eraser tracks view pixels, whose scale follows width.
+            if (w != oldw &&
+                activePointerId != MotionEvent.INVALID_POINTER_ID &&
+                gestureTool == InkTool.ERASER
+            ) {
                 cancelActiveGesture(event = null)
             }
             cancelImageGesture()
@@ -2321,6 +2396,8 @@ class InkCanvasView @JvmOverloads constructor(
         if (wetStrokeId != null) {
             val wetMeta = pendingWetStrokes[wetStrokeId]
             inProgressStrokesView.finishStroke(event, pointerId, wetStrokeId)
+            wetInkGate.onPenUp(SystemClock.uptimeMillis())
+            scheduleStuckHandoffCheck()
             if (wetMeta != null) {
                 val pageIdx = pageIndexById(wetMeta.pageId)
                 if (pageIdx >= 0) {
