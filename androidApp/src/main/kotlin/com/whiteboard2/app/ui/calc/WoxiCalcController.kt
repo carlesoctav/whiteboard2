@@ -218,6 +218,8 @@ class WoxiCalcController(
             updateCell(cellId) { CalcCell(id = it.id, order = it.order, updatedAt = nowMs()) }
             updateState { it.copy(ocrError = null).withSuggestions() }
             refreshMatricesSoon()
+            // Cells that used its definition have to update.
+            launchEval(cellId) { evaluate(setOf(cellId)) }
         } else {
             updateCell(cellId) { it.copy(strokes = strokes, needsOcr = true, updatedAt = nowMs()) }
             updateState { it.copy(ocrError = null) }
@@ -232,7 +234,7 @@ class WoxiCalcController(
         cancelAutoOcr()
         manualOcrJob?.cancel()
         manualOcrJob = scope.launch {
-            recognize(cell.id)
+            recognizeAndUpdateDependents(cell.id)
             scheduleAutoOcr()
         }
     }
@@ -325,7 +327,9 @@ class WoxiCalcController(
             delay(delayMs)
             for (cellId in cellIds) {
                 val cell = findCell(cellId) ?: continue
-                if (cell.needsOcr && cell.status != CalcCellStatus.RECOGNIZING) recognize(cellId)
+                if (cell.needsOcr && cell.status != CalcCellStatus.RECOGNIZING) {
+                    recognizeAndUpdateDependents(cellId)
+                }
             }
         }
     }
@@ -333,6 +337,13 @@ class WoxiCalcController(
     private fun recognizeLeftCells() {
         // OCR that is already running continues, and picks up the other cells afterwards.
         if (ocrJobs.isEmpty() && isOcrModelReady()) scheduleAutoOcr(delayMs = 0L)
+    }
+
+    /** Without a readable definition, the cells that need it are blocked at once, not at the next run. */
+    private suspend fun recognizeAndUpdateDependents(cellId: String) {
+        if (recognize(cellId) && findCell(cellId)?.hasLatexError == true) {
+            launchEval(cellId) { evaluate(setOf(cellId)) }
+        }
     }
 
     private suspend fun recognize(cellId: String): Boolean {
@@ -425,7 +436,10 @@ class WoxiCalcController(
                 if (!recognized) return@launchEval
             }
             val prepared = findCell(cellId)?.let(prepare) ?: return@launchEval
-            if (prepared.effectiveWoxiInput.isBlank()) return@launchEval
+            if (prepared.effectiveWoxiInput.isBlank()) {
+                if (prepared.hasLatexError) evaluate(setOf(cellId))
+                return@launchEval
+            }
             cancelOcr(cellId)
             updateCell(cellId) {
                 prepared.copy(status = CalcCellStatus.EVALUATING, error = null, updatedAt = nowMs())
@@ -482,8 +496,6 @@ class WoxiCalcController(
         val before = snapshot.cells.associateBy { it.id }
         for (result in evaluated.cells) {
             val old = before.getValue(result.id)
-            // There was nothing to evaluate. The cell may still show why its LaTeX was not understood.
-            if (old.effectiveWoxiInput.isBlank()) continue
             val isUnchanged = result.output == old.output && result.error == old.error &&
                 result.status == old.status && result.evalMs == old.evalMs
             if (isUnchanged) continue
@@ -612,6 +624,9 @@ class WoxiCalcController(
             prev.copy(document = replaceActiveCells(prev.document, cells))
         }
     }
+
+    private val CalcCell.hasLatexError: Boolean
+        get() = status == CalcCellStatus.ERROR && latex.isNotBlank() && woxiOverride == null && woxiInput.isBlank()
 
     private fun clearStatus(cellId: String, status: CalcCellStatus) {
         if (findCell(cellId)?.status == status) {

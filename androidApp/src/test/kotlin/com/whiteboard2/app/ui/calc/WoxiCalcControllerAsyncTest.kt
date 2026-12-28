@@ -425,6 +425,50 @@ class WoxiCalcControllerAsyncTest {
     }
 
     @Test
+    fun clearingThePadUpdatesDependents() = runTest {
+        val f = Fixture(this) { "a = 5" }
+        f.controller.onActiveCellStrokesChanged(strokes("d"))
+        f.controller.runActiveCell()
+        f.controller.addCell()
+        f.controller.updateWoxiOverride("c1", "a + 1")
+        f.controller.runCellDirect("c1")
+        settle()
+        assertEquals("out(a = 5; a + 1)", f.cell("c1").output)
+
+        f.controller.selectCell("c0")
+        f.controller.onActiveCellStrokesChanged(emptyList())
+        settle()
+        assertEquals("out(a + 1)", f.cell("c1").output)
+        assertEquals("", f.cell("c0").output)
+        assertEquals(CalcCellStatus.IDLE, f.cell("c0").status)
+        assertFalse(f.state.isEvaluating)
+    }
+
+    @Test
+    fun unreadableDefinitionBlocksDependentsAtOnce() = runTest {
+        for (recognize in listOf<(WoxiCalcController) -> Unit>({}, { it.recognizeActiveCellNow() }, { it.runActiveCell() })) {
+            val f = Fixture(this) { if (it == listOf("good")) "a = 5" else "a = $BAD_LATEX" }
+            f.controller.onActiveCellStrokesChanged(strokes("good"))
+            f.controller.runActiveCell()
+            f.controller.addCell()
+            f.controller.updateWoxiOverride("c1", "a + 1")
+            f.controller.runCellDirect("c1")
+            settle()
+            assertEquals("out(a = 5; a + 1)", f.cell("c1").output)
+
+            f.controller.selectCell("c0")
+            f.controller.onActiveCellStrokesChanged(strokes("bad"))
+            recognize(f.controller)
+            settle()
+            assertEquals("Blocked by In[1]", f.cell("c1").error)
+            assertEquals("", f.cell("c1").output)
+            assertEquals(CalcCellStatus.ERROR, f.cell("c0").status)
+            assertEquals("a = $BAD_LATEX", f.cell("c0").latex)
+            assertFalse(f.state.isEvaluating)
+        }
+    }
+
+    @Test
     fun recognizedCellsFollowTheKnownMatrices() = runTest {
         val f = Fixture(this) { "A A" }
         f.controller.onActiveCellStrokesChanged(strokes("p"))
