@@ -5,6 +5,7 @@ import com.whiteboard2.calc.CalcCellStatus
 import com.whiteboard2.calc.CalcDocument
 import com.whiteboard2.calc.CalcModifier
 import com.whiteboard2.calc.CalcPage
+import com.whiteboard2.calc.LatexToWoxiTranspiler
 import com.whiteboard2.calc.MathOcrBackend
 import com.whiteboard2.calc.MathOcrResult
 import com.whiteboard2.calc.WoxiBackend
@@ -385,6 +386,93 @@ class WoxiCalcControllerAsyncTest {
     }
 
     @Test
+    fun latexThatCannotBeParsedShowsTheErrorAndIsNotEvaluated() = runTest {
+        val f = Fixture(this) { if (it == listOf("good")) "1+1" else BAD_LATEX }
+        f.controller.onActiveCellStrokesChanged(strokes("good"))
+        f.controller.runActiveCell()
+        settle()
+        assertEquals("out(1 + 1)", f.cell("c0").output)
+
+        f.controller.onActiveCellStrokesChanged(strokes("good", "bad"))
+        f.controller.runActiveCell()
+        settle()
+        val expected = LatexToWoxiTranspiler.analyze(BAD_LATEX).parseError
+        fun assertShowsError() {
+            val cell = f.cell("c0")
+            assertTrue(!expected.isNullOrBlank())
+            assertEquals(expected, cell.error)
+            assertEquals(CalcCellStatus.ERROR, cell.status)
+            assertEquals(BAD_LATEX, cell.latex)
+            assertEquals("", cell.output)
+            assertFalse(f.state.isEvaluating)
+        }
+        assertShowsError()
+
+        // Running it again, or running another cell, keeps the message and evaluates nothing for it.
+        f.controller.runActiveCell()
+        f.controller.applyModifierToCell("c0", CalcModifier.FACTOR)
+        f.controller.addCell()
+        f.controller.updateWoxiOverride("c1", "2")
+        f.controller.runCellDirect("c1")
+        settle()
+        assertShowsError()
+        assertEquals(listOf("1 + 1", "2"), f.woxi.programs)
+        assertEquals(2, f.ocr.started.size)
+
+        f.controller.updateWoxiOverride("c0", "3")
+        assertNull(f.cell("c0").error)
+        assertEquals(CalcCellStatus.IDLE, f.cell("c0").status)
+    }
+
+    @Test
+    fun recognizedCellsFollowTheKnownMatrices() = runTest {
+        val f = Fixture(this) { "A A" }
+        f.controller.onActiveCellStrokesChanged(strokes("p"))
+        settle()
+        val scalar = f.cell("c0").woxiInput
+        assertEquals(LatexToWoxiTranspiler.transpile("A A"), scalar)
+        val matrix = LatexToWoxiTranspiler.transpile("A A", knownMatrices = setOf("A"))
+        assertTrue(scalar != matrix)
+
+        f.controller.applyModifierToCell("c0", CalcModifier.SIMPLIFY)
+        f.controller.addCell()
+        f.controller.updateWoxiOverride("c1", "A = {{1, 2}, {3, 4}}")
+        settle()
+        assertEquals("Simplify[$matrix]", f.cell("c0").woxiInput)
+        assertEquals("the old result was for another formula", "", f.cell("c0").output)
+
+        // The dependent is evaluated with the new input even if the definition is run at once.
+        f.controller.updateWoxiOverride("c1", "A = 2")
+        f.controller.runCellDirect("c1")
+        settle()
+        assertEquals("Simplify[$scalar]", f.cell("c0").woxiInput)
+        assertEquals("out(A = 2; Simplify[$scalar])", f.cell("c0").output)
+
+        // Typed text is never rewritten.
+        f.controller.updateWoxiOverride("c0", "A*A")
+        f.controller.updateWoxiOverride("c1", "A = {{1, 2}, {3, 4}}")
+        settle()
+        assertEquals("A*A", f.cell("c0").effectiveWoxiInput)
+    }
+
+    @Test
+    fun lateStrokesAreSavedToTheCellTheyBelongTo() = runTest {
+        val f = Fixture(this)
+        f.controller.onActiveCellStrokesChanged(strokes("x"))
+        f.controller.addCell()
+        f.controller.updateWoxiOverride("c1", "5")
+        f.controller.onCellStrokesChanged("c0", strokes("x", "y"))
+        settle()
+        assertEquals(strokes("x", "y"), f.cell("c0").strokes)
+        assertEquals("x+y", f.cell("c0").latex.replace(" ", ""))
+        assertEquals("c1", f.state.activeCellId)
+        assertEquals(emptyList<WbStroke>(), f.cell("c1").strokes)
+        assertEquals("5", f.cell("c1").effectiveWoxiInput)
+        f.controller.onCellStrokesChanged("deleted", strokes("z"))
+        assertEquals(2, f.cells.size)
+    }
+
+    @Test
     fun savesAreBatchedAndNothingIsLostWhenSwitchingSections() = runTest {
         val f = Fixture(this)
         f.controller.setAutoOcrEnabled(false)
@@ -411,5 +499,6 @@ class WoxiCalcControllerAsyncTest {
     private companion object {
         const val OCR_MS = 1_000L
         const val EVAL_MS = 200L
+        const val BAD_LATEX = "\\frac{1}{"
     }
 }

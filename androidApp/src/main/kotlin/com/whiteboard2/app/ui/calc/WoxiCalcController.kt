@@ -10,6 +10,7 @@ import com.whiteboard2.calc.CalcPage
 import com.whiteboard2.calc.CalcSessionEngine
 import com.whiteboard2.calc.LatexToWoxiTranspiler
 import com.whiteboard2.calc.MathOcrBackend
+import com.whiteboard2.calc.TranspileResult
 import com.whiteboard2.calc.WoxiBackend
 import com.whiteboard2.model.WbStroke
 import java.util.UUID
@@ -78,12 +79,17 @@ class WoxiCalcController(
     private var debounceJob: Job? = null
     private var manualOcrJob: Job? = null
     private var persistJob: Job? = null
+    private var matrixJob: Job? = null
 
     // The newest OCR and evaluation per cell. Work that is no longer listed here must not touch the state.
     private val ocrJobs = HashMap<String, Job>()
     private val evalJobs = HashMap<String, Job>()
     private val evalMutex = Mutex()
     private var pendingEvals = 0
+
+    // The matrix names that the recognized cells were last transpiled with.
+    private var knownMatrices: Set<String> = emptySet()
+    private val matrixMutex = Mutex()
 
     private var lastSavedDocument: CalcDocument? = null
 
@@ -105,6 +111,7 @@ class WoxiCalcController(
         }
         val loadedDoc = replaceActiveCells(normalizedDoc, cells)
         lastSavedDocument = loadedDoc
+        knownMatrices = emptySet()
 
         updateState { prev ->
             prev.copy(
@@ -115,6 +122,7 @@ class WoxiCalcController(
                 ocrError = null,
             ).withSuggestions()
         }
+        refreshMatricesSoon()
     }
 
     fun selectCell(cellId: String) {
@@ -169,6 +177,7 @@ class WoxiCalcController(
             ).withSuggestions()
         }
         persistSoon()
+        refreshMatricesSoon()
 
         launchEval(cellId) {
             val consumers = withContext(computeDispatcher) {
@@ -195,15 +204,20 @@ class WoxiCalcController(
         if (writing) cancelAutoOcr() else scheduleAutoOcr()
     }
 
-    fun onActiveCellStrokesChanged(strokes: List<WbStroke>) {
-        val cellId = _state.value.activeCell?.id ?: return
+    fun onActiveCellStrokesChanged(strokes: List<WbStroke>) =
+        onCellStrokesChanged(_state.value.activeCellId, strokes)
+
+    /** Also accepts strokes for a cell that is no longer active, such as a late pen-up. */
+    fun onCellStrokesChanged(cellId: String, strokes: List<WbStroke>) {
+        if (findCell(cellId) == null) return
         cancelAutoOcr()
         cancelOcr(cellId)
 
         if (strokes.isEmpty()) {
             cancelEval(cellId)
             updateCell(cellId) { CalcCell(id = it.id, order = it.order, updatedAt = nowMs()) }
-            updateState { it.copy(suggestedActions = emptyList(), ocrError = null) }
+            updateState { it.copy(ocrError = null).withSuggestions() }
+            refreshMatricesSoon()
         } else {
             updateCell(cellId) { it.copy(strokes = strokes, needsOcr = true, updatedAt = nowMs()) }
             updateState { it.copy(ocrError = null) }
@@ -237,6 +251,8 @@ class WoxiCalcController(
                 modifier = CalcModifier.AUTO,
                 definedSymbols = symInfo.definedSymbols,
                 referencedSymbols = symInfo.referencedSymbols,
+                error = null, // it was about the previous text
+                status = if (cell.status == CalcCellStatus.ERROR) CalcCellStatus.IDLE else cell.status,
                 updatedAt = nowMs(),
             )
         }
@@ -245,6 +261,7 @@ class WoxiCalcController(
             if (cellId == prev.activeCellId) next.withSuggestions() else next
         }
         persistSoon()
+        refreshMatricesSoon()
     }
 
     fun triggerAction(action: CalcActionSuggestion) {
@@ -335,8 +352,7 @@ class WoxiCalcController(
                     val ocrResult = ocrBackend.recognize(strokes)
                     val cells = _state.value.activePage.cells
                     val analysis = withContext(computeDispatcher) {
-                        val knownFns = CalcDependencyGraph.knownFunctionsIn(cells, excludeCellId = cellId)
-                        LatexToWoxiTranspiler.analyze(ocrResult.latex, CalcModifier.AUTO, knownFns)
+                        analyze(ocrResult.latex, cellId, cells, LatexToWoxiTranspiler.knownMatricesIn(cells, cellId))
                     }
                     ensureActive()
                     updateCell(cellId) { cell ->
@@ -349,14 +365,16 @@ class WoxiCalcController(
                             modifier = CalcModifier.AUTO,
                             definedSymbols = analysis.definedSymbols,
                             referencedSymbols = analysis.referencedSymbols,
-                            status = CalcCellStatus.IDLE,
-                            error = null,
+                            output = if (analysis.parseError == null) cell.output else "",
+                            status = if (analysis.parseError == null) CalcCellStatus.IDLE else CalcCellStatus.ERROR,
+                            error = analysis.parseError,
                             ocrMs = ocrResult.elapsedMs,
                             updatedAt = nowMs(),
                         )
                     }
                     updateState { if (it.activeCellId == cellId) it.withSuggestions() else it }
                     persistSoon()
+                    refreshMatricesSoon()
                     true
                 } catch (e: CancellationException) {
                     throw e
@@ -394,8 +412,10 @@ class WoxiCalcController(
     /** Recognizes the cell first if needed, applies [prepare] to the latest cell and evaluates it. */
     private fun runCell(cellId: String, prepare: (CalcCell) -> CalcCell) {
         val cell = findCell(cellId) ?: return
+        // Recognizing LaTeX that could not be parsed again would only give the same error.
+        val hasNoFormula = cell.effectiveWoxiInput.isBlank() && (cell.latex.isBlank() || cell.woxiOverride != null)
         val needsOcr = cell.strokes.isNotEmpty() &&
-            (cell.needsOcr || cell.status == CalcCellStatus.RECOGNIZING || cell.effectiveWoxiInput.isBlank()) &&
+            (cell.needsOcr || cell.status == CalcCellStatus.RECOGNIZING || hasNoFormula) &&
             isOcrModelReady()
         cancelAutoOcr()
         launchEval(cellId) {
@@ -437,6 +457,7 @@ class WoxiCalcController(
         try {
             updateState { it }
             evalMutex.withLock {
+                refreshMatrices()
                 val snapshot = _state.value.activePage
                 val evaluated = withContext(computeDispatcher) {
                     sessionEngine.evaluateFromCells(snapshot, cellIds)
@@ -461,6 +482,8 @@ class WoxiCalcController(
         val before = snapshot.cells.associateBy { it.id }
         for (result in evaluated.cells) {
             val old = before.getValue(result.id)
+            // There was nothing to evaluate. The cell may still show why its LaTeX was not understood.
+            if (old.effectiveWoxiInput.isBlank()) continue
             val isUnchanged = result.output == old.output && result.error == old.error &&
                 result.status == old.status && result.evalMs == old.evalMs
             if (isUnchanged) continue
@@ -492,6 +515,77 @@ class WoxiCalcController(
             modifier = modifier,
             definedSymbols = symInfo.definedSymbols,
             referencedSymbols = symInfo.referencedSymbols,
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Matrices: a product like A B depends on whether other cells define A and B as matrices
+    // ---------------------------------------------------------------------------------------
+
+    private fun refreshMatricesSoon() {
+        matrixJob?.cancel()
+        matrixJob = scope.launch { refreshMatrices() }
+    }
+
+    /** Transpiles recognized cells again if the set of known matrices changed. */
+    private suspend fun refreshMatrices() = matrixMutex.withLock {
+        val cells = _state.value.activePage.cells
+        val before = knownMatrices
+        val (after, changed) = withContext(computeDispatcher) {
+            val after = LatexToWoxiTranspiler.knownMatricesIn(cells)
+            after to if (after == before) emptyList() else cells.mapNotNull { retranspile(it, cells, before, after) }
+        }
+        knownMatrices = after
+        if (changed.isEmpty()) return@withLock
+
+        val snapshot = cells.associateBy { it.id }
+        for (new in changed) {
+            val old = snapshot.getValue(new.id)
+            updateCell(new.id) { latest ->
+                val isSameInput = latest.latex == old.latex && latest.woxiInput == old.woxiInput &&
+                    latest.woxiOverride == old.woxiOverride && latest.modifier == old.modifier
+                if (!isSameInput) return@updateCell latest
+                val isBusy = latest.status == CalcCellStatus.EVALUATING || latest.status == CalcCellStatus.RECOGNIZING
+                latest.copy(
+                    woxiInput = new.woxiInput,
+                    definedSymbols = new.definedSymbols,
+                    referencedSymbols = new.referencedSymbols,
+                    output = "",
+                    error = new.error,
+                    status = if (isBusy && new.error == null) latest.status else new.status,
+                    updatedAt = nowMs(),
+                )
+            }
+        }
+        updateState { it.withSuggestions() }
+        persistSoon()
+    }
+
+    /** The cell with its new input, or null if the matrices make no difference or the user typed the text. */
+    private fun retranspile(
+        cell: CalcCell,
+        cells: List<CalcCell>,
+        before: Set<String>,
+        after: Set<String>,
+    ): CalcCell? {
+        if (cell.latex.isBlank() || cell.woxiOverride != null || cell.correctedWoxi != null) return null
+        val own = cell.definedSymbols.toSet()
+        val old = analyze(cell.latex, cell.id, cells, before - own)
+        val new = analyze(cell.latex, cell.id, cells, after - own)
+        if (old.baseWoxi == new.baseWoxi && old.parseError == new.parseError) return null
+        val input = when (cell.woxiInput) {
+            old.baseWoxi -> new.baseWoxi
+            LatexToWoxiTranspiler.applyModifier(old.baseWoxi, cell.modifier) ->
+                LatexToWoxiTranspiler.applyModifier(new.baseWoxi, cell.modifier)
+            else -> return null
+        }
+        val symInfo = CalcDependencyGraph.extractSymbols(input)
+        return cell.copy(
+            woxiInput = input,
+            definedSymbols = symInfo.definedSymbols,
+            referencedSymbols = symInfo.referencedSymbols,
+            error = new.parseError,
+            status = if (new.parseError == null) CalcCellStatus.IDLE else CalcCellStatus.ERROR,
         )
     }
 
@@ -543,8 +637,17 @@ class WoxiCalcController(
         val typed = cell.correctedWoxi ?: cell.woxiOverride
         if (typed != null) return typed
         if (cell.latex.isBlank()) return cell.woxiInput
-        val knownFns = CalcDependencyGraph.knownFunctionsIn(cells, excludeCellId = cell.id)
-        return LatexToWoxiTranspiler.analyze(cell.latex, CalcModifier.AUTO, knownFns).baseWoxi
+        return analyze(cell.latex, cell.id, cells, knownMatrices - cell.definedSymbols.toSet()).baseWoxi
+    }
+
+    private fun analyze(
+        latex: String,
+        cellId: String,
+        cells: List<CalcCell>,
+        matrices: Set<String>,
+    ): TranspileResult {
+        val knownFns = CalcDependencyGraph.knownFunctionsIn(cells, excludeCellId = cellId)
+        return LatexToWoxiTranspiler.analyze(latex, CalcModifier.AUTO, knownFns, matrices)
     }
 
     private fun ensureNonEmptyActivePage(doc: CalcDocument): CalcDocument {
@@ -600,6 +703,8 @@ class WoxiCalcController(
         cancelAutoOcr()
         manualOcrJob?.cancel()
         manualOcrJob = null
+        matrixJob?.cancel()
+        matrixJob = null
         ocrJobs.keys.toList().forEach(::cancelOcr)
         evalJobs.keys.toList().forEach(::cancelEval)
     }
