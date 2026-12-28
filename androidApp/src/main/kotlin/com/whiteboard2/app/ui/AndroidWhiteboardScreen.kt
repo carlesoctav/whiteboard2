@@ -55,6 +55,7 @@ import com.whiteboard2.app.notebooklm.NotebookLmAuthSettingsDialog
 import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
 import com.whiteboard2.app.toInk
 import com.whiteboard2.app.toWb
+import com.whiteboard2.app.ui.calc.AgentActions
 import com.whiteboard2.app.ui.calc.WoxiCalcOverlay
 import com.whiteboard2.app.ui.calc.ignoringPenState
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
@@ -1121,8 +1122,25 @@ private fun WoxiCalcHost(
     val calcUiState by remember(viewModel) { viewModel.calcUiState.ignoringPenState() }
         .collectAsStateWithLifecycle(initialValue = viewModel.calcUiState.value)
     val ocrModelState by viewModel.ocrModelState.collectAsStateWithLifecycle()
+    val agent = viewModel.agent
+    val agentState by agent.state.collectAsStateWithLifecycle()
+    val agentActions = remember(agent) {
+        AgentActions(
+            open = agent::open,
+            install = { agent.install() },
+            signIn = { agent.signIn() },
+            submitCode = agent::submitSignInCode,
+            cancelSignIn = agent::cancelSignIn,
+            send = agent::send,
+            interrupt = agent::interrupt,
+            answerApproval = agent::answerApproval,
+        )
+    }
+    DisposableEffect(agent) { onDispose { agent.close() } }
 
     WoxiCalcOverlay(
+        agentState = agentState,
+        agentActions = agentActions,
         uiState = calcUiState,
         modelState = ocrModelState,
         languageServer = viewModel.woxiLanguageServer,

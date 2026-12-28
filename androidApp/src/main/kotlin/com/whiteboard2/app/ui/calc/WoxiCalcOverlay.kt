@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -76,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.whiteboard2.app.agent.AgentUiState
 import com.whiteboard2.app.calc.OcrModelState
 import com.whiteboard2.app.calc.WoxiLanguageServer
 import com.whiteboard2.app.ink.INK_PALETTE
@@ -126,6 +128,8 @@ internal fun Flow<WoxiCalcUiState>.ignoringPenState(): Flow<WoxiCalcUiState> =
 @Composable
 fun WoxiCalcOverlay(
     uiState: WoxiCalcUiState,
+    agentState: AgentUiState,
+    agentActions: AgentActions,
     modelState: OcrModelState,
     languageServer: WoxiLanguageServer,
     isDark: Boolean,
@@ -170,6 +174,7 @@ fun WoxiCalcOverlay(
     val activeCell = uiState.activeCell
 
     var isTyping by rememberSaveable { mutableStateOf(true) }
+    var showAgent by rememberSaveable { mutableStateOf(false) }
     val currentOnUpdateWoxi by rememberUpdatedState(onUpdateWoxiOverride)
     val activeText = activeCell?.effectiveWoxiInput.orEmpty()
     val editor = remember(uiState.activeCellId) {
@@ -181,6 +186,7 @@ fun WoxiCalcOverlay(
     fun startTyping() {
         padCanvasRef?.commitPendingStrokes()
         isTyping = true
+        showAgent = false
     }
 
     fun executePadAction(action: PenButtonAction) {
@@ -260,7 +266,9 @@ fun WoxiCalcOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                // Only the agent panel uses the Android keyboard. The pad must never move while writing.
+                .then(if (showAgent) Modifier.imePadding() else Modifier),
         ) {
             // Compact Top Header Bar (swipe down on header to dismiss)
             WoxiCalcHeaderBar(
@@ -274,11 +282,16 @@ fun WoxiCalcOverlay(
                 onRun = onRunActiveCell,
                 onAddCell = onAddCell,
                 onSwitchToPdf = onSwitchToPdf,
+                isAgentShown = showAgent,
+                onToggleAgent = {
+                    padCanvasRef?.commitPendingStrokes()
+                    showAgent = !showAgent
+                },
                 onClose = onClose,
             )
 
             // Non-blocking OCR Model Status Banner
-            if (!isTyping && modelState !is OcrModelState.Ready) {
+            if (!isTyping && !showAgent && modelState !is OcrModelState.Ready) {
                 OcrModelBanner(
                     modelState = modelState,
                     onDownload = onDownloadModel,
@@ -313,7 +326,7 @@ fun WoxiCalcOverlay(
 
             HorizontalDivider(color = extendedColors.borderDivider)
 
-            if (!isTyping) {
+            if (!isTyping && !showAgent) {
                 // Live Recognized LaTeX & Woxi Preview Strip right above the writing pad
                 ActiveCellPreviewStrip(
                     activeCell = activeCell,
@@ -326,7 +339,14 @@ fun WoxiCalcOverlay(
             }
 
             // Part 2 (Bottom, fixed height): androidx.ink Drawing Section (left) + Context-Aware Woxi Triggers (right)
-            if (isTyping) {
+            if (showAgent) {
+                AgentPanel(
+                    state = agentState,
+                    actions = agentActions,
+                    onClose = { showAgent = false },
+                    modifier = Modifier.fillMaxWidth().height(padSectionHeight),
+                )
+            } else if (isTyping) {
                 WoxiKeyboard(
                     editor = editor,
                     ownNames = cells.filter { it.id != uiState.activeCellId }.flatMap { it.definedSymbols }.distinct(),
@@ -454,6 +474,8 @@ private fun WoxiCalcHeaderBar(
     onRun: () -> Unit,
     onAddCell: () -> Unit,
     onSwitchToPdf: () -> Unit,
+    isAgentShown: Boolean,
+    onToggleAgent: () -> Unit,
     onClose: () -> Unit,
 ) {
     val extendedColors = LocalWhiteboardColors.current
@@ -512,6 +534,23 @@ private fun WoxiCalcHeaderBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (isAgentShown) extendedColors.infoSoft else MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (isAgentShown) extendedColors.infoBorder else MaterialTheme.colorScheme.outlineVariant,
+                ),
+                modifier = Modifier.clickable(onClick = onToggleAgent),
+            ) {
+                Text(
+                    text = "✦ Ask agy",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isAgentShown) extendedColors.infoText else extendedColors.textMuted,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+            }
 
             // Auto-OCR toggle pill
             Surface(

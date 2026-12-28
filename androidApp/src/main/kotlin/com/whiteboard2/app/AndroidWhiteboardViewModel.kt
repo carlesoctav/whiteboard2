@@ -8,6 +8,9 @@ import android.os.Build
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.whiteboard2.app.agent.AgentController
+import com.whiteboard2.app.agent.AgyRuntime
+import com.whiteboard2.app.agent.calcAgentTools
 import com.whiteboard2.app.calc.AndroidWoxiBackend
 import com.whiteboard2.app.calc.Ink2LatexOcrBackend
 import com.whiteboard2.app.calc.OcrModelManager
@@ -160,6 +163,9 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         onPersist = { doc -> withContext(dbDispatcher) { saveCalcDocument(doc) } },
     )
     val calcUiState: StateFlow<WoxiCalcUiState> = calcController.state
+    internal val agent = AgentController(viewModelScope, AgyRuntime(application)) { approve ->
+        calcAgentTools(calcController, woxiBackend, woxiLanguageServer, approve)
+    }
     val ocrModelState: StateFlow<OcrModelState> = ocrModelManager.state
 
     private val _uiState = MutableStateFlow(AndroidWhiteboardUiState(isDark = prefs.getBoolean(KEY_IS_DARK, true)))
@@ -1108,6 +1114,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         calcController.unsavedDocument()?.let(::saveCalcDocument)
         ocrBackend.close()
         woxiLanguageServer.close()
+        agent.shutDown()
         lanDiscovery.stop()
         syncClient.close()
         internetSyncClient.close()

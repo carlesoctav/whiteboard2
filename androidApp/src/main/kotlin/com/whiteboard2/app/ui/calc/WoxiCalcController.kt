@@ -317,6 +317,14 @@ class WoxiCalcController(
         runCell(cellId) { it }
     }
 
+    /** Replaces the text of a cell, runs it and returns the cell with its result. */
+    suspend fun writeAndRun(cellId: String, text: String): CalcCell? {
+        updateWoxiOverride(cellId, text)
+        runCellDirect(cellId)
+        evalJobs[cellId]?.join()
+        return findCell(cellId)
+    }
+
     /** The current document if it still has to be saved. For saving synchronously when [scope] has ended. */
     fun unsavedDocument(): CalcDocument? = _state.value.document.takeIf {
         it !== lastSavedDocument && it.notebookId.isNotBlank() && it.sectionId.isNotBlank()

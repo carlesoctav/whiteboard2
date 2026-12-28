@@ -12,3 +12,5 @@ local.properties
 *.db-shm
 # Built by scripts/build-woxi-android.sh, too large for git
 androidApp/src/main/jniLibs/
+# Built by scripts/build-agent-libs.sh
+androidApp/src/main/assets/agent-libs/
