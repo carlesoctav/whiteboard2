@@ -59,6 +59,21 @@ class WoxiLiveIntegrationTest {
             Triple("""\frac{x^2 - 1}{x - 1}""", CalcModifier.SIMPLIFY, "1 + x"),
             Triple("""x^2 - 4""", CalcModifier.FACTOR, "(-2 + x)*(2 + x)"),
             Triple("""(x + 1)^3""", CalcModifier.EXPAND, "1 + 3*x + 3*x^2 + x^3"),
+            Triple("""\frac { 1 2 } { 5 } + 1 . 5""", CalcModifier.AUTO, "3.9"),
+            Triple("""1 , 0 0 0 + 1""", CalcModifier.AUTO, "1001"),
+            Triple("""5 0 \% \cdot 8 0""", CalcModifier.AUTO, "40"),
+            Triple("""\sin 3 0 ^ { \circ } \cdot 2""", CalcModifier.AUTO, "1"),
+            Triple("""\left| \begin{array} { c c } { 1 } & { 2 } \\ { 3 } & { 4 } \end{array} \right|""", CalcModifier.AUTO, "-2"),
+            Triple("""\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}^{-1} \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}""", CalcModifier.AUTO, "{{1, 0}, {0, 1}}"),
+            Triple("""\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}^2""", CalcModifier.AUTO, "{{7, 10}, {15, 22}}"),
+            Triple("""\left| \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix} - \lambda I \right|""", CalcModifier.AUTO, "-2 - 5*lambda + lambda^2"),
+            Triple("""\int_0^1 \int_0^x x y dy dx""", CalcModifier.AUTO, "1/8"),
+            Triple("""\int \frac{x dx}{1+x^2}""", CalcModifier.AUTO, "Log[1 + x^2]/2"),
+            Triple("""\begin{cases} x+y=3 \\ x-y=1 \end{cases}""", CalcModifier.AUTO, "{{x -> 2, y -> 1}}"),
+            Triple("""e^{i\pi}""", CalcModifier.AUTO, "-1"),
+            Triple("""\log 100""", CalcModifier.AUTO, "2"),
+            Triple("""\Gamma(5)""", CalcModifier.AUTO, "24"),
+            Triple("""\sum_{i=1}^{3} a_i""", CalcModifier.AUTO, "a[1] + a[2] + a[3]"),
         )
 
         for ((latex, mod, expected) in cases) {
