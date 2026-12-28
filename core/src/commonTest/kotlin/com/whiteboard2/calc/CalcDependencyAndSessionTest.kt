@@ -141,4 +141,122 @@ class CalcDependencyAndSessionTest {
         assertEquals(listOf("a + 1"), evaluatedPrograms)
         assertNull(afterRemove.cells[0].error)
     }
+
+    @Test
+    fun symbolExtractionHandlesUserNamesPatternsAndNestedAssignments() {
+        fun defined(woxi: String) = CalcDependencyGraph.extractSymbols(woxi).definedSymbols
+        fun referenced(woxi: String) = CalcDependencyGraph.extractSymbols(woxi).referencedSymbols
+
+        assertEquals(listOf("F"), referenced("F[3]"))
+        assertEquals(listOf("X1"), referenced("X1 + Sin[Pi]"))
+        assertEquals(listOf("A"), referenced("Eigenvalues[A]"))
+        // Woxi refuses to assign these
+        assertEquals(emptyList(), defined("N = 5"))
+
+        assertEquals(setOf("f"), CalcDependencyGraph.extractSymbols("f[0] = 1").definedFunctions)
+        assertEquals(emptyList(), referenced("f[n_] := n*f[n-1]"))
+        assertEquals(listOf("k"), referenced("f[n_Integer, {a_, b_}] := n*a*b + k"))
+        assertEquals(listOf("a", "b", "c"), defined("{a, {b, c}} = {1, {2, 3}}"))
+        assertEquals(listOf("A"), defined("Det[A = {{1, 2}, {3, 4}}]"))
+        assertEquals(emptyList(), defined("a =!= b"))
+        assertEquals(emptyList(), referenced("a = 1; a = a + 1"))
+        assertEquals(listOf("a"), referenced("Integrate[a*x*y, {x, 0, 1}, {y, 0, x}]"))
+        assertEquals(listOf("a"), referenced("Solve[{x + y == a, x == y}, {x, y}]"))
+    }
+
+    @Test
+    fun recursionAcrossCellsIsOnlyCyclicWhenItRunsImmediately() {
+        fun cyclic(vararg woxi: String) = CalcDependencyGraph.build(cells(*woxi)).cyclicCellIds
+
+        assertEquals(emptySet(), cyclic("f[0] = 1", "f[n_] := n*f[n-1]", "f[5]"))
+        assertEquals(emptySet(), cyclic("e[n_] := o[n-1]", "o[n_] := e[n-1]"))
+        assertEquals(setOf("c0"), cyclic("a = a + 1"))
+        assertEquals(setOf("c0", "c1"), cyclic("a = f[3]", "f[x_] := x + a"))
+        assertEquals(setOf("c0", "c1"), cyclic("a := b", "b := a"))
+    }
+
+    @Test
+    fun differentPatternsOfAFunctionAreNotDuplicates() {
+        val graph = CalcDependencyGraph.build(cells("f[0] = 1", "f[n_] := n", "a = 1", "f[m_] := 2*m", "a = 2"))
+        assertEquals(mapOf("f" to listOf("c1", "c3"), "a" to listOf("c2", "c4")), graph.duplicateDefinitions)
+    }
+
+    @Test
+    fun renamingOrClearingADefinitionRecomputesItsOldConsumers() = runBlocking {
+        for (edited in listOf("b = 5", "")) {
+            val backend = EchoBackend()
+            val engine = CalcSessionEngine(backend)
+            val page = engine.evaluateAll(CalcPage(cells = cells("a = 5", "a + 1", "7")))
+            assertEquals("a = 5; a + 1", page.cells[1].output)
+
+            backend.programs.clear()
+            val updated = engine.evaluateFromCell(page.withInput("c0", edited), "c0")
+            assertEquals("a + 1", updated.cells[1].output)
+            assertEquals(listOf(edited, "a + 1").filter { it.isNotEmpty() }, backend.programs)
+        }
+    }
+
+    @Test
+    fun resultsFromBeforeTheDocumentWasOpenedAreNotTrusted() = runBlocking {
+        val page = CalcSessionEngine(EchoBackend()).evaluateAll(CalcPage(cells = cells("a = 5", "a + 1")))
+        val updated = CalcSessionEngine(EchoBackend()).evaluateFromCell(page.withInput("c0", "b = 5"), "c0")
+        assertEquals("a + 1", updated.cells[1].output)
+    }
+
+    @Test
+    fun resultsTheCallerDroppedAreEvaluatedAgain() = runBlocking {
+        val engine = CalcSessionEngine(EchoBackend())
+        val page = engine.evaluateAll(CalcPage(cells = cells("a = 5", "a + 1", "2")))
+        val edited = page.withInput("c0", "a = 6")
+        engine.evaluateFromCell(edited, "c0")
+        // The result above is ignored, so c1 still shows the value for a = 5
+        val updated = engine.evaluateFromCell(edited, "c2")
+        assertEquals("a = 6; a + 1", updated.cells[1].output)
+    }
+
+    @Test
+    fun failedUpstreamCellBlocksItsDependentsUntilItIsFixed() = runBlocking {
+        val engine = CalcSessionEngine(EchoBackend())
+        val page = engine.evaluateAll(CalcPage(cells = cells("a = bad", "b = a + 1", "b + 1", "7")))
+        assertEquals(listOf("failed", "Blocked by In[1]", "Blocked by In[1]", null), page.cells.map { it.error })
+        assertEquals(CalcCellStatus.ERROR, page.cells[2].status)
+
+        // Running a dependent also picks up the corrected definition
+        val fixed = engine.evaluateFromCell(page.withInput("c0", "a = 5"), "c2")
+        assertEquals(listOf(null, null, null, null), fixed.cells.map { it.error })
+        assertEquals("a = 5; b = a + 1; b + 1", fixed.cells[2].output)
+    }
+
+    @Test
+    fun dependentsOfACycleAreBlocked() = runBlocking {
+        val page = CalcSessionEngine(EchoBackend()).evaluateAll(CalcPage(cells = cells("a = b", "b = a", "a + 1")))
+        assertEquals("Blocked by In[1]", page.cells[2].error)
+    }
+
+    @Test
+    fun ocrErrorDoesNotBlockTheLastRecognizedDefinition() = runBlocking {
+        val cells = cells("a = 5", "a + 1")
+        val ocrFailed = cells[0].copy(status = CalcCellStatus.ERROR, error = "OCR: no model")
+        val updated = CalcSessionEngine(EchoBackend())
+            .evaluateFromCell(CalcPage(cells = listOf(ocrFailed, cells[1])), "c1")
+        assertEquals("a = 5; a + 1", updated.cells[1].output)
+        assertNull(updated.cells[1].error)
+        assertEquals("OCR: no model", updated.cells[0].error)
+    }
+
+    private fun cells(vararg woxi: String): List<CalcCell> =
+        woxi.mapIndexed { idx, input -> CalcCell(id = "c$idx", order = idx, woxiInput = input) }
+
+    private fun CalcPage.withInput(cellId: String, woxi: String): CalcPage =
+        copy(cells = cells.map { if (it.id == cellId) it.copy(woxiInput = woxi) else it })
+
+    /** Returns the program as its output, and fails programs that contain `bad`. */
+    private class EchoBackend : WoxiBackend {
+        val programs = mutableListOf<String>()
+
+        override suspend fun evaluate(program: String, timeoutMs: Long): WoxiEvalResult {
+            programs.add(program)
+            return if ("bad" in program) WoxiEvalResult("", "failed", 1L) else WoxiEvalResult(program, null, 1L)
+        }
+    }
 }

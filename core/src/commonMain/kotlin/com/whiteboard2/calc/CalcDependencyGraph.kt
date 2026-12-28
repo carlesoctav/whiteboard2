@@ -12,6 +12,8 @@ data class CalcDependencyGraph(
     val symbolProducers: Map<String, String>,
     val cyclicCellIds: Set<String>,
     val duplicateDefinitions: Map<String, List<String>>,
+    /** For each cell, all cells whose definitions have to run before it. */
+    val upstreamCells: Map<String, Set<String>> = emptyMap(),
 ) {
     fun downstreamExecutionOrder(
         changedCellIds: Set<String>,
@@ -42,21 +44,7 @@ data class CalcDependencyGraph(
         cells: List<CalcCell>,
     ): List<String> {
         val orderById = cells.associate { it.id to it.order }
-        val ancestors = LinkedHashSet<String>()
-        val queue = ArrayDeque<String>()
-        for (parent in reverseEdges[targetCellId].orEmpty()) {
-            if (parent != targetCellId && parent !in cyclicCellIds && ancestors.add(parent)) {
-                queue.addLast(parent)
-            }
-        }
-        while (queue.isNotEmpty()) {
-            val current = queue.removeFirst()
-            for (parent in reverseEdges[current].orEmpty()) {
-                if (parent != targetCellId && parent !in cyclicCellIds && ancestors.add(parent)) {
-                    queue.addLast(parent)
-                }
-            }
-        }
+        val ancestors = upstreamCells[targetCellId].orEmpty().filterTo(LinkedHashSet()) { it !in cyclicCellIds }
         return topologicalSort(ancestors, orderById)
     }
 
@@ -104,65 +92,27 @@ data class CalcDependencyGraph(
     }
 
     companion object {
-        private val WOLFRAM_BUILTIN_CONSTANTS: Set<String> = setOf(
-            "Pi", "E", "I", "D", "N",
-            "Infinity", "ComplexInfinity", "Indeterminate",
-            "True", "False", "Null", "None", "All", "Automatic",
-            "GoldenRatio", "EulerGamma", "Catalan", "Degree",
-            "Direction", "FromAbove", "FromBelow",
+        // Transpiler output that Woxi does not protect
+        private val UNPROTECTED_BUILTINS: Set<String> = setOf("FromAbove", "FromBelow")
+
+        // Every argument after the first is an iterator: x, {x, a, b} or x -> a
+        private val ITERATOR_HEADS: Set<String> = setOf(
+            "Integrate", "Sum", "Product", "Limit", "D", "Table",
+            "NIntegrate", "NSum", "NProduct", "Do", "Series", "Plot",
         )
 
-        private val BINDING_HEADS: Set<String> = setOf(
-            "Integrate", "Sum", "Product", "Limit", "D", "Table",
-        )
+        // The second argument is a variable or a list of variables
+        private val SOLVE_HEADS: Set<String> = setOf("Solve", "NSolve", "Reduce")
+
+        // Assignments in the arguments of these are local, delayed or never run
+        private val SCOPING_HEADS: Set<String> = setOf("Module", "Block", "With", "Function", "Hold")
 
         fun extractSymbols(woxiInput: String): CalcSymbolInfo {
-            if (woxiInput.isBlank()) {
-                return CalcSymbolInfo(emptyList(), emptyList(), emptySet())
-            }
-            val statements = splitTopLevelStatements(woxiInput)
-            val defined = LinkedHashSet<String>()
-            val definedFunctions = LinkedHashSet<String>()
-            val referenced = LinkedHashSet<String>()
-
-            for (stmt in statements) {
-                val trimmed = stmt.trim()
-                if (trimmed.isEmpty()) continue
-
-                val assignIdx = findTopLevelAssignmentOp(trimmed)
-                if (assignIdx != null) {
-                    val (opStart, opLen) = assignIdx
-                    val lhs = trimmed.substring(0, opStart).trim()
-                    val rhs = trimmed.substring(opStart + opLen).trim()
-                    val parsedLhs = parseAssignmentLhs(lhs)
-                    if (parsedLhs != null) {
-                        val (symName, boundParams, isFn) = parsedLhs
-                        val localBound = HashSet<String>(boundParams)
-                        val rhsRefs = scanReferencedIdentifiers(rhs, localBound)
-                        for (r in rhsRefs) {
-                            if (r !in defined || r == symName) {
-                                // Note: self-reference (e.g. a = a + 1) stays in referenced so cycle detection catches it
-                                referenced.add(r)
-                            }
-                        }
-                        defined.add(symName)
-                        if (isFn) definedFunctions.add(symName)
-                        continue
-                    }
-                }
-
-                val exprRefs = scanReferencedIdentifiers(trimmed, emptySet())
-                for (r in exprRefs) {
-                    if (r !in defined) {
-                        referenced.add(r)
-                    }
-                }
-            }
-
+            val analysis = CellAnalysis(woxiInput)
             return CalcSymbolInfo(
-                definedSymbols = defined.toList(),
-                referencedSymbols = referenced.toList(),
-                definedFunctions = definedFunctions,
+                definedSymbols = analysis.definitions.map { it.symbol }.distinct(),
+                referencedSymbols = analysis.referenced.toList(),
+                definedFunctions = analysis.definitions.filter { it.isFunction }.mapTo(LinkedHashSet()) { it.symbol },
             )
         }
 
@@ -190,27 +140,27 @@ data class CalcDependencyGraph(
 
         fun build(cells: List<CalcCell>): CalcDependencyGraph {
             val sorted = cells.sortedBy { it.order }
-            val indexById = sorted.withIndex().associate { (i, c) -> c.id to i }
-            val definersBySymbol = LinkedHashMap<String, MutableList<String>>()
-            val infoByCell = HashMap<String, CalcSymbolInfo>(sorted.size)
-
-            for (cell in sorted) {
-                val info = extractSymbols(cell.effectiveWoxiInput)
-                infoByCell[cell.id] = info
-                for (sym in info.definedSymbols) {
-                    definersBySymbol.getOrPut(sym) { mutableListOf() }.add(cell.id)
+            val analysisById = sorted.associate { it.id to CellAnalysis(it.effectiveWoxiInput) }
+            val definersBySymbol = LinkedHashMap<String, MutableList<Definer>>()
+            for ((idx, cell) in sorted.withIndex()) {
+                for (definition in analysisById.getValue(cell.id).definitions) {
+                    definersBySymbol.getOrPut(definition.symbol) { mutableListOf() }.add(Definer(cell.id, idx, definition))
                 }
             }
 
             val symbolProducers = LinkedHashMap<String, String>()
             val duplicateDefinitions = LinkedHashMap<String, List<String>>()
-            for ((sym, ids) in definersBySymbol) {
-                symbolProducers[sym] = ids.last()
-                if (ids.size > 1) {
-                    duplicateDefinitions[sym] = ids.toList()
-                }
+            for ((sym, definers) in definersBySymbol) {
+                symbolProducers[sym] = definers.last().cellId
+                val duplicates = definers.groupBy { it.definition.key }.values
+                    .map { sameKey -> sameKey.map { it.cellId }.distinct() }
+                    .filter { it.size > 1 }
+                    .flatten()
+                    .distinct()
+                if (duplicates.isNotEmpty()) duplicateDefinitions[sym] = duplicates
             }
 
+            val linksById = HashMap<String, List<Link>>(sorted.size)
             val edgesMut = LinkedHashMap<String, LinkedHashSet<String>>()
             val reverseMut = LinkedHashMap<String, LinkedHashSet<String>>()
             for (cell in sorted) {
@@ -219,23 +169,22 @@ data class CalcDependencyGraph(
             }
 
             for ((cellIdx, cell) in sorted.withIndex()) {
-                val info = infoByCell.getValue(cell.id)
-                for (ref in info.referencedSymbols) {
-                    val definers = definersBySymbol[ref] ?: continue
-                    // Prefer nearest preceding definer in page order; fallback to first definer (Marimo out-of-order support)
-                    val producerId = definers
-                        .filter { indexById.getValue(it) < cellIdx }
-                        .maxByOrNull { indexById.getValue(it) }
-                        ?: if (cell.id in definers) cell.id else definers.first()
-
-                    edgesMut.getValue(producerId).add(cell.id)
-                    reverseMut.getValue(cell.id).add(producerId)
+                val links = analysisById.getValue(cell.id).references.flatMap { ref ->
+                    producersOf(definersBySymbol[ref.symbol].orEmpty(), cell.id, cellIdx).map { Link(ref, it) }
+                }
+                linksById[cell.id] = links
+                for (link in links) {
+                    edgesMut.getValue(link.producer.cellId).add(cell.id)
+                    reverseMut.getValue(cell.id).add(link.producer.cellId)
                 }
             }
 
             val edges = edgesMut.mapValues { (_, v) -> v.toList() }
             val reverseEdges = reverseMut.mapValues { (_, v) -> v.toList() }
-            val cyclicCellIds = detectCycles(sorted.map { it.id }, edges)
+            val cyclicCellIds = detectCycles(sorted.map { it.id }, edges) { scc ->
+                // Functions may call each other recursively, because their bodies only run when they are called.
+                scc.any { id -> linksById.getValue(id).any { it.producer.cellId in scc && !it.reference.isDelayed } }
+            }
 
             return CalcDependencyGraph(
                 edges = edges,
@@ -243,14 +192,64 @@ data class CalcDependencyGraph(
                 symbolProducers = symbolProducers,
                 cyclicCellIds = cyclicCellIds,
                 duplicateDefinitions = duplicateDefinitions,
+                upstreamCells = sorted.associate { it.id to upstreamOf(it.id, linksById, cyclicCellIds) },
             )
+        }
+
+        /**
+         * The definers of one symbol that a cell uses. In page order the nearest preceding one wins, otherwise the
+         * first one (Marimo out-of-order support). A function uses one definer per argument pattern, such as `f[0]`
+         * and `f[n_]`.
+         */
+        private fun producersOf(definers: List<Definer>, cellId: String, cellIdx: Int): List<Definer> {
+            val ownKeys = definers.filter { it.cellId == cellId }.map { it.definition.key }
+            val nearest = definers.lastOrNull { it.cellIdx < cellIdx }
+                ?: definers.firstOrNull { it.cellId == cellId }
+                ?: definers.firstOrNull()
+                ?: return emptyList()
+            if (!nearest.definition.isFunction) return listOf(nearest)
+            return definers
+                .filter { it.definition.isFunction && it.definition.key !in ownKeys }
+                .groupBy { it.definition.key }
+                .values
+                .mapNotNull { sameKey ->
+                    sameKey.lastOrNull { it.cellIdx < cellIdx } ?: if (ownKeys.isEmpty()) sameKey.first() else null
+                }
+        }
+
+        /**
+         * With `x = 5`, `y = x^2` and `Integrate[y, {x, 0, 1}]` in three cells, the integral needs `y` as a function of
+         * `x`. So the value of an iterator variable is left out for the variables used under that iterator.
+         */
+        private fun upstreamOf(
+            targetId: String,
+            linksById: Map<String, List<Link>>,
+            cyclicCellIds: Set<String>,
+        ): Set<String> {
+            val upstream = LinkedHashSet<String>()
+            val start = targetId to emptySet<String>()
+            val visited = hashSetOf(start)
+            val queue = ArrayDeque(listOf(start))
+            while (queue.isNotEmpty()) {
+                val (cellId, unset) = queue.removeFirst()
+                for ((ref, producer) in linksById.getValue(cellId)) {
+                    if (ref.symbol in unset || producer.cellId == targetId) continue
+                    upstream.add(producer.cellId)
+                    if (producer.cellId in cyclicCellIds) continue
+                    val next = producer.cellId to
+                        if (producer.definition.isFunction) emptySet() else unset + ref.iterators
+                    if (visited.add(next)) queue.addLast(next)
+                }
+            }
+            return upstream
         }
 
         private fun detectCycles(
             nodeIds: List<String>,
             edges: Map<String, List<String>>,
+            isRealCycle: (Set<String>) -> Boolean,
         ): Set<String> {
-            // Tarjan's SCC algorithm: any SCC of size > 1 or with a self-loop is cyclic
+            // Tarjan's SCC algorithm: any SCC of size > 1 or with a self-loop can be cyclic
             var index = 0
             val indices = HashMap<String, Int>()
             val lowLink = HashMap<String, Int>()
@@ -282,14 +281,8 @@ data class CalcDependencyGraph(
                         scc.add(w)
                         if (w == v) break
                     }
-                    if (scc.size > 1) {
-                        cyclic.addAll(scc)
-                    } else {
-                        val only = scc[0]
-                        if (only in edges[only].orEmpty()) {
-                            cyclic.add(only)
-                        }
-                    }
+                    val hasLoop = scc.size > 1 || v in edges[v].orEmpty()
+                    if (hasLoop && isRealCycle(scc.toSet())) cyclic.addAll(scc)
                 }
             }
 
@@ -367,7 +360,9 @@ data class CalcDependencyGraph(
                         '=' -> if (paren == 0 && bracket == 0 && brace == 0) {
                             val prev = if (i > 0) stmt[i - 1] else '\u0000'
                             val next = if (i + 1 < stmt.length) stmt[i + 1] else '\u0000'
-                            if (prev != '=' && prev != '!' && prev != '<' && prev != '>' && prev != ':' && next != '=') {
+                            if (prev != '=' && prev != '!' && prev != '<' && prev != '>' && prev != ':' && next != '=' &&
+                                !stmt.startsWith("=!=", i)
+                            ) {
                                 return i to 1
                             }
                             if (next == '=') i++
@@ -379,177 +374,205 @@ data class CalcDependencyGraph(
             return null
         }
 
-        private data class ParsedLhs(
-            val name: String,
-            val boundParams: List<String>,
+        private data class Definition(
+            val symbol: String,
+            /** The symbol, or for a function its left side without pattern names, such as `f[_, 0]`. */
+            val key: String,
             val isFunction: Boolean,
         )
 
-        private fun parseAssignmentLhs(lhs: String): ParsedLhs? {
-            if (isSimpleIdentifier(lhs)) {
-                return ParsedLhs(lhs, emptyList(), isFunction = false)
+        private data class Reference(
+            val symbol: String,
+            /** Variables that a surrounding Integrate, Sum, Solve, ... leaves without a value. */
+            val iterators: Set<String>,
+            /** Used in the body of a `f[x_] := ...` definition, so only needed once f is called. */
+            val isDelayed: Boolean,
+        )
+
+        private data class Definer(val cellId: String, val cellIdx: Int, val definition: Definition)
+
+        private data class Link(val reference: Reference, val producer: Definer)
+
+        private data class Scope(
+            val params: Set<String> = emptySet(),
+            val iterators: Set<String> = emptySet(),
+            val delayedFunction: String? = null,
+        )
+
+        /** What one cell defines and uses. */
+        private class CellAnalysis(woxiInput: String) {
+            val definitions = LinkedHashSet<Definition>()
+            val references = LinkedHashSet<Reference>()
+
+            /** Symbols the cell uses without having defined them before. */
+            val referenced = LinkedHashSet<String>()
+
+            init {
+                for (stmt in splitTopLevelStatements(woxiInput)) readStatement(stmt, Scope())
             }
-            val openBracket = lhs.indexOf('[')
-            if (openBracket > 0 && lhs.endsWith("]")) {
-                val fnName = lhs.substring(0, openBracket).trim()
-                if (!isSimpleIdentifier(fnName)) return null
-                val argsRaw = lhs.substring(openBracket + 1, lhs.length - 1).trim()
-                if (argsRaw.isEmpty()) return ParsedLhs(fnName, emptyList(), isFunction = true)
-                val params = argsRaw.split(',').map { arg ->
-                    val cleaned = arg.trim()
-                    val underscoreIdx = cleaned.indexOf('_')
-                    if (underscoreIdx > 0) cleaned.substring(0, underscoreIdx) else cleaned
+
+            private fun readStatement(stmt: String, scope: Scope) {
+                val trimmed = stmt.trim()
+                if (trimmed.isEmpty()) return
+                val op = findTopLevelAssignmentOp(trimmed)
+                if (op != null) {
+                    val (opStart, opLen) = op
+                    val lhs = trimmed.substring(0, opStart).trim()
+                    val rhs = trimmed.substring(opStart + opLen).trim()
+                    if (readAssignment(lhs, rhs, isDelayed = opLen == 2, scope)) return
+                } else if (readCallWithAssignment(trimmed, scope)) {
+                    return
                 }
-                if (params.all { isSimpleIdentifier(it) }) {
-                    return ParsedLhs(fnName, params, isFunction = true)
-                }
+                scan(trimmed, scope)
             }
-            return null
-        }
 
-        private fun isSimpleIdentifier(s: String): Boolean {
-            if (s.isEmpty()) return false
-            if (!s[0].isLetter()) return false
-            return s.all { it.isLetterOrDigit() }
-        }
+            private fun readAssignment(lhs: String, rhs: String, isDelayed: Boolean, scope: Scope): Boolean {
+                val targets = assignmentTargets(lhs) ?: return false
+                val function = targets.singleOrNull()?.takeIf { it.isFunction }
+                val bodyScope = scope.copy(
+                    params = scope.params + patternNames(lhs),
+                    delayedFunction = function?.symbol?.takeIf { isDelayed },
+                )
+                if (function != null) scan(lhs.substring(lhs.indexOf('[') + 1), bodyScope)
+                // `a = b = 5` defines both
+                if (isDelayed) scan(rhs, bodyScope) else readStatement(rhs, bodyScope)
+                definitions.addAll(targets)
+                return true
+            }
 
-        private fun scanReferencedIdentifiers(
-            expr: String,
-            boundVars: Set<String>,
-        ): List<String> {
-            val found = LinkedHashSet<String>()
-            scanRecursive(expr, boundVars, found)
-            return found.toList()
-        }
+            /** `Det[A = {{1, 2}, {3, 4}}]` also defines A. */
+            private fun readCallWithAssignment(expr: String, scope: Scope): Boolean {
+                val open = expr.indexOf('[')
+                if (open <= 0 || !expr.endsWith("]")) return false
+                val head = expr.substring(0, open).trim()
+                if (!isSimpleIdentifier(head) || head in SCOPING_HEADS) return false
+                if (findMatchingBracket(expr, open) != expr.lastIndex) return false
+                readCall(head, expr.substring(open + 1, expr.lastIndex), scope, ::readStatement)
+                return true
+            }
 
-        private fun scanRecursive(
-            expr: String,
-            boundVars: Set<String>,
-            out: MutableSet<String>,
-        ) {
-            var i = 0
-            while (i < expr.length) {
-                val c = expr[i]
-                if (c == '"') {
-                    i++
-                    while (i < expr.length) {
-                        if (expr[i] == '\\' && i + 1 < expr.length) {
-                            i += 2
-                        } else if (expr[i] == '"') {
-                            i++
-                            break
-                        } else {
-                            i++
+            private fun readCall(head: String, argsContent: String, scope: Scope, readArg: (String, Scope) -> Unit) {
+                addReference(head, scope)
+                val args = splitTopLevelArgs(argsContent)
+                when (head) {
+                    in ITERATOR_HEADS -> {
+                        val specs = args.drop(1)
+                        val variables = specs.map(::iteratorVariable)
+                        readArg(args[0], scope.copy(iterators = scope.iterators + variables.filterNotNull()))
+                        for ((idx, spec) in specs.withIndex()) {
+                            // Bounds can use the iterators before them
+                            val specScope = scope.copy(iterators = scope.iterators + variables.take(idx).filterNotNull())
+                            scan(variables[idx]?.let { spec.replaceFirst(it, "") } ?: spec, specScope)
                         }
                     }
-                    continue
+                    in SOLVE_HEADS -> {
+                        val variables = solveVariables(args.getOrElse(1) { "" })
+                        readArg(args[0], scope.copy(iterators = scope.iterators + variables))
+                        for ((idx, arg) in args.withIndex()) {
+                            if (idx > 1 || (idx == 1 && variables.isEmpty())) scan(arg, scope)
+                        }
+                    }
+                    else -> for (arg in args) readArg(arg, scope)
                 }
-                if (c.isLetter()) {
+            }
+
+            private fun scan(expr: String, scope: Scope) {
+                var i = 0
+                while (i < expr.length) {
+                    val c = expr[i]
+                    if (c == '"') {
+                        i = skipString(expr, i)
+                        continue
+                    }
+                    if (!c.isLetter() && c != '$') {
+                        i++
+                        continue
+                    }
                     val start = i
-                    while (i < expr.length && expr[i].isLetterOrDigit()) i++
+                    while (i < expr.length && isIdentifierPart(expr[i])) i++
                     val ident = expr.substring(start, i)
 
-                    // Skip whitespace to check if followed by '['
-                    var j = i
-                    while (j < expr.length && expr[j].isWhitespace()) j++
-                    val isCall = j < expr.length && expr[j] == '['
+                    // Skip the name of a pattern like `x_`
+                    if (i < expr.length && expr[i] == '_') continue
 
-                    if (isCall && ident in BINDING_HEADS) {
-                        val closeIdx = findMatchingBracket(expr, j)
-                        if (closeIdx > j) {
-                            val argsContent = expr.substring(j + 1, closeIdx)
-                            val args = splitTopLevelArgs(argsContent)
-                            val localBound = HashSet<String>(boundVars)
-                            val extraBound = extractBoundVarFromSpec(ident, args)
-                            if (extraBound != null) {
-                                localBound.add(extraBound)
-                            }
-                            for ((argIdx, arg) in args.withIndex()) {
-                                if (argIdx == 0) {
-                                    scanRecursive(arg, localBound, out)
-                                } else {
-                                    scanBindingSpec(arg, boundVars, extraBound, out)
-                                }
-                            }
-                            i = closeIdx + 1
+                    var open = i
+                    while (open < expr.length && expr[open].isWhitespace()) open++
+                    if (open < expr.length && expr[open] == '[' && (ident in ITERATOR_HEADS || ident in SOLVE_HEADS)) {
+                        val close = findMatchingBracket(expr, open)
+                        if (close > open) {
+                            readCall(ident, expr.substring(open + 1, close), scope, ::scan)
+                            i = close + 1
                             continue
                         }
                     }
-
-                    // Skip pattern suffix like `x_`
-                    if (i < expr.length && expr[i] == '_') {
-                        while (i < expr.length && expr[i] == '_') i++
-                        continue
-                    }
-
-                    if (ident !in boundVars && isUserSymbol(ident, isCall)) {
-                        out.add(ident)
-                    }
-                    continue
+                    addReference(ident, scope)
                 }
-                i++
+            }
+
+            private fun addReference(ident: String, scope: Scope) {
+                if (ident in scope.params || ident in scope.iterators || isBuiltin(ident)) return
+                if (ident == scope.delayedFunction) return
+                val own = definitions.filter { it.symbol == ident }
+                if (own.isEmpty()) referenced.add(ident)
+                // Other cells can still add patterns to a function that is defined here
+                if (own.all { it.isFunction }) {
+                    references.add(Reference(ident, scope.iterators, isDelayed = scope.delayedFunction != null))
+                }
             }
         }
 
-        private fun scanBindingSpec(
-            spec: String,
-            outerBound: Set<String>,
-            boundVar: String?,
-            out: MutableSet<String>,
-        ) {
+        /** The definitions made by the left side of an assignment, or null if it is not a plain definition. */
+        private fun assignmentTargets(lhs: String): List<Definition>? {
+            if (isSimpleIdentifier(lhs)) {
+                return if (isBuiltin(lhs)) null else listOf(Definition(lhs, lhs, isFunction = false))
+            }
+            if (lhs.startsWith("{") && lhs.endsWith("}")) {
+                return splitTopLevelArgs(lhs.substring(1, lhs.length - 1))
+                    .flatMap { assignmentTargets(it.trim()) ?: return null }
+            }
+            val open = lhs.indexOf('[')
+            if (open <= 0) return null
+            val name = lhs.substring(0, open).trim()
+            if (!isSimpleIdentifier(name) || isBuiltin(name)) return null
+            val rest = lhs.substring(findMatchingBracket(lhs, open) + 1).trim()
+            if (rest.isNotEmpty() && !rest.startsWith("/;")) return null
+            val key = lhs.replace(PATTERN_NAME, "_").filterNot { it.isWhitespace() }
+            return listOf(Definition(name, key, isFunction = true))
+        }
+
+        private val PATTERN_NAME = Regex("""[\p{L}$][\p{L}\p{N}$]*_""")
+
+        private fun patternNames(lhs: String): Set<String> =
+            PATTERN_NAME.findAll(lhs).mapTo(HashSet()) { it.value.dropLast(1) }
+
+        private fun iteratorVariable(spec: String): String? {
             val trimmed = spec.trim()
-            if (trimmed == boundVar) return
-            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                val inner = splitTopLevelArgs(trimmed.substring(1, trimmed.length - 1))
-                for ((idx, item) in inner.withIndex()) {
-                    if (idx == 0 && item.trim() == boundVar) continue
-                    scanRecursive(item, outerBound, out)
-                }
-                return
+            val first = if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                splitTopLevelArgs(trimmed.substring(1, trimmed.length - 1)).first()
+            } else {
+                trimmed.substringBefore("->")
             }
-            val arrowIdx = trimmed.indexOf("->")
-            if (arrowIdx > 0) {
-                val lhs = trimmed.substring(0, arrowIdx).trim()
-                val rhs = trimmed.substring(arrowIdx + 2).trim()
-                if (lhs != boundVar) {
-                    scanRecursive(lhs, outerBound, out)
-                }
-                scanRecursive(rhs, outerBound, out)
-                return
-            }
-            scanRecursive(trimmed, outerBound, out)
+            return first.trim().takeIf { isSimpleIdentifier(it) && !isBuiltin(it) }
         }
 
-        private fun extractBoundVarFromSpec(head: String, args: List<String>): String? {
-            if (args.size < 2) return null
-            val spec = args[1].trim()
-            if (head == "Limit") {
-                val arrowIdx = spec.indexOf("->")
-                if (arrowIdx > 0) {
-                    val v = spec.substring(0, arrowIdx).trim()
-                    if (isSimpleIdentifier(v)) return v
-                }
-                return null
-            }
-            if (isSimpleIdentifier(spec)) return spec
-            if (spec.startsWith("{") && spec.endsWith("}")) {
-                val inner = splitTopLevelArgs(spec.substring(1, spec.length - 1))
-                val first = inner.firstOrNull()?.trim() ?: return null
-                if (isSimpleIdentifier(first)) return first
-            }
-            return null
-        }
+        private fun solveVariables(spec: String): Set<String> =
+            spec.trim().removeSurrounding("{", "}").split(',').map { it.trim() }
+                .takeIf { names -> names.all { isSimpleIdentifier(it) } }
+                .orEmpty()
+                .toSet()
 
-        private fun isUserSymbol(ident: String, isCall: Boolean): Boolean {
-            if (ident in WOLFRAM_BUILTIN_CONSTANTS) return false
-            val first = ident[0]
-            if (first in 'A'..'Z') {
-                // Multi-letter capitalized identifiers or capitalized calls (Sin[...], Det[...]) are Wolfram builtins
-                if (isCall || ident.length > 1) return false
-                // Single uppercase letters like A, B, M (excluding D, E, I, N handled above) are user matrix/var symbols
-                return true
-            }
-            return true
+        private fun isIdentifierPart(c: Char): Boolean = c.isLetterOrDigit() || c == '$'
+
+        private fun isSimpleIdentifier(s: String): Boolean =
+            s.isNotEmpty() && s[0].isLetter() && s.all(::isIdentifierPart)
+
+        private fun isBuiltin(ident: String): Boolean = ident[0] == '$' || ident in WolframBuiltins.NAMES || ident in UNPROTECTED_BUILTINS
+
+        /** Returns the index after the string literal that starts at [start]. */
+        private fun skipString(s: String, start: Int): Int {
+            var i = start + 1
+            while (i < s.length && s[i] != '"') i += if (s[i] == '\\') 2 else 1
+            return i + 1
         }
 
         private fun findMatchingBracket(s: String, openIdx: Int): Int {
