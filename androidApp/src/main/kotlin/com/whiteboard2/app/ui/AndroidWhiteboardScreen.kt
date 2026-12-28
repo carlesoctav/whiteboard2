@@ -421,6 +421,7 @@ fun AndroidWhiteboardScreen(
             onRegisterPenKeyHandler(null)
             viewModel.activeDocumentProvider = null
             viewModel.activeSyncDocumentProvider = null
+            viewModel.commitCanvasStrokes = null
             viewModel.markDocumentApplied(null)
         }
     }
@@ -578,6 +579,7 @@ fun AndroidWhiteboardScreen(
                     canvasViewRef = this
                     viewModel.activeDocumentProvider = { exportDocument() }
                     viewModel.activeSyncDocumentProvider = { exportSyncDocument() }
+                    viewModel.commitCanvasStrokes = { commitPendingStrokes() }
                 }
             },
         )

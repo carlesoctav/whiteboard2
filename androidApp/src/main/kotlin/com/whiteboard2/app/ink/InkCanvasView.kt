@@ -14,6 +14,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.os.Build
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
@@ -22,14 +23,17 @@ import android.widget.FrameLayout
 import androidx.ink.authoring.InProgressStrokeId
 import androidx.ink.authoring.InProgressStrokesFinishedListener
 import androidx.ink.authoring.InProgressStrokesView
+import androidx.ink.brush.InputToolType
 import androidx.ink.geometry.AffineTransform
 import androidx.ink.geometry.Intersection.intersects
 import androidx.ink.geometry.MutableParallelogram
 import androidx.ink.geometry.MutableSegment
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
+import androidx.ink.strokes.StrokeInput
 import androidx.input.motionprediction.MotionEventPredictor
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -476,12 +480,17 @@ class InkCanvasView @JvmOverloads constructor(
         val images: MutableList<InkImage> = mutableListOf(),
     )
 
-    private data class PendingWetStroke(
+    private class PendingWetStroke(
         val id: String,
         val pageId: String,
         val tool: InkTool,
         val colorHex: String,
         val size: Float,
+        val toolType: Int,
+        val startTimeMs: Long,
+        val viewScale: Float,
+        /** Every input so far, to commit the stroke without waiting for ink's handoff. */
+        val inputs: MutableList<InkPoint> = ArrayList(),
     )
 
     private class InFlightShape(
@@ -714,7 +723,10 @@ class InkCanvasView @JvmOverloads constructor(
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var gestureTool: InkTool = InkTool.PEN
     private var activeInProgressStrokeId: InProgressStrokeId? = null
-    private val pendingWetStrokes: MutableMap<InProgressStrokeId, PendingWetStroke> = mutableMapOf()
+    private val pendingWetStrokes = WetStrokeLedger<InProgressStrokeId, PendingWetStroke>()
+    private val wetInkGate = WetInkHandoffGate()
+    private val resizeWetInkRunnable = Runnable { resizeWetInkWhenIdle() }
+    private val recoverStuckHandoffRunnable = Runnable { recoverStuckHandoff() }
     private val remoteActiveStrokes: LinkedHashMap<String, RemoteActiveStroke> = LinkedHashMap()
     private var inFlightShape: InFlightShape? = null
 
@@ -767,58 +779,138 @@ class InkCanvasView @JvmOverloads constructor(
     private val finishedStrokesListener = object : InProgressStrokesFinishedListener {
         override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
             if (strokes.isEmpty()) return
-            var activePageMutated = false
-            var anyMutated = false
-            val activePageId = currentPage().id
-            val committedCallback = onStrokeCommitted
-            val committedEvents = if (committedCallback != null) ArrayList<Pair<Int, CanvasStroke>>(strokes.size) else null
+            wetInkGate.onHandoff(SystemClock.uptimeMillis())
+            val waiting = strokes.mapNotNull { (id, stroke) ->
+                pendingWetStrokes.onHandoff(id)?.let { meta -> meta to stroke }
+            }
+            inProgressStrokesView.removeFinishedStrokes(strokes.keys)
+            commitWetStrokes(waiting)
+        }
+    }
 
-            for ((inProgressId, finishedStroke) in strokes) {
-                val meta = pendingWetStrokes.remove(inProgressId) ?: continue
-                val pageIdx = pageIndexById(meta.pageId)
-                if (pageIdx < 0) continue
-                val page = pages[pageIdx]
-                val themedStroke = recolorInkStroke(
+    /** Adds finished freehand strokes to the page they were written on and reports them. */
+    private fun commitWetStrokes(strokes: List<Pair<PendingWetStroke, Stroke>>) {
+        val committed = ArrayList<Pair<Int, CanvasStroke>>(strokes.size)
+        for ((meta, finishedStroke) in strokes) {
+            val pageIdx = pageIndexById(meta.pageId)
+            if (pageIdx < 0) continue
+            val page = pages[pageIdx]
+            val stroke = CanvasStroke(
+                id = meta.id,
+                tool = meta.tool,
+                color = meta.colorHex,
+                size = meta.size,
+                inkStroke = recolorInkStroke(
                     stroke = finishedStroke,
                     tool = meta.tool,
                     colorHex = meta.colorHex,
                     isLightSurface = isLightTheme,
                     defaultInkArgb = defaultInkColor,
-                )
-                val committed = CanvasStroke(
-                    id = meta.id,
-                    tool = meta.tool,
-                    color = meta.colorHex,
-                    size = meta.size,
-                    inkStroke = themedStroke,
-                    shapePoints = null,
-                )
-                page.strokes.add(committed)
-                pushUndoDelta(page, LocalUndoDelta.Added(listOf(committed)))
-                committedEvents?.add(pageIdx to committed)
-                anyMutated = true
-                if (page.id == activePageId) {
-                    activePageMutated = true
-                }
-            }
+                ),
+                shapePoints = null,
+            )
+            page.strokes.add(stroke)
+            pushUndoDelta(page, LocalUndoDelta.Added(listOf(stroke)))
+            committed.add(pageIdx to stroke)
+        }
+        if (committed.isEmpty()) return
 
-            if (activePageMutated) {
-                dryInkView.invalidate()
-            }
-            inProgressStrokesView.removeFinishedStrokes(strokes.keys)
-
-            if (committedEvents != null && committedCallback != null) {
-                for ((pageIdx, committed) in committedEvents) {
-                    committedCallback.invoke(pageIdx, committed.toInkStroke())
-                }
-            }
-
-            if (anyMutated) {
-                val (canUndo, canRedo) = undoRedoPair()
-                onUndoRedoStateChanged?.invoke(canUndo, canRedo)
-                onDocumentMutated?.invoke()
+        dryInkView.invalidate()
+        val committedCallback = onStrokeCommitted
+        if (committedCallback != null) {
+            for ((pageIdx, stroke) in committed) {
+                committedCallback.invoke(pageIdx, stroke.toInkStroke())
             }
         }
+        val (canUndo, canRedo) = undoRedoPair()
+        onUndoRedoStateChanged?.invoke(canUndo, canRedo)
+        onDocumentMutated?.invoke()
+    }
+
+    /**
+     * Commits every stroke that ink has not handed off yet, to the page it was written on. Call it
+     * before this view shows another document. A stroke still being drawn is finished where it is.
+     *
+     * It never blocks: strokes are rebuilt from their recorded inputs. InProgressStrokesView.flush()
+     * cannot be used, as it throws within ~500 ms after a handoff, which is when strokes wait.
+     */
+    fun commitPendingStrokes() {
+        val activeId = activeInProgressStrokeId
+        val activeStroke = activeId?.let { pendingWetStrokes.cancel(it) }
+        if (activeId != null) {
+            activeInProgressStrokeId = null
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            inProgressStrokesView.cancelStroke(activeId)
+        } else if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+            cancelActiveGesture(event = null) // keeps what the eraser has erased so far
+        }
+
+        if (activeStroke != null) {
+            val pageIdx = pageIndexById(activeStroke.pageId)
+            if (pageIdx >= 0) onWetStrokeEnd?.invoke(pageIdx, activeStroke.id)
+        }
+        val unfinished = pendingWetStrokes.settle().values + listOfNotNull(activeStroke)
+        commitWetStrokes(unfinished.mapNotNull { meta -> strokeFromRecordedInputs(meta)?.let { meta to it } })
+        if (activeId != null) onWritingStateChanged?.invoke(false)
+    }
+
+    private fun strokeFromRecordedInputs(meta: PendingWetStroke): Stroke? {
+        val inputs = buildRecordedInputBatch(
+            points = meta.inputs,
+            toolType = when (meta.toolType) {
+                MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER -> InputToolType.STYLUS
+                MotionEvent.TOOL_TYPE_MOUSE -> InputToolType.MOUSE
+                else -> InputToolType.TOUCH
+            },
+            strokeUnitLengthCm = meta.viewScale * 2.54f / resources.displayMetrics.xdpi,
+        ) ?: return null
+        val brush = createInkBrush(
+            tool = meta.tool,
+            colorHex = meta.colorHex,
+            size = meta.size,
+            isLightSurface = isLightTheme,
+            defaultInkArgb = defaultInkColor,
+        )
+        return Stroke(brush, inputs)
+    }
+
+    /** Records the samples that ink receives for the same event; pen-down and pen-up have no history. */
+    private fun recordInputs(meta: PendingWetStroke, event: MotionEvent, pointerId: Int, withHistory: Boolean) {
+        val idx = event.findPointerIndex(pointerId)
+        if (idx < 0) return
+        val isStylus = meta.toolType == MotionEvent.TOOL_TYPE_STYLUS
+        fun add(x: Float, y: Float, timeMs: Long, pressure: Float, tilt: Float, orientation: Float) {
+            meta.inputs.add(
+                InkPoint(
+                    x = x / meta.viewScale,
+                    y = y / meta.viewScale,
+                    pressure = if (isStylus) pressure.coerceIn(0f, 1f) else StrokeInput.NO_PRESSURE,
+                    elapsedTimeMillis = timeMs - meta.startTimeMs,
+                    tiltRadians = if (isStylus) tilt.coerceIn(0f, (PI / 2).toFloat()) else StrokeInput.NO_TILT,
+                    orientationRadians = if (isStylus) inkOrientationRadians(orientation) else StrokeInput.NO_ORIENTATION,
+                ),
+            )
+        }
+        if (withHistory) {
+            for (h in 0 until event.historySize) {
+                add(
+                    x = event.getHistoricalX(idx, h),
+                    y = event.getHistoricalY(idx, h),
+                    timeMs = event.getHistoricalEventTime(h),
+                    pressure = event.getHistoricalPressure(idx, h),
+                    tilt = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, idx, h),
+                    orientation = event.getHistoricalOrientation(idx, h),
+                )
+            }
+        }
+        add(
+            x = event.getX(idx),
+            y = event.getY(idx),
+            timeMs = event.eventTime,
+            pressure = event.getPressure(idx),
+            tilt = event.getAxisValue(MotionEvent.AXIS_TILT, idx),
+            orientation = event.getOrientation(idx),
+        )
     }
 
     init {
@@ -849,6 +941,9 @@ class InkCanvasView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        commitPendingStrokes()
+        removeCallbacks(resizeWetInkRunnable)
+        removeCallbacks(recoverStuckHandoffRunnable)
         stylusHovering = false
         lastStylusButtonState = 0
         cancelPageSlideAnimation(resetOffset = true)
@@ -887,11 +982,87 @@ class InkCanvasView @JvmOverloads constructor(
         }
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        // Hiding the window destroys the ink surface: ink loses waiting strokes and can leave handoff
+        // paused, like a resize does.
+        if (visibility != VISIBLE) commitPendingStrokes()
+        if (visibility == VISIBLE && !pendingWetStrokes.isIdle) {
+            scheduleStuckHandoffCheck()
+        }
+    }
+
+    /**
+     * Size the wet-ink child explicitly instead of with MATCH_PARENT, so its surface keeps the old
+     * size until the strokes on it have been handed off (see [WetInkHandoffGate]).
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = MeasureSpec.getSize(heightMeasureSpec)
+        val wetParams = inProgressStrokesView.layoutParams
+        if (w > 0 && h > 0) {
+            removeCallbacks(resizeWetInkRunnable)
+            if (wetParams.width != w || wetParams.height != h) {
+                if (wetSurfaceChangeDelayMs() == 0L) {
+                    wetParams.width = w
+                    wetParams.height = h
+                } else {
+                    post(resizeWetInkRunnable)
+                }
+            }
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    private fun resizeWetInkWhenIdle() {
+        val delayMs = wetSurfaceChangeDelayMs()
+        if (delayMs == 0L) requestLayout() else postDelayed(resizeWetInkRunnable, delayMs)
+    }
+
+    private fun wetSurfaceChangeDelayMs(): Long = wetInkGate.surfaceChangeDelayMs(
+        nowMs = SystemClock.uptimeMillis(),
+        strokeActive = activeInProgressStrokeId != null,
+        strokesPending = !pendingWetStrokes.isIdle,
+    )
+
+    private fun scheduleStuckHandoffCheck() {
+        removeCallbacks(recoverStuckHandoffRunnable)
+        postDelayed(recoverStuckHandoffRunnable, WetInkHandoffGate.HANDOFF_STUCK_MS)
+    }
+
+    /** Safety net: flush() resumes a handoff that was left paused and delivers the waiting strokes. */
+    private fun recoverStuckHandoff() {
+        if (windowVisibility != VISIBLE) return
+        val stuck = wetInkGate.isHandoffStuck(
+            nowMs = SystemClock.uptimeMillis(),
+            strokeActive = activeInProgressStrokeId != null,
+            strokesPending = !pendingWetStrokes.isIdle,
+        )
+        if (!stuck) return
+        val flushed = try {
+            inProgressStrokesView.flush(50L, TimeUnit.MILLISECONDS, false)
+        } catch (e: IllegalStateException) {
+            // Ink has no spare buffer yet. Handoff is resumed, but do not leave the strokes to chance.
+            commitPendingStrokes()
+            false
+        }
+        if (flushed) {
+            // Everything ink still had is committed by now; anything left here no longer exists.
+            pendingWetStrokes.clear()
+        } else {
+            scheduleStuckHandoffCheck()
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
         if (w != oldw || h != oldh) {
-            if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+            // Pen and shape strokes keep going. The eraser tracks view pixels, whose scale follows width.
+            if (w != oldw &&
+                activePointerId != MotionEvent.INVALID_POINTER_ID &&
+                gestureTool == InkTool.ERASER
+            ) {
                 cancelActiveGesture(event = null)
             }
             cancelImageGesture()
@@ -927,7 +1098,8 @@ class InkCanvasView @JvmOverloads constructor(
         if (staleFinished.isNotEmpty()) {
             inProgressStrokesView.removeFinishedStrokes(staleFinished.keys)
         }
-        pendingWetStrokes.clear()
+        activeInProgressStrokeId?.let { pendingWetStrokes.cancel(it) }
+        pendingWetStrokes.settle()
         remoteActiveStrokes.clear()
         activeInProgressStrokeId = null
         inFlightShape = null
@@ -1747,6 +1919,9 @@ class InkCanvasView @JvmOverloads constructor(
 
                 val wetStrokeId = activeInProgressStrokeId
                 if (wetStrokeId != null) {
+                    pendingWetStrokes[wetStrokeId]?.let { meta ->
+                        recordInputs(meta, event, activePointerId, withHistory = true)
+                    }
                     val predicted = motionEventPredictor.predict()
                     try {
                         inProgressStrokesView.addToStroke(event, activePointerId, wetStrokeId, predicted)
@@ -2002,13 +2177,18 @@ class InkCanvasView @JvmOverloads constructor(
         activeInProgressStrokeId = strokeId
         val id = UUID.randomUUID().toString()
         val page = currentPage()
-        pendingWetStrokes[strokeId] = PendingWetStroke(
+        val pending = PendingWetStroke(
             id = id,
             pageId = page.id,
             tool = gestureTool,
             colorHex = colorHex,
             size = activeSize,
+            toolType = toolType,
+            startTimeMs = event.eventTime,
+            viewScale = viewScale,
         )
+        recordInputs(pending, event, pointerId, withHistory = false)
+        pendingWetStrokes.add(strokeId, pending)
         val beginCallback = onWetStrokeBegin
         if (beginCallback != null) {
             val invScale = 1f / viewScale
@@ -2041,7 +2221,7 @@ class InkCanvasView @JvmOverloads constructor(
     private fun cancelUnfinishedWetStrokes() {
         val activeWetId = activeInProgressStrokeId
         if (activeWetId != null) {
-            val meta = pendingWetStrokes.remove(activeWetId)
+            val meta = pendingWetStrokes.cancel(activeWetId)
             activeInProgressStrokeId = null
             if (meta != null) {
                 val pageIdx = pageIndexById(meta.pageId)
@@ -2318,7 +2498,10 @@ class InkCanvasView @JvmOverloads constructor(
 
         if (wetStrokeId != null) {
             val wetMeta = pendingWetStrokes[wetStrokeId]
+            if (wetMeta != null) recordInputs(wetMeta, event, pointerId, withHistory = false)
             inProgressStrokesView.finishStroke(event, pointerId, wetStrokeId)
+            wetInkGate.onPenUp(SystemClock.uptimeMillis())
+            scheduleStuckHandoffCheck()
             if (wetMeta != null) {
                 val pageIdx = pageIndexById(wetMeta.pageId)
                 if (pageIdx >= 0) {
@@ -2388,7 +2571,7 @@ class InkCanvasView @JvmOverloads constructor(
         activePointerId = MotionEvent.INVALID_POINTER_ID
 
         if (wetStrokeId != null) {
-            val meta = pendingWetStrokes.remove(wetStrokeId)
+            val meta = pendingWetStrokes.cancel(wetStrokeId)
             inProgressStrokesView.cancelStroke(wetStrokeId, event)
             if (meta != null) {
                 val pageIdx = pageIndexById(meta.pageId)
@@ -2699,7 +2882,7 @@ class InkCanvasView @JvmOverloads constructor(
         val activeWetId = activeInProgressStrokeId
         if (activeWetId != null && pendingWetStrokes[activeWetId]?.pageId == pageId) {
             inProgressStrokesView.cancelStroke(activeWetId)
-            pendingWetStrokes.remove(activeWetId)
+            pendingWetStrokes.cancel(activeWetId)
             activeInProgressStrokeId = null
             activePointerId = MotionEvent.INVALID_POINTER_ID
             canceledActive = true
@@ -2716,15 +2899,7 @@ class InkCanvasView @JvmOverloads constructor(
             erasedInGesture.clear()
             canceledActive = true
         }
-        val finishedIdsToDrop = HashSet<InProgressStrokeId>()
-        val iter = pendingWetStrokes.entries.iterator()
-        while (iter.hasNext()) {
-            val entry = iter.next()
-            if (entry.value.pageId == pageId) {
-                finishedIdsToDrop.add(entry.key)
-                iter.remove()
-            }
-        }
+        val finishedIdsToDrop = pendingWetStrokes.settle { it.pageId == pageId }.keys
         if (finishedIdsToDrop.isNotEmpty()) {
             val finishedKeys = inProgressStrokesView.getFinishedStrokes().keys
             val removable = finishedIdsToDrop.filterTo(HashSet()) { it in finishedKeys }

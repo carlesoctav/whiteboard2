@@ -192,6 +192,10 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     @Volatile
     var activeSyncDocumentProvider: (() -> InkDocument)? = null
 
+    /** Commits canvas strokes that ink still holds. Runs on Main, before the active section changes. */
+    @Volatile
+    var commitCanvasStrokes: (() -> Unit)? = null
+
     init {
         viewModelScope.launch(dbDispatcher) {
             cleanupStaleExports(application)
@@ -818,6 +822,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     private suspend fun activateSection(manifest: NotebookManifest) {
         val key = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
+        if (key != currentSectionKey()) commitCanvasStrokes?.invoke()
         applyManifestToState(manifest)
         if (syncClient.isConnected()) {
             syncClient.send(SyncMessage.SelectSection(key.notebookId, key.sectionId))
@@ -832,9 +837,13 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     private suspend fun applyHierarchyMutation(manifest: NotebookManifest, prevKey: SectionKey) {
+        val nextKey = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
+        val prevSectionExists = manifest.notebooks.any { nb ->
+            nb.id == prevKey.notebookId && nb.sections.any { it.id == prevKey.sectionId }
+        }
+        if (nextKey != prevKey && prevSectionExists) commitCanvasStrokes?.invoke()
         applyManifestToState(manifest)
         pushWorkspaceSync(manifest)
-        val nextKey = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
         if (nextKey != prevKey) {
             val doc = withContext(dbDispatcher) { store.loadSectionDocument(nextKey.sectionId) }
             if (syncClient.isConnected()) pendingSnapshotKey = nextKey
