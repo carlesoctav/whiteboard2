@@ -157,6 +157,16 @@ object WhiteboardSchema {
         )
     """
 
+    const val CREATE_CALC_DOCUMENTS = """
+        CREATE TABLE IF NOT EXISTS calc_documents (
+            notebook_id TEXT NOT NULL,
+            section_id TEXT NOT NULL,
+            doc_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (notebook_id, section_id)
+        )
+    """
+
     val ALL_DDL: List<String> = listOf(
         CREATE_NOTEBOOKS,
         CREATE_SOURCES,
@@ -168,6 +178,7 @@ object WhiteboardSchema {
         CREATE_PAGE_IMAGES,
         CREATE_IDX_PAGE_IMAGES_PAGE,
         CREATE_APP_META,
+        CREATE_CALC_DOCUMENTS,
     )
 
     val ADDITIVE_COLUMNS: List<ColumnMigration> = listOf(

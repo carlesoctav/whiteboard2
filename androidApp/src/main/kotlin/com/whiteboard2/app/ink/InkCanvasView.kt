@@ -78,7 +78,7 @@ class InkCanvasView @JvmOverloads constructor(
         private const val TOP_BAR_TAP_ZONE_DP = 96f
         private const val TOP_BAR_TAP_SLOP_DP = 18f
         private const val TOP_BAR_TAP_MAX_MS = 300L
-        private const val SWIPE_UP_PREVIEW_LABEL = "Swipe up · PDF"
+        private const val SWIPE_UP_PREVIEW_LABEL = "Swipe up · Calc"
         private const val PAGE_SLIDE_INCOMING_FRACTION = 0.22f
         private const val PAGE_SLIDE_COMMIT_DURATION_MS = 180L
         private const val PAGE_SLIDE_CANCEL_DURATION_MS = 140L
@@ -373,6 +373,7 @@ class InkCanvasView @JvmOverloads constructor(
     var activeColorHex: String? = null
     var activeSize: Float = INK_SIZES[0].size // S = 3.0f
     var penOnlyMode: Boolean = true
+    var fingerNavigationEnabled: Boolean = true
     var penBindings: PenButtonBindings = PenButtonBindings()
     var captureButtonLearnMode: Boolean = false
 
@@ -1592,6 +1593,7 @@ class InkCanvasView @JvmOverloads constructor(
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     resetFingerNav()
                     if (penOnlyMode &&
+                        fingerNavigationEnabled &&
                         toolType == MotionEvent.TOOL_TYPE_FINGER &&
                         !isFingerNavSuppressed(event, 0)
                     ) {

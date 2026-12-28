@@ -8,7 +8,14 @@ import android.os.Build
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.whiteboard2.app.calc.AndroidWoxiBackend
+import com.whiteboard2.app.calc.Pix2TextModelManager
+import com.whiteboard2.app.calc.Pix2TextModelState
+import com.whiteboard2.app.calc.Pix2TextOcrBackend
+import com.whiteboard2.app.calc.StrokeBitmapRenderer
 import com.whiteboard2.app.data.AndroidWhiteboardStore
+import com.whiteboard2.app.ui.calc.WoxiCalcController
+import com.whiteboard2.app.ui.calc.WoxiCalcUiState
 import com.whiteboard2.app.export.buildWhiteboardShareContext
 import com.whiteboard2.app.export.cleanupStaleExports
 import com.whiteboard2.app.export.copyWhiteboardContextToClipboard
@@ -140,6 +147,20 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     @OptIn(ExperimentalCoroutinesApi::class)
     private val dbDispatcher = Dispatchers.IO.limitedParallelism(1)
 
+    val pix2TextModelManager = Pix2TextModelManager(application)
+    private val pix2TextOcrBackend = Pix2TextOcrBackend(pix2TextModelManager)
+    private val woxiBackend = AndroidWoxiBackend(application)
+    val calcController = WoxiCalcController(
+        scope = viewModelScope,
+        ocrBackend = pix2TextOcrBackend,
+        woxiBackend = woxiBackend,
+        strokeRenderer = { strokes -> StrokeBitmapRenderer.renderToPng(strokes) },
+        isOcrModelReady = pix2TextModelManager::isReady,
+        onPersist = { doc -> withContext(dbDispatcher) { store.saveCalcDocument(doc) } },
+    )
+    val calcUiState: StateFlow<WoxiCalcUiState> = calcController.state
+    val pix2TextModelState: StateFlow<Pix2TextModelState> = pix2TextModelManager.state
+
     private val _uiState = MutableStateFlow(AndroidWhiteboardUiState(isDark = prefs.getBoolean(KEY_IS_DARK, true)))
     val uiState: StateFlow<AndroidWhiteboardUiState> = _uiState.asStateFlow()
 
@@ -198,8 +219,10 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             val manifest = store.loadManifest()
             val key = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
             val doc = store.loadSectionDocument(key.sectionId)
+            val calcDoc = store.loadCalcDocument(key.notebookId, key.sectionId)
             applyManifestToState(manifest)
             emitDocumentLoad(key, doc)
+            calcController.loadDocument(calcDoc)
         }
 
         viewModelScope.launch {
@@ -339,6 +362,12 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Whiteboard2", text))
         showSnackbar("Copied to clipboard")
+    }
+
+    fun downloadPix2TextModel() {
+        viewModelScope.launch {
+            pix2TextModelManager.download()
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -825,9 +854,12 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         if (appliedSectionKey == key) {
             requestActiveSectionResync()
         } else {
-            val doc = withContext(dbDispatcher) { store.loadSectionDocument(key.sectionId) }
+            val (doc, calcDoc) = withContext(dbDispatcher) {
+                store.loadSectionDocument(key.sectionId) to store.loadCalcDocument(key.notebookId, key.sectionId)
+            }
             if (syncClient.isConnected()) pendingSnapshotKey = key
             emitDocumentLoad(key, doc)
+            calcController.loadDocument(calcDoc)
         }
     }
 
@@ -836,9 +868,12 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         pushWorkspaceSync(manifest)
         val nextKey = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
         if (nextKey != prevKey) {
-            val doc = withContext(dbDispatcher) { store.loadSectionDocument(nextKey.sectionId) }
+            val (doc, calcDoc) = withContext(dbDispatcher) {
+                store.loadSectionDocument(nextKey.sectionId) to store.loadCalcDocument(nextKey.notebookId, nextKey.sectionId)
+            }
             if (syncClient.isConnected()) pendingSnapshotKey = nextKey
             emitDocumentLoad(nextKey, doc)
+            calcController.loadDocument(calcDoc)
         }
     }
 
@@ -1054,6 +1089,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     override fun onCleared() {
+        pix2TextOcrBackend.close()
         lanDiscovery.stop()
         syncClient.close()
         internetSyncClient.close()

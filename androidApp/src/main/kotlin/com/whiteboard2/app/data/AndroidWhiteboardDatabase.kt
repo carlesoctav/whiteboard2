@@ -49,5 +49,10 @@ class AndroidWhiteboardDatabase(context: Context) : SQLiteOpenHelper(
         db.execSQL(CREATE_SYNC_OUTBOX_DDL)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        for (sql in WhiteboardSchema.ALL_DDL) {
+            db.execSQL(sql)
+        }
+        db.execSQL(CREATE_SYNC_OUTBOX_DDL)
+    }
 }

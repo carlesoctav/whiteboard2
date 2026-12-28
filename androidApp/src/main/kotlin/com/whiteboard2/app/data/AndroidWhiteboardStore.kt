@@ -3,6 +3,7 @@ package com.whiteboard2.app.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import com.whiteboard2.calc.CalcDocument
 import com.whiteboard2.db.WhiteboardSchema
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_ID
@@ -1158,6 +1159,38 @@ class AndroidWhiteboardStore(context: Context) {
             )
             enqueueSectionRow(db, pending, sectionId, now)
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Calc documents persistence (sync-ready & MCP-ready JSON in SQLite)
+    // ---------------------------------------------------------------------------------------
+
+    fun loadCalcDocument(notebookId: String, sectionId: String): CalcDocument = synchronized(dbLock) {
+        val db = readyDb()
+        db.rawQuery(
+            "SELECT doc_json FROM calc_documents WHERE notebook_id = ? AND section_id = ?",
+            arrayOf(notebookId, sectionId),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                CalcDocument.fromJson(c.getString(0))
+            } else {
+                CalcDocument(notebookId = notebookId, sectionId = sectionId)
+            }
+        }
+    }
+
+    fun saveCalcDocument(doc: CalcDocument) = synchronized(dbLock) {
+        val db = readyDb()
+        val now = if (doc.updatedAt > 0L) doc.updatedAt else System.currentTimeMillis()
+        val toSave = if (doc.updatedAt == now) doc else doc.copy(updatedAt = now)
+        val values = ContentValues().apply {
+            put("notebook_id", toSave.notebookId)
+            put("section_id", toSave.sectionId)
+            put("doc_json", toSave.toJson())
+            put("updated_at", now)
+        }
+        db.insertWithOnConflict("calc_documents", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        Unit
     }
 
     // ---------------------------------------------------------------------------------------

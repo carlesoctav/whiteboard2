@@ -40,6 +40,9 @@ android {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
+    jniLibs {
+      useLegacyPackaging = true
+    }
   }
 }
 
@@ -70,7 +73,9 @@ dependencies {
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.okhttp)
+  implementation(libs.onnxruntime.android)
   implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
   testImplementation(libs.junit)
+  testImplementation(libs.onnxruntime.jvm)
 }

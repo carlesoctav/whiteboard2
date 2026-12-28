@@ -55,6 +55,7 @@ import com.whiteboard2.app.notebooklm.NotebookLmAuthSettingsDialog
 import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
 import com.whiteboard2.app.toInk
 import com.whiteboard2.app.toWb
+import com.whiteboard2.app.ui.calc.WoxiCalcOverlay
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
 import com.whiteboard2.app.ui.export.PageSelectionModal
 import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
@@ -98,6 +99,8 @@ fun AndroidWhiteboardScreen(
     val notebookLmIsTesting by viewModel.notebookLmIsTesting.collectAsStateWithLifecycle()
     val discoveredHosts by viewModel.discoveredHosts.collectAsStateWithLifecycle()
     val docLoadEvent by viewModel.documentLoadEvent.collectAsStateWithLifecycle()
+    val calcUiState by viewModel.calcUiState.collectAsStateWithLifecycle()
+    val pix2TextModelState by viewModel.pix2TextModelState.collectAsStateWithLifecycle()
     val extendedColors = LocalWhiteboardColors.current
 
     val penConfigStore = remember(context) { PenConfigStore(context) }
@@ -126,6 +129,7 @@ fun AndroidWhiteboardScreen(
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     var showPenConfigModal by remember { mutableStateOf(false) }
     var showPdfReader by remember { mutableStateOf(false) }
+    var showWoxiCalc by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var learningTarget by remember { mutableStateOf<String?>(null) }
     var lastDetectedNote by remember { mutableStateOf<String?>(null) }
@@ -368,6 +372,7 @@ fun AndroidWhiteboardScreen(
     val currentShowPenConfig by rememberUpdatedState(showPenConfigModal)
     val currentShowDeleteConfirm by rememberUpdatedState(showDeletePageConfirm)
     val currentShowPdfReader by rememberUpdatedState(showPdfReader)
+    val currentShowWoxiCalc by rememberUpdatedState(showWoxiCalc)
     val currentShowQrScanner by rememberUpdatedState(showQrScanner)
 
     DisposableEffect(Unit) {
@@ -405,6 +410,7 @@ fun AndroidWhiteboardScreen(
                 !currentShowPenConfig &&
                 !currentShowDeleteConfirm &&
                 !currentShowPdfReader &&
+                !currentShowWoxiCalc &&
                 !currentShowQrScanner
             if (!onCanvas) {
                 return@onRegisterPenKeyHandler false
@@ -439,6 +445,7 @@ fun AndroidWhiteboardScreen(
     val anyOverlayOpen = showDeletePageConfirm ||
         showPenConfigModal ||
         showPdfReader ||
+        showWoxiCalc ||
         showQrScanner ||
         uiState.exportPreviewDocument != null ||
         uiState.showMirrorModal ||
@@ -456,6 +463,7 @@ fun AndroidWhiteboardScreen(
                 showPenConfigModal = false
             }
             showPdfReader -> showPdfReader = false
+            showWoxiCalc -> showWoxiCalc = false
             uiState.showNotebookLmAuthDialog -> viewModel.dismissNotebookLmAuthDialog()
             uiState.showNotebookLmDialog -> viewModel.dismissNotebookLmDialog()
             uiState.exportPreviewDocument != null -> viewModel.dismissExportModal()
@@ -519,7 +527,7 @@ fun AndroidWhiteboardScreen(
                         isToolbarVisible = true
                         showQuickUtils = true
                     }
-                    onSwipeUpRequested = { showPdfReader = true }
+                    onSwipeUpRequested = { showWoxiCalc = true }
                     onSwipeDownRequested = null
                     onStylusButtonTriggered = { action ->
                         executePenButtonAction(action)
@@ -1025,6 +1033,37 @@ fun AndroidWhiteboardScreen(
                     learningTarget = null
                     showPenConfigModal = false
                 },
+            )
+        }
+
+        // Swipe-Up 2-Part Scientific / Woxi Calc Sheet Overlay
+        if (showWoxiCalc) {
+            WoxiCalcOverlay(
+                uiState = calcUiState,
+                modelState = pix2TextModelState,
+                isDark = uiState.isDark,
+                penOnlyMode = penOnlyMode,
+                penBindings = penBindings,
+                onDownloadModel = viewModel::downloadPix2TextModel,
+                onToggleAutoOcr = viewModel.calcController::setAutoOcrEnabled,
+                onCycleAutoOcrDelay = viewModel.calcController::cycleAutoOcrDelay,
+                onRunActiveCell = viewModel.calcController::runActiveCell,
+                onRecognizeNow = viewModel.calcController::recognizeActiveCellNow,
+                onAddCell = viewModel.calcController::addCell,
+                onSelectCell = viewModel.calcController::selectCell,
+                onDeleteCell = viewModel.calcController::deleteCell,
+                onUpdateWoxiOverride = viewModel.calcController::updateWoxiOverride,
+                onRunCellDirect = viewModel.calcController::runCellDirect,
+                onApplyModifierToCell = viewModel.calcController::applyModifierToCell,
+                onTriggerAction = viewModel.calcController::triggerAction,
+                onWritingStateChanged = viewModel.calcController::onWritingStateChanged,
+                onStrokesChanged = viewModel.calcController::onActiveCellStrokesChanged,
+                onCopyOutput = viewModel::copyTextToClipboard,
+                onSwitchToPdf = {
+                    showWoxiCalc = false
+                    showPdfReader = true
+                },
+                onClose = { showWoxiCalc = false },
             )
         }
 

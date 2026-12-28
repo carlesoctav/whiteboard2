@@ -20,6 +20,7 @@ mcpKotlinSdk = "0.14.0"
 pdfbox = "3.0.8"
 logback = "1.5.38"
 shadow = "9.4.3"
+onnxruntime = "1.32.0"
 
 [libraries]
 compose-material-icons-extended = { module = "org.jetbrains.compose.material:material-icons-extended", version.ref = "composeMaterialIcons" }
@@ -64,6 +65,8 @@ ktor-server-test-host = { module = "io.ktor:ktor-server-test-host", version.ref 
 mcp-kotlin-sdk = { module = "io.modelcontextprotocol:kotlin-sdk", version.ref = "mcpKotlinSdk" }
 pdfbox = { module = "org.apache.pdfbox:pdfbox", version.ref = "pdfbox" }
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
+onnxruntime-jvm = { module = "com.microsoft.onnxruntime:onnxruntime", version.ref = "onnxruntime" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
