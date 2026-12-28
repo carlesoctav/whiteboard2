@@ -167,6 +167,24 @@ object WhiteboardSchema {
         )
     """
 
+    /** Copies of calc documents that could not be read, kept because the next save replaces the original row. */
+    const val CREATE_CALC_DOCUMENTS_UNREADABLE = """
+        CREATE TABLE IF NOT EXISTS calc_documents_unreadable (
+            notebook_id TEXT NOT NULL,
+            section_id TEXT NOT NULL,
+            doc_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (notebook_id, section_id, updated_at)
+        )
+    """
+
+    /** Arguments: notebook id, section id. */
+    const val KEEP_UNREADABLE_CALC_DOCUMENT = """
+        INSERT OR IGNORE INTO calc_documents_unreadable (notebook_id, section_id, doc_json, updated_at)
+            SELECT notebook_id, section_id, doc_json, updated_at FROM calc_documents
+            WHERE notebook_id = ? AND section_id = ?
+    """
+
     val ALL_DDL: List<String> = listOf(
         CREATE_NOTEBOOKS,
         CREATE_SOURCES,
@@ -179,6 +197,7 @@ object WhiteboardSchema {
         CREATE_IDX_PAGE_IMAGES_PAGE,
         CREATE_APP_META,
         CREATE_CALC_DOCUMENTS,
+        CREATE_CALC_DOCUMENTS_UNREADABLE,
     )
 
     val ADDITIVE_COLUMNS: List<ColumnMigration> = listOf(

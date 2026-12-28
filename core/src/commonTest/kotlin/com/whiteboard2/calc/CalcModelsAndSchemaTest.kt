@@ -6,6 +6,7 @@ import com.whiteboard2.model.WbStroke
 import com.whiteboard2.model.WbTool
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class CalcModelsAndSchemaTest {
@@ -75,8 +76,17 @@ class CalcModelsAndSchemaTest {
         assertTrue(WhiteboardSchema.CREATE_CALC_DOCUMENTS.contains("doc_json TEXT NOT NULL"))
         assertTrue(WhiteboardSchema.CREATE_CALC_DOCUMENTS.contains("updated_at INTEGER NOT NULL"))
         assertTrue(WhiteboardSchema.CREATE_CALC_DOCUMENTS.contains("PRIMARY KEY (notebook_id, section_id)"))
+        assertTrue(allDdl.contains("CREATE TABLE IF NOT EXISTS calc_documents_unreadable"))
         assertTrue(allDdl.contains("CREATE TABLE IF NOT EXISTS notebooks"))
         assertTrue(allDdl.contains("CREATE TABLE IF NOT EXISTS strokes"))
         assertTrue(allDdl.contains("CREATE TABLE IF NOT EXISTS app_meta"))
+    }
+
+    @Test
+    fun damagedDocumentsFailWithTheExceptionTheStoreHandles() {
+        val json = CalcDocument(notebookId = "nb", sectionId = "sec").toJson()
+        for (damaged in listOf("", "{", json.dropLast(5), json.replace("\"nb\"", "null"))) {
+            assertFailsWith<IllegalArgumentException> { CalcDocument.fromJson(damaged) }
+        }
     }
 }

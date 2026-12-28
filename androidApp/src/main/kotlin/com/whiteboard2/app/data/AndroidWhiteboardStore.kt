@@ -3,6 +3,7 @@ package com.whiteboard2.app.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.util.Log
 import com.whiteboard2.calc.CalcDocument
 import com.whiteboard2.db.WhiteboardSchema
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
@@ -653,6 +654,8 @@ class AndroidWhiteboardStore(context: Context) {
                     "(SELECT id FROM sections WHERE source = ? AND notebook_id = ?)",
                 arrayOf(LOCAL, LOCAL, notebookId),
             )
+            db.delete("calc_documents", "notebook_id = ?", arrayOf(notebookId))
+            db.delete("calc_documents_unreadable", "notebook_id = ?", arrayOf(notebookId))
             db.delete("notebooks", "source = ? AND id = ?", arrayOf(LOCAL, notebookId))
             maybeEnqueue(db, pending, WbOpPayload.DeleteNotebook(notebookId, now), now)
             if (count(db, "SELECT COUNT(*) FROM notebooks WHERE source = ? AND deleted_at = 0", LOCAL) == 0) {
@@ -732,6 +735,8 @@ class AndroidWhiteboardStore(context: Context) {
         db.transaction {
             db.delete("strokes", "source = ? AND section_id = ?", arrayOf(LOCAL, sectionId))
             db.delete("page_images", "source = ? AND section_id = ?", arrayOf(LOCAL, sectionId))
+            db.delete("calc_documents", "notebook_id = ? AND section_id = ?", arrayOf(notebookId, sectionId))
+            db.delete("calc_documents_unreadable", "notebook_id = ? AND section_id = ?", arrayOf(notebookId, sectionId))
             db.delete("sections", "source = ? AND id = ? AND notebook_id = ?", arrayOf(LOCAL, sectionId, notebookId))
             maybeEnqueue(db, pending, WbOpPayload.DeleteSection(sectionId, now), now)
             val remaining = count(
@@ -1165,17 +1170,26 @@ class AndroidWhiteboardStore(context: Context) {
     // Calc documents persistence (sync-ready & MCP-ready JSON in SQLite)
     // ---------------------------------------------------------------------------------------
 
+    /**
+     * A document that cannot be read opens as an empty one, so the section stays usable. The next save replaces its row,
+     * so its content is first copied to `calc_documents_unreadable`.
+     */
     fun loadCalcDocument(notebookId: String, sectionId: String): CalcDocument = synchronized(dbLock) {
         val db = readyDb()
-        db.rawQuery(
+        val json = db.rawQuery(
             "SELECT doc_json FROM calc_documents WHERE notebook_id = ? AND section_id = ?",
             arrayOf(notebookId, sectionId),
         ).use { c ->
-            if (c.moveToFirst()) {
-                CalcDocument.fromJson(c.getString(0))
-            } else {
-                CalcDocument(notebookId = notebookId, sectionId = sectionId)
-            }
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+        val empty = CalcDocument(notebookId = notebookId, sectionId = sectionId)
+        if (json == null) return empty
+        try {
+            CalcDocument.fromJson(json)
+        } catch (e: IllegalArgumentException) {
+            Log.e("AndroidWhiteboardStore", "Unreadable calc document in section $sectionId, keeping a copy", e)
+            db.execSQL(WhiteboardSchema.KEEP_UNREADABLE_CALC_DOCUMENT, arrayOf(notebookId, sectionId))
+            empty
         }
     }
 
