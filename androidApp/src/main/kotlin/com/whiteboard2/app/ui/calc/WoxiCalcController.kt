@@ -93,10 +93,18 @@ class WoxiCalcController(
 
     private var lastSavedDocument: CalcDocument? = null
 
+    /**
+     * Set by the writing pad while it is shown. Has to report, through [onCellStrokesChanged] and
+     * before it returns, the strokes that the pad has not reported yet. Called before the pad gets
+     * another cell or document.
+     */
+    var commitPadStrokes: (() -> Unit)? = null
+
     private val _state = MutableStateFlow(WoxiCalcUiState())
     val state: StateFlow<WoxiCalcUiState> = _state.asStateFlow()
 
     fun loadDocument(doc: CalcDocument) {
+        commitPadStrokes?.invoke()
         cancelAsyncWork()
         flushSave()
 
@@ -127,6 +135,7 @@ class WoxiCalcController(
 
     fun selectCell(cellId: String) {
         if (cellId == _state.value.activeCellId || findCell(cellId) == null) return
+        commitPadStrokes?.invoke()
         updateState { prev ->
             prev.copy(
                 activeCellId = cellId,
@@ -138,6 +147,7 @@ class WoxiCalcController(
     }
 
     fun addCell() {
+        commitPadStrokes?.invoke()
         val newCell = CalcCell(
             id = idGenerator(),
             order = _state.value.activePage.cells.size,

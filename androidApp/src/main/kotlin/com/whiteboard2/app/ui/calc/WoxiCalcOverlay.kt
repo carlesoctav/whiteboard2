@@ -148,7 +148,8 @@ fun WoxiCalcOverlay(
     onApplyModifierToCell: (cellId: String, modifier: CalcModifier) -> Unit,
     onTriggerAction: (CalcActionSuggestion) -> Unit,
     onWritingStateChanged: (Boolean) -> Unit,
-    onStrokesChanged: (List<com.whiteboard2.model.WbStroke>) -> Unit,
+    onStrokesChanged: (cellId: String, strokes: List<com.whiteboard2.model.WbStroke>) -> Unit,
+    onRegisterStrokeCommitter: ((() -> Unit)?) -> Unit,
     onCopyOutput: (String) -> Unit,
     onRegisterPenActionHandler: (((PenButtonAction) -> Unit)?) -> Unit,
     onSwitchToPdf: () -> Unit,
@@ -188,9 +189,17 @@ fun WoxiCalcOverlay(
         onDispose { onRegisterPenActionHandler(null) }
     }
 
+    // The controller asks for waiting strokes before it switches cells or documents. Closing Calc
+    // detaches the pad, which commits them as well.
+    DisposableEffect(Unit) {
+        onRegisterStrokeCommitter { padCanvasRef?.commitPendingStrokes() }
+        onDispose { onRegisterStrokeCommitter(null) }
+    }
+
     // Reload active cell's strokes into InkCanvasView whenever selection/document changes.
     LaunchedEffect(padCanvasRef, uiState.padLoadVersion) {
         val canvas = padCanvasRef ?: return@LaunchedEffect
+        canvas.commitPendingStrokes() // written after the switch, on the cell that was still shown
         val strokes = uiState.activeCell?.strokes.orEmpty().map { it.toInk() }
         canvas.loadDocument(
             InkDocument(
@@ -365,8 +374,10 @@ fun WoxiCalcOverlay(
                                         currentOnWritingStateChanged(writing)
                                     }
                                     this.onDocumentMutated = {
-                                        val strokes = exportDocument().pages.first().strokes.map { it.toWb() }
-                                        currentOnStrokesChanged(strokes)
+                                        // The page id is the cell the pad has loaded. After a cell switch that
+                                        // is not yet the active cell. Ids that are no cell are ignored.
+                                        val page = exportDocument().pages.first()
+                                        currentOnStrokesChanged(page.id, page.strokes.map { it.toWb() })
                                     }
                                     this.onUndoRedoStateChanged = { canUndo, _ ->
                                         padCanUndo = canUndo

@@ -437,6 +437,7 @@ fun AndroidWhiteboardScreen(
             onRegisterPenKeyHandler(null)
             viewModel.activeDocumentProvider = null
             viewModel.activeSyncDocumentProvider = null
+            viewModel.commitCanvasStrokes = null
             viewModel.markDocumentApplied(null)
         }
     }
@@ -596,6 +597,7 @@ fun AndroidWhiteboardScreen(
                     canvasViewRef = this
                     viewModel.activeDocumentProvider = { exportDocument() }
                     viewModel.activeSyncDocumentProvider = { exportSyncDocument() }
+                    viewModel.commitCanvasStrokes = { commitPendingStrokes() }
                 }
             },
         )
@@ -1139,7 +1141,8 @@ private fun WoxiCalcHost(
         onApplyModifierToCell = calc::applyModifierToCell,
         onTriggerAction = calc::triggerAction,
         onWritingStateChanged = calc::onWritingStateChanged,
-        onStrokesChanged = calc::onActiveCellStrokesChanged,
+        onStrokesChanged = calc::onCellStrokesChanged,
+        onRegisterStrokeCommitter = { calc.commitPadStrokes = it },
         onCopyOutput = viewModel::copyTextToClipboard,
         onRegisterPenActionHandler = onRegisterPenActionHandler,
         onSwitchToPdf = onSwitchToPdf,

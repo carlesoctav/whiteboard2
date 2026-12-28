@@ -240,6 +240,31 @@ internal fun buildStrokeInputBatch(
     return if (batch.isEmpty()) null else batch
 }
 
+/** Inputs recorded from MotionEvents, turned into the batch that androidx.ink builds from them. */
+internal fun buildRecordedInputBatch(
+    points: List<InkPoint>,
+    toolType: InputToolType,
+    strokeUnitLengthCm: Float,
+): StrokeInputBatch? {
+    val batch = MutableStrokeInputBatch()
+    for (pt in points) {
+        // Ink also skips inputs that the batch rejects, such as duplicates.
+        runCatching {
+            batch.add(
+                type = toolType,
+                x = pt.x,
+                y = pt.y,
+                elapsedTimeMillis = pt.elapsedTimeMillis,
+                strokeUnitLengthCm = strokeUnitLengthCm,
+                pressure = pt.pressure,
+                tiltRadians = pt.tiltRadians,
+                orientationRadians = pt.orientationRadians,
+            )
+        }
+    }
+    return if (batch.isEmpty()) null else batch
+}
+
 internal fun extractInkPoints(stroke: Stroke): List<InkPoint> {
     val inputs = stroke.inputs
     val count = inputs.size
