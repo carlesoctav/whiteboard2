@@ -7,10 +7,11 @@ plugins {
 android {
   namespace = "com.whiteboard2.app"
   compileSdk = 36
+  compileSdkExtension = 19 // androidx.pdf needs it
 
   defaultConfig {
     applicationId = "com.whiteboard2.app"
-    minSdk = 26
+    minSdk = 28
     targetSdk = 36
     versionCode = 1
     versionName = "0.1.0"
@@ -71,6 +72,11 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.okhttp)
   implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+  implementation("androidx.pdf:pdf-viewer:1.0.0-beta01")
+  implementation("androidx.pdf:pdf-document-service:1.0.0-beta01")
+
+  debugImplementation("androidx.compose.ui:ui-tooling:1.11.2")
+  debugImplementation("androidx.compose.ui:ui-tooling-preview:1.11.2")
 
   testImplementation(libs.junit)
 }

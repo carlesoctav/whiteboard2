@@ -3,8 +3,6 @@ package com.whiteboard2.ui.connect
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,18 +11,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
@@ -57,7 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
 import com.whiteboard2.sync.DiscoveredHost
 import com.whiteboard2.sync.SyncConnectionState
-import com.whiteboard2.ui.common.PlatformBackHandler
+import com.whiteboard2.ui.common.InWindowPanel
 import com.whiteboard2.ui.icons.SyncIcons
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardExtendedColors
@@ -86,84 +77,26 @@ fun MirrorToDesktopModal(
     mode: MirrorModalMode,
     onDismiss: () -> Unit,
 ) {
-    PlatformBackHandler(onBack = onDismiss)
     val extended = LocalWhiteboardColors.current
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.56f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.Center,
+    InWindowPanel(
+        title = when (mode) {
+            is MirrorModalMode.AndroidClient -> "Mirror to desktop"
+            is MirrorModalMode.DesktopServer -> "Mirror from tablet"
+        },
+        icon = SyncIcons.MirrorToDesktop,
+        onDismiss = onDismiss,
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier
-                .padding(20.dp)
-                .widthIn(max = 540.dp)
-                .fillMaxWidth()
-                .imePadding()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                ),
-        ) {
-            Column(
-                modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = SyncIcons.MirrorToDesktop,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(24.dp),
-                    )
-                    Text(
-                        text = when (mode) {
-                            is MirrorModalMode.AndroidClient -> "Mirror to Desktop"
-                            is MirrorModalMode.DesktopServer -> "Mirror from Tablet"
-                        },
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(44.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close",
-                        )
-                    }
-                }
+        LanStatusCard(syncState = syncState, extended = extended)
 
-                LanStatusCard(syncState = syncState, extended = extended)
-
-                when (mode) {
-                    is MirrorModalMode.AndroidClient -> AndroidMirrorClientContent(
-                        syncState = syncState,
-                        mode = mode,
-                    )
-                    is MirrorModalMode.DesktopServer -> DesktopMirrorServerContent(
-                        mode = mode,
-                    )
-                }
-            }
+        when (mode) {
+            is MirrorModalMode.AndroidClient -> AndroidMirrorClientContent(
+                syncState = syncState,
+                mode = mode,
+            )
+            is MirrorModalMode.DesktopServer -> DesktopMirrorServerContent(
+                mode = mode,
+            )
         }
     }
 }
@@ -185,7 +118,7 @@ private fun LanStatusCard(
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(14.dp),
+        shape = MaterialTheme.shapes.medium,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -249,7 +182,7 @@ private fun AndroidMirrorClientContent(
                     },
                     enabled = syncState !is SyncConnectionState.Connecting,
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -325,7 +258,6 @@ private fun AndroidMirrorClientContent(
             label = { Text("WebSocket URL") },
             placeholder = { Text("ws://192.168.x.x:9876") },
             singleLine = true,
-            shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -339,7 +271,6 @@ private fun AndroidMirrorClientContent(
                     modifier = Modifier.size(18.dp),
                 )
             },
-            modifier = Modifier.heightIn(min = 44.dp),
         )
     }
 
@@ -353,8 +284,7 @@ private fun AndroidMirrorClientContent(
             OutlinedButton(
                 onClick = mode.onDisconnect,
                 modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp),
+                    .weight(1f),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.LinkOff,
@@ -370,8 +300,7 @@ private fun AndroidMirrorClientContent(
             onClick = { mode.onConnect(urlText.trim()) },
             enabled = urlText.isNotBlank() && syncState !is SyncConnectionState.Connecting,
             modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp),
+                .weight(1f),
         ) {
             Icon(
                 imageVector = Icons.Rounded.Link,
@@ -401,7 +330,7 @@ private fun DesktopMirrorServerContent(
         ) {
             Surface(
                 color = Color.White,
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.size(188.dp),
             ) {
@@ -425,7 +354,7 @@ private fun DesktopMirrorServerContent(
             mode.lanUrls.forEach { url ->
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.medium,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -445,7 +374,6 @@ private fun DesktopMirrorServerContent(
                         if (mode.onCopyUrl != null) {
                             IconButton(
                                 onClick = { mode.onCopyUrl.invoke(url) },
-                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCopy,
@@ -465,8 +393,7 @@ private fun DesktopMirrorServerContent(
             onClick = mode.onRunAdbReverse,
             enabled = !mode.isRunningAdbReverse,
             modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp),
+                .fillMaxWidth(),
         ) {
             Icon(
                 imageVector = Icons.Rounded.Usb,

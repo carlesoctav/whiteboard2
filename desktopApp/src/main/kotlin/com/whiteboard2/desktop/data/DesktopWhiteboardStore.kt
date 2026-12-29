@@ -1,6 +1,7 @@
 package com.whiteboard2.desktop.data
 
 import com.whiteboard2.db.WhiteboardSchema
+import com.whiteboard2.model.DEFAULT_PAPER_TEMPLATE
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_ID
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_NAME
@@ -353,7 +354,7 @@ class WorkspaceDb(
         )
         exec(
             "INSERT INTO pages(source, section_id, page_index, id, background) VALUES (?, ?, 0, ?, ?)",
-            source, id, newId("page"), WhiteboardSchema.paperTemplateToDb(WbPaperTemplate.DOTS),
+            source, id, newId("page"), WhiteboardSchema.paperTemplateToDb(DEFAULT_PAPER_TEMPLATE),
         )
     }
 

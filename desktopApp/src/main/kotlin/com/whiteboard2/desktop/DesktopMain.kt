@@ -7,12 +7,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,19 +45,20 @@ import com.whiteboard2.desktop.ui.exportActivePagePng
 import com.whiteboard2.model.WbTool
 import com.whiteboard2.ui.canvas.CanvasToolbar
 import com.whiteboard2.ui.canvas.DeletePageConfirmModal
+import com.whiteboard2.ui.common.MessageBar
 import com.whiteboard2.ui.connect.InternetSyncCallbacks
 import com.whiteboard2.ui.connect.InternetSyncModal
 import com.whiteboard2.ui.connect.MirrorModalMode
 import com.whiteboard2.ui.connect.MirrorToDesktopModal
-import com.whiteboard2.ui.notebook.NotebooksDrawerSheet
+import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardTheme
+import kotlinx.coroutines.delay
 import java.io.File
 import javax.swing.JFileChooser
 import javax.swing.SwingUtilities
 import javax.swing.filechooser.FileNameExtensionFilter
 import kotlin.concurrent.thread
-import kotlinx.coroutines.delay
 
 fun main() = application {
     val cache = remember { StrokeRenderCache() }
@@ -195,7 +194,7 @@ private fun DesktopWhiteboardApp(
 
     LaunchedEffect(vm.pdfSyncStatus) {
         val status = vm.pdfSyncStatus ?: return@LaunchedEffect
-        delay(if (status == "PDF synced") 2500 else 15_000)
+        delay(if (status == "Source synced") 2500 else 15_000)
         if (vm.pdfSyncStatus == status) vm.dismissPdfSyncStatus()
     }
 
@@ -223,7 +222,7 @@ private fun DesktopWhiteboardApp(
             onOpenNotebooks = { onShowNotebooksChange(true) },
             onSelectTool = { if (!vm.isActiveSourceReadOnly) vm.tool = it },
             onSelectSwatch = { if (!vm.isActiveSourceReadOnly) vm.swatchIndex = it },
-            onCycleSize = { if (!vm.isActiveSourceReadOnly) vm.cycleSize() },
+            onSelectSize = { if (!vm.isActiveSourceReadOnly) vm.sizeIndex = it },
             onUndo = { vm.undo() },
             onRedo = { vm.redo() },
             onCyclePaper = { vm.cyclePaper() },
@@ -231,7 +230,6 @@ private fun DesktopWhiteboardApp(
             onNextPage = { vm.setActivePage(vm.activePageIndex + 1) },
             onAddPage = { vm.addPage() },
             onRequestDeletePage = { if (!vm.isActiveSourceReadOnly) onShowDeletePageConfirmChange(true) },
-            onExportPdf = ::saveActivePagePng,
             onExportPng = ::saveActivePagePng,
             onOpenMirror = { onShowMirrorChange(true) },
             onOpenInternetSync = { onShowInternetSyncChange(true) },
@@ -244,7 +242,7 @@ private fun DesktopWhiteboardApp(
         )
 
         if (showNotebooks) {
-            NotebooksDrawerSheet(
+            NotebookLibrary(
                 notebooks = vm.manifest.notebooks,
                 activeNotebookId = vm.activeNotebookId,
                 activeSectionId = vm.activeSectionId,
@@ -302,7 +300,7 @@ private fun DesktopWhiteboardApp(
 
         if (vm.isActiveSourceReadOnly) {
             Surface(
-                shape = RoundedCornerShape(999.dp),
+                shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -320,10 +318,10 @@ private fun DesktopWhiteboardApp(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "Read-Only Mirror (Writer: ${vm.remoteWriterName})",
+                        text = "Read-only mirror (writer: ${vm.remoteWriterName})",
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }
@@ -341,55 +339,14 @@ private fun DesktopWhiteboardApp(
             )
         }
 
-        vm.pdfSyncStatus?.let { status ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 20.dp, bottom = 20.dp),
-            ) {
-                Text(
-                    text = status,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                )
-            }
-        }
-
-        vm.qalcError?.let { error ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 20.dp, start = 16.dp, end = 16.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                ) {
-                    Text(
-                        text = error,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    IconButton(
-                        onClick = { vm.dismissQalcError() },
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Dismiss",
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-        }
+        MessageBar(
+            message = vm.pdfSyncStatus,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+        )
+        MessageBar(
+            message = vm.qalcError,
+            onDismiss = { vm.dismissQalcError() },
+            modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+        )
     }
 }

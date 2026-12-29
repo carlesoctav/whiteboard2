@@ -134,12 +134,12 @@ class DesktopWhiteboardViewModel {
     private val pdfHttpServer = PdfHttpServer(
         pdfsDir = pdfsDir,
         onPdfTransferStarted = {
-            SwingUtilities.invokeLater { pdfSyncStatus = "Syncing PDF..." }
+            SwingUtilities.invokeLater { pdfSyncStatus = "Syncing source..." }
         },
         onPdfReceived = { sha256 ->
             SwingUtilities.invokeLater {
                 inFlightPdfRequests.remove(sha256)
-                pdfSyncStatus = "PDF synced"
+                pdfSyncStatus = "Source synced"
             }
         },
     )
@@ -808,10 +808,6 @@ class DesktopWhiteboardViewModel {
         val bg = activePage.background.next()
         applySetBackground(activeSource, activeSectionId, activePageIndex, bg)
         sendIfAndroid(SyncMessage.SetBackground(activeSectionId, activePageIndex, bg))
-    }
-
-    fun cycleSize() {
-        sizeIndex = (sizeIndex + 1) % INK_SIZES.size
     }
 
     val strokeColorHex: String get() = INK_PALETTE[swatchIndex].hexFor(!isDark)

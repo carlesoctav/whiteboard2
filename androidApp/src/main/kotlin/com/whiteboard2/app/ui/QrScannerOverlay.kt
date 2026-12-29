@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
@@ -119,7 +118,7 @@ fun QrScannerOverlay(
             ) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(24.dp),
+                    shape = MaterialTheme.shapes.large,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.widthIn(max = 420.dp),
                 ) {
@@ -129,7 +128,7 @@ fun QrScannerOverlay(
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         Text(
-                            text = "Camera Permission Needed",
+                            text = "Camera permission needed",
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -146,7 +145,7 @@ fun QrScannerOverlay(
                                 Text("Close")
                             }
                             Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
-                                Text("Grant Camera")
+                                Text("Allow camera")
                             }
                         }
                     }
@@ -157,7 +156,7 @@ fun QrScannerOverlay(
         // Top Bar
         Surface(
             color = Color.Black.copy(alpha = 0.65f),
-            shape = RoundedCornerShape(20.dp),
+            shape = MaterialTheme.shapes.large,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
@@ -173,14 +172,13 @@ fun QrScannerOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "Scan wb2-setup or WB2 QR Code",
+                    text = "Scan the pairing QR code",
                     style = MaterialTheme.typography.titleMedium,
                     color = Color.White,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(40.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -195,7 +193,7 @@ fun QrScannerOverlay(
         if (hasCameraPermission) {
             Surface(
                 color = Color.Black.copy(alpha = 0.65f),
-                shape = RoundedCornerShape(20.dp),
+                shape = MaterialTheme.shapes.large,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()

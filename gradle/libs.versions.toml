@@ -18,6 +18,7 @@ junit = "4.13.2"
 ktor = "3.4.5"
 mcpKotlinSdk = "0.14.0"
 pdfbox = "3.0.8"
+twelvemonkeys = "3.15.3"
 logback = "1.5.38"
 shadow = "9.4.3"
 
@@ -63,6 +64,7 @@ ktor-server-test-host = { module = "io.ktor:ktor-server-test-host", version.ref 
 
 mcp-kotlin-sdk = { module = "io.modelcontextprotocol:kotlin-sdk", version.ref = "mcpKotlinSdk" }
 pdfbox = { module = "org.apache.pdfbox:pdfbox", version.ref = "pdfbox" }
+imageio-webp = { module = "com.twelvemonkeys.imageio:imageio-webp", version.ref = "twelvemonkeys" }
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
 
 [plugins]

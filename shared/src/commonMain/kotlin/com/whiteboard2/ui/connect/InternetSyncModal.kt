@@ -2,28 +2,20 @@ package com.whiteboard2.ui.connect
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -59,7 +51,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.whiteboard2.ui.common.PlatformBackHandler
+import com.whiteboard2.ui.common.InWindowPanel
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardExtendedColors
 
@@ -105,82 +97,20 @@ fun InternetSyncModal(
     callbacks: InternetSyncCallbacks,
     onDismiss: () -> Unit,
 ) {
-    PlatformBackHandler(onBack = onDismiss)
     val extended = LocalWhiteboardColors.current
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.56f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier
-                .padding(20.dp)
-                .widthIn(max = 520.dp)
-                .fillMaxWidth()
-                .imePadding()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                ),
-        ) {
-            Column(
-                modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CloudSync,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(24.dp),
-                    )
-                    Text(
-                        text = "Internet Sync",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(44.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close",
-                        )
-                    }
-                }
-
-                if (state.paired) {
-                    PairedInternetSyncContent(
-                        state = state,
-                        callbacks = callbacks,
-                        extended = extended,
-                    )
-                } else {
-                    UnpairedInternetSyncContent(
-                        state = state,
-                        callbacks = callbacks,
-                    )
-                }
-            }
+    InWindowPanel(title = "Internet sync", icon = Icons.Rounded.CloudSync, onDismiss = onDismiss) {
+        if (state.paired) {
+            PairedInternetSyncContent(
+                state = state,
+                callbacks = callbacks,
+                extended = extended,
+            )
+        } else {
+            UnpairedInternetSyncContent(
+                state = state,
+                callbacks = callbacks,
+            )
         }
     }
 }
@@ -194,7 +124,7 @@ private fun UnpairedInternetSyncContent(
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.medium,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -210,15 +140,14 @@ private fun UnpairedInternetSyncContent(
 
             if (!state.error.isNullOrBlank()) {
                 Surface(
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = state.error,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(10.dp),
                     )
                 }
@@ -229,8 +158,7 @@ private fun UnpairedInternetSyncContent(
                     onClick = callbacks.onScanQrCode,
                     enabled = !state.isBusy,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp),
+                        .fillMaxWidth(),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.QrCodeScanner,
@@ -238,7 +166,7 @@ private fun UnpairedInternetSyncContent(
                         modifier = Modifier.size(20.dp),
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Scan QR Code")
+                    Text("Scan QR code")
                 }
 
                 Row(
@@ -259,10 +187,9 @@ private fun UnpairedInternetSyncContent(
             OutlinedTextField(
                 value = tokenInput,
                 onValueChange = { tokenInput = it },
-                label = { Text("Invitation Token") },
+                label = { Text("Invitation token") },
                 placeholder = { Text("wb2-setup:... or WB2:...") },
                 singleLine = true,
-                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -278,15 +205,14 @@ private fun UnpairedInternetSyncContent(
                     },
                     enabled = pairEnabled,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 46.dp),
+                        .fillMaxWidth(),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Key,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(8.dp))
                     Text(if (state.isBusy) "Pairing…" else "Pair")
                 }
             } else {
@@ -300,15 +226,14 @@ private fun UnpairedInternetSyncContent(
                     },
                     enabled = pairEnabled,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
+                        .fillMaxWidth(),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Key,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(8.dp))
                     Text(if (state.isBusy) "Pairing…" else "Pair")
                 }
             }
@@ -327,7 +252,7 @@ private fun PairedInternetSyncContent(
     // Status + Server Origin Badge + Role
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(16.dp),
+        shape = MaterialTheme.shapes.medium,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -369,7 +294,7 @@ private fun PairedInternetSyncContent(
             ) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(999.dp),
+                    shape = CircleShape,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.weight(1f, fill = false),
                 ) {
@@ -414,8 +339,7 @@ private fun PairedInternetSyncContent(
                     onClick = callbacks.onSyncNow,
                     enabled = !state.isBusy,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp),
+                        .fillMaxWidth(),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -423,7 +347,7 @@ private fun PairedInternetSyncContent(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text(if (state.isBusy) "Syncing…" else "Sync Now")
+                    Text(if (state.isBusy) "Syncing…" else "Sync now")
                 }
             }
         }
@@ -437,22 +361,21 @@ private fun PairedInternetSyncContent(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "Reader Invite",
+                text = "Reader invite",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             OutlinedButton(
                 onClick = callbacks.onCreateInvite,
                 enabled = !state.isBusy,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.QrCode2,
                     contentDescription = null,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(18.dp),
                 )
-                Spacer(Modifier.width(6.dp))
-                Text("Create Reader Invite")
+                Spacer(Modifier.width(8.dp))
+                Text("Create invite")
             }
         }
 
@@ -464,7 +387,7 @@ private fun PairedInternetSyncContent(
                 ) {
                     Surface(
                         color = Color.White,
-                        shape = RoundedCornerShape(16.dp),
+                        shape = MaterialTheme.shapes.medium,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.size(184.dp),
                     ) {
@@ -479,7 +402,7 @@ private fun PairedInternetSyncContent(
             }
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(12.dp),
+                shape = MaterialTheme.shapes.medium,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -501,7 +424,6 @@ private fun PairedInternetSyncContent(
                     if (callbacks.onCopyText != null) {
                         IconButton(
                             onClick = { callbacks.onCopyText.invoke(state.activeInviteCode) },
-                            modifier = Modifier.size(36.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.ContentCopy,
@@ -535,7 +457,7 @@ private fun PairedInternetSyncContent(
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = "Paired Devices (${state.devices.size})",
+                    text = "Paired devices (${state.devices.size})",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -543,7 +465,6 @@ private fun PairedInternetSyncContent(
             IconButton(
                 onClick = callbacks.onRefreshDevices,
                 enabled = !state.isBusy,
-                modifier = Modifier.size(36.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
@@ -573,15 +494,14 @@ private fun PairedInternetSyncContent(
         }
     }
 
-    // 2-step Unbind Server (keeps local DB untouched)
+    // 2-step Unbind server (keeps local DB untouched)
     if (callbacks.onUnbind != null) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         if (confirmUnbind) {
             Surface(
-                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -593,7 +513,7 @@ private fun PairedInternetSyncContent(
                     Text(
                         text = "Unbind this server? Local notes stay completely untouched.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -602,8 +522,7 @@ private fun PairedInternetSyncContent(
                         OutlinedButton(
                             onClick = { confirmUnbind = false },
                             modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 44.dp),
+                                .weight(1f),
                         ) {
                             Text("Cancel")
                         }
@@ -617,10 +536,9 @@ private fun PairedInternetSyncContent(
                                 contentColor = MaterialTheme.colorScheme.onError,
                             ),
                             modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 44.dp),
+                                .weight(1f),
                         ) {
-                            Text("Confirm Unbind")
+                            Text("Unbind")
                         }
                     }
                 }
@@ -633,8 +551,7 @@ private fun PairedInternetSyncContent(
                     contentColor = MaterialTheme.colorScheme.error,
                 ),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 44.dp),
+                    .fillMaxWidth(),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.LinkOff,
@@ -642,7 +559,7 @@ private fun PairedInternetSyncContent(
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("Unbind Server")
+                Text("Unbind server")
             }
         }
     }
@@ -663,7 +580,7 @@ private fun RolePill(role: String) {
     }
     Surface(
         color = bg,
-        shape = RoundedCornerShape(999.dp),
+        shape = CircleShape,
     ) {
         Text(
             text = role,
@@ -675,6 +592,7 @@ private fun RolePill(role: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PairedDeviceCard(
     device: InternetSyncDeviceItem,
@@ -689,7 +607,7 @@ private fun PairedDeviceCard(
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -721,41 +639,33 @@ private fun PairedDeviceCard(
                 RolePill(role = device.role)
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!isWriter && selfIsWriter && !device.isSelf) {
                     OutlinedButton(
                         onClick = onHandoff,
                         enabled = !isBusy,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 34.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SwapHoriz,
                             contentDescription = null,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Handoff", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Hand off")
                     }
                 }
                 if (!isWriter && (!selfIsWriter || device.isSelf)) {
                     OutlinedButton(
                         onClick = onHandoff,
                         enabled = !isBusy,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 34.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SwapHoriz,
                             contentDescription = null,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Accept Handoff", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Accept handoff")
                     }
                 }
                 if (!isWriter) {
@@ -763,28 +673,23 @@ private fun PairedDeviceCard(
                         onClick = onForceTakeover,
                         enabled = !isBusy,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 34.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Warning,
                             contentDescription = null,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Promote", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Promote")
                     }
                 }
-                Spacer(Modifier.weight(1f))
                 if (!device.isSelf) {
                     TextButton(
                         onClick = onRevoke,
                         enabled = !isBusy,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 34.dp),
                     ) {
-                        Text("Revoke", style = MaterialTheme.typography.labelMedium)
+                        Text("Revoke")
                     }
                 }
             }

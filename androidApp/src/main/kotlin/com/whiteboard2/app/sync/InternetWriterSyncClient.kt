@@ -353,7 +353,7 @@ class InternetWriterSyncClient(
             scope.launch { uploadAllExistingBlobsAsync(creds) }
             startLoops()
             runCatching { listDevices() }
-            onToast("Paired as WRITER (epoch ${creds.writerEpoch})")
+            onToast("Paired. This device is the writer.")
             resp
         } catch (t: Throwable) {
             recordError(t)
@@ -413,7 +413,7 @@ class InternetWriterSyncClient(
                 }
                 startLoops()
                 runCatching { listDevices() }
-                onToast("Joined as ${creds.role}")
+                onToast(if (creds.role == DeviceRole.WRITER) "Joined. This device is the writer." else "Joined as a reader")
                 creds
             } catch (t: Throwable) {
                 recordError(t)
@@ -641,7 +641,7 @@ class InternetWriterSyncClient(
                 lastError = msg,
             )
         }
-        onToast("Writer conflict: demoted to read-only warning; local notes preserved")
+        onToast("Another device is now the writer. Your notes here are safe.")
     }
 
     // ---------------------------------------------------------------------------------------
@@ -712,9 +712,12 @@ class InternetWriterSyncClient(
         val creds = credentialStore.load()
         if (!creds.isPaired || creds.role != DeviceRole.WRITER || _state.value.isDemotedConflict) return
         scope.launch {
-            runCatching { uploadBlobBytes(creds, sha256, "image/png", pngBytes) }
+            runCatching { uploadBlobBytes(creds, sha256, imageContentType(pngBytes), pngBytes) }
         }
     }
+
+    private fun imageContentType(bytes: ByteArray): String =
+        if (bytes.size > 12 && String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP") "image/webp" else "image/png"
 
     private fun uploadAllExistingBlobsAsync(creds: InternetSyncCredentials) {
         for (sha in store.listAllSourceSha256s()) {
@@ -724,7 +727,7 @@ class InternetWriterSyncClient(
             }
         }
         for (img in store.listAllPageImageBlobs()) {
-            runCatching { uploadBlobBytes(creds, img.sha256, "image/png", img.pngBytes) }
+            runCatching { uploadBlobBytes(creds, img.sha256, imageContentType(img.pngBytes), img.pngBytes) }
         }
     }
 
@@ -1133,7 +1136,7 @@ class InternetWriterSyncClient(
                 )
             }
             listDevices()
-            onToast("Handed off Writer role (epoch ${resp.writerEpoch})")
+            onToast("Writer role handed off")
             resp
         } catch (t: Throwable) {
             recordError(t)
@@ -1181,7 +1184,7 @@ class InternetWriterSyncClient(
                     uploadBaselineSnapshot(updated)
                     store.recordOutboxOps = true
                     scope.launch { uploadAllExistingBlobsAsync(updated) }
-                    onToast("Promoted to WRITER (epoch ${updated.writerEpoch})")
+                    onToast("This device is now the writer")
                 } else {
                     store.recordOutboxOps = false
                 }

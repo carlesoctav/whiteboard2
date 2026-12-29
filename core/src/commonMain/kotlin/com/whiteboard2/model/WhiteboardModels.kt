@@ -54,6 +54,9 @@ enum class WbTool(val label: String) {
     CIRCLE("Circle"),
 }
 
+/** Paper for the first page of a new section. Later pages copy the page they are added from. */
+val DEFAULT_PAPER_TEMPLATE: WbPaperTemplate get() = WbPaperTemplate.RULED
+
 @Serializable
 enum class WbPaperTemplate(val label: String) {
     @SerialName("blank")

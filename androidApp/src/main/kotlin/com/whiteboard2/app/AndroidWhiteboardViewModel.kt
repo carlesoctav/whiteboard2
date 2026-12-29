@@ -501,6 +501,24 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         }
     }
 
+    /**
+     * Makes [sourceSha256] the current PDF and its notebook the open one, because the reader and its
+     * crop-to-canvas action both work on the open notebook. [onReady] runs once both are in place.
+     */
+    fun openNotebookSource(notebookId: String, sourceSha256: String, onReady: () -> Unit) {
+        viewModelScope.launch {
+            if (notebookId != _uiState.value.activeNotebookId) {
+                val sectionId = _uiState.value.notebooks.first { it.id == notebookId }.sections.first().id
+                activateSection(withContext(dbDispatcher) { store.setActiveSection(notebookId, sectionId) })
+            }
+            val manifest = withContext(dbDispatcher) { store.selectNotebookSource(notebookId, sourceSha256) }
+            applyManifestToState(manifest)
+            val nb = manifest.notebooks.first { it.id == notebookId }
+            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
+            onReady()
+        }
+    }
+
     fun removeNotebookSource(notebookId: String, sourceSha256: String) {
         viewModelScope.launch {
             val manifest = withContext(dbDispatcher) { store.removeNotebookSource(notebookId, sourceSha256) }
@@ -519,33 +537,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             val nb = manifest.notebooks.firstOrNull { it.id == notebookId } ?: return@launch
             syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
         }
-    }
-
-    fun pasteImageToActivePage(
-        pageIndex: Int,
-        pngBytes: ByteArray,
-        x: Float,
-        y: Float,
-        w: Float,
-        h: Float,
-    ) {
-        val section = sectionId()
-        val image = InkImage(
-            id = "img-${UUID.randomUUID()}",
-            x = x,
-            y = y,
-            width = w,
-            height = h,
-            pngBytes = pngBytes,
-        )
-        val wb = image.toWb()
-        val msg = SyncMessage.AddImage(sectionId = section, pageIndex = pageIndex, image = wb)
-        viewModelScope.launch(dbDispatcher) {
-            val sha = store.insertPageImage(section, pageIndex, wb)
-            internetSyncClient.uploadImageBlobAsync(sha, pngBytes)
-        }
-        _remoteCanvasEvents.tryEmit(msg)
-        syncClient.send(msg)
     }
 
     fun renameNotebook(notebookId: String, name: String) {
@@ -658,6 +649,16 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         val section = sectionId()
         viewModelScope.launch(dbDispatcher) { store.deleteStrokes(section, strokeIds) }
         syncClient.send(SyncMessage.EraseStrokes(section, pageIndex, strokeIds))
+    }
+
+    fun sendImageAdded(pageIndex: Int, image: InkImage) {
+        val section = sectionId()
+        val wb = image.toWb()
+        viewModelScope.launch(dbDispatcher) {
+            val sha = store.insertPageImage(section, pageIndex, wb)
+            internetSyncClient.uploadImageBlobAsync(sha, image.pngBytes)
+        }
+        syncClient.send(SyncMessage.AddImage(section, pageIndex, wb))
     }
 
     fun sendImageMovedAcrossPages(fromPageIndex: Int, toPageIndex: Int, image: InkImage) {
@@ -991,7 +992,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         val pdfFile = pdfFileFor(notebookId, expectedSha256)
         if (!pdfFile.isFile) return
         val baseUrl = syncClient.currentHttpBaseUrl() ?: return
-        _pdfTransferToasts.tryEmit("Syncing PDF to Desktop...")
+        _pdfTransferToasts.tryEmit("Syncing source to desktop...")
         val request = Request.Builder()
             .url("$baseUrl/pdf/$expectedSha256")
             .put(pdfFile.asRequestBody("application/pdf".toMediaType()))
@@ -999,11 +1000,11 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         try {
             pdfHttpClient.newCall(request).execute().use { response ->
                 _pdfTransferToasts.tryEmit(
-                    if (response.isSuccessful) "PDF synced to Desktop" else "PDF sync failed",
+                    if (response.isSuccessful) "Source synced to desktop" else "Couldn't sync the source to desktop",
                 )
             }
         } catch (_: IOException) {
-            _pdfTransferToasts.tryEmit("PDF sync failed")
+            _pdfTransferToasts.tryEmit("Couldn't sync the source to desktop")
         }
     }
 

@@ -26,6 +26,7 @@ dependencies {
 
     implementation(libs.mcp.kotlin.sdk)
     implementation(libs.pdfbox)
+    implementation(libs.imageio.webp) // Lets ImageIO read the pictures pasted on the tablet.
     implementation(libs.sqlite.jdbc)
     implementation(libs.zxing.core)
     implementation(libs.logback.classic)

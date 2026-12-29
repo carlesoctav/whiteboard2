@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import com.whiteboard2.db.WhiteboardSchema
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
+import com.whiteboard2.model.DEFAULT_PAPER_TEMPLATE
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_ID
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_NAME
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
@@ -217,7 +218,7 @@ class AndroidWhiteboardStore(context: Context) {
             val sortOrder = nextSort(db, "notebooks", null)
             insertNotebook(db, id, cleanName, color, cleanWorkDir, sortOrder, now)
             insertSection(db, initialSectionId, id, DEFAULT_SECTION_NAME, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, 0, now)
-            insertPage(db, initialSectionId, 0, "page-1", WbPaperTemplate.DOTS)
+            insertPage(db, initialSectionId, 0, "page-1", DEFAULT_PAPER_TEMPLATE)
             setActiveMeta(db, id, initialSectionId)
             maybeEnqueue(
                 db,
@@ -253,7 +254,7 @@ class AndroidWhiteboardStore(context: Context) {
                     sectionId = initialSectionId,
                     pageIndex = 0,
                     pageId = "page-1",
-                    background = WbPaperTemplate.DOTS,
+                    background = DEFAULT_PAPER_TEMPLATE,
                 ),
                 now,
             )
@@ -658,7 +659,7 @@ class AndroidWhiteboardStore(context: Context) {
                 seedDefault(db)
                 enqueueNotebookRow(db, pending, DEFAULT_NOTEBOOK_ID, now)
                 enqueueSectionRow(db, pending, DEFAULT_SECTION_ID, now)
-                maybeEnqueue(db, pending, WbOpPayload.UpsertPage(DEFAULT_SECTION_ID, 0, "page-1", WbPaperTemplate.DOTS), now)
+                maybeEnqueue(db, pending, WbOpPayload.UpsertPage(DEFAULT_SECTION_ID, 0, "page-1", DEFAULT_PAPER_TEMPLATE), now)
             }
             val manifest = normalizeActive(db)
             maybeEnqueue(
@@ -682,7 +683,7 @@ class AndroidWhiteboardStore(context: Context) {
             val cleanName = name.trim()
             val sortOrder = nextSort(db, "sections", notebookId)
             insertSection(db, id, notebookId, cleanName, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, sortOrder, now)
-            insertPage(db, id, 0, "page-1", WbPaperTemplate.DOTS)
+            insertPage(db, id, 0, "page-1", DEFAULT_PAPER_TEMPLATE)
             touchNotebook(db, notebookId, now)
             setActiveMeta(db, notebookId, id)
             maybeEnqueue(
@@ -699,7 +700,7 @@ class AndroidWhiteboardStore(context: Context) {
                 ),
                 now,
             )
-            maybeEnqueue(db, pending, WbOpPayload.UpsertPage(id, 0, "page-1", WbPaperTemplate.DOTS), now)
+            maybeEnqueue(db, pending, WbOpPayload.UpsertPage(id, 0, "page-1", DEFAULT_PAPER_TEMPLATE), now)
             maybeEnqueue(db, pending, WbOpPayload.SetActiveState(notebookId, id), now)
             readManifest(db)
         }
@@ -742,9 +743,9 @@ class AndroidWhiteboardStore(context: Context) {
             if (remaining == 0) {
                 val freshId = newId("sec")
                 insertSection(db, freshId, notebookId, DEFAULT_SECTION_NAME, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, 0, now)
-                insertPage(db, freshId, 0, "page-1", WbPaperTemplate.DOTS)
+                insertPage(db, freshId, 0, "page-1", DEFAULT_PAPER_TEMPLATE)
                 enqueueSectionRow(db, pending, freshId, now)
-                maybeEnqueue(db, pending, WbOpPayload.UpsertPage(freshId, 0, "page-1", WbPaperTemplate.DOTS), now)
+                maybeEnqueue(db, pending, WbOpPayload.UpsertPage(freshId, 0, "page-1", DEFAULT_PAPER_TEMPLATE), now)
             }
             touchNotebook(db, notebookId, now)
             val manifest = normalizeActive(db)
@@ -1321,7 +1322,7 @@ class AndroidWhiteboardStore(context: Context) {
         val now = System.currentTimeMillis()
         insertNotebook(db, DEFAULT_NOTEBOOK_ID, DEFAULT_NOTEBOOK_NAME, DEFAULT_NOTEBOOK_COLOR, "", 0, now)
         insertSection(db, DEFAULT_SECTION_ID, DEFAULT_NOTEBOOK_ID, DEFAULT_SECTION_NAME, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, 0, now)
-        insertPage(db, DEFAULT_SECTION_ID, 0, "page-1", WbPaperTemplate.DOTS)
+        insertPage(db, DEFAULT_SECTION_ID, 0, "page-1", DEFAULT_PAPER_TEMPLATE)
         setActiveMeta(db, DEFAULT_NOTEBOOK_ID, DEFAULT_SECTION_ID)
     }
 

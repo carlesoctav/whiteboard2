@@ -62,6 +62,7 @@ class InkCanvasView @JvmOverloads constructor(
     companion object {
         private const val ERASER_LOGICAL_RADIUS = 16f
         private const val MAX_LOCAL_HISTORY = 50
+        private const val MAX_IMAGE_CACHE_BYTES = 160L * 1024 * 1024
 
         private const val MIN_IMAGE_WIDTH = 60f
         private const val DELETE_BADGE_RADIUS = 15f
@@ -82,7 +83,7 @@ class InkCanvasView @JvmOverloads constructor(
         private const val TOP_BAR_TAP_ZONE_DP = 96f
         private const val TOP_BAR_TAP_SLOP_DP = 18f
         private const val TOP_BAR_TAP_MAX_MS = 300L
-        private const val SWIPE_UP_PREVIEW_LABEL = "Swipe up · PDF"
+        private const val SWIPE_UP_PREVIEW_LABEL = "Swipe up · Sources"
         private const val PAGE_SLIDE_INCOMING_FRACTION = 0.22f
         private const val PAGE_SLIDE_COMMIT_DURATION_MS = 180L
         private const val PAGE_SLIDE_CANCEL_DURATION_MS = 140L
@@ -425,6 +426,7 @@ class InkCanvasView @JvmOverloads constructor(
     var onPageSelectedByUser: ((pageIndex: Int) -> Unit)? = null
     var onPageCleared: ((pageIndex: Int) -> Unit)? = null
     var onPaperTemplateChanged: ((pageIndex: Int, background: PaperTemplate) -> Unit)? = null
+    var onImageAdded: ((pageIndex: Int, image: InkImage) -> Unit)? = null
     var onImageUpdated: ((pageIndex: Int, image: InkImage) -> Unit)? = null
     var onImageDeleted: ((pageIndex: Int, imageId: String) -> Unit)? = null
     var onImageMovedAcrossPages: ((fromPageIndex: Int, toPageIndex: Int, image: InkImage) -> Unit)? = null
@@ -514,6 +516,17 @@ class InkCanvasView @JvmOverloads constructor(
     private sealed interface LocalUndoDelta {
         data class Added(val strokes: List<CanvasStroke>) : LocalUndoDelta
         data class Removed(val strokes: List<CanvasStroke>) : LocalUndoDelta
+
+        /**
+         * A picture was pasted ([before] is null), deleted ([after] is null), moved or resized.
+         * The page ids differ if it was dragged to another page.
+         */
+        data class ImageChanged(
+            val before: InkImage?,
+            val after: InkImage?,
+            val beforePageId: String,
+            val afterPageId: String = beforePageId,
+        ) : LocalUndoDelta
     }
 
     private enum class ImageGestureMode {
@@ -710,13 +723,14 @@ class InkCanvasView @JvmOverloads constructor(
     private var documentVersion: Int = 2
     private var portraitSheetHeight: Float = DEFAULT_PORTRAIT_SHEET_HEIGHT
     private val pages: MutableList<MutablePage> = mutableListOf(
-        MutablePage(id = "page-1", background = PaperTemplate.DOTS, strokes = mutableListOf())
+        MutablePage(id = "page-1", background = PaperTemplate.RULED, strokes = mutableListOf())
     )
     private var activePageIndex: Int = 0
 
     private val localUndoByPage: MutableMap<String, ArrayDeque<LocalUndoDelta>> = mutableMapOf()
     private val localRedoByPage: MutableMap<String, ArrayDeque<LocalUndoDelta>> = mutableMapOf()
-    private val imageBitmapCache: HashMap<String, Bitmap> = HashMap()
+    /** Decoded pictures, least recently drawn first. */
+    private val imageBitmapCache = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
 
     // Stylus prediction & active gesture state
     private val motionEventPredictor: MotionEventPredictor = MotionEventPredictor.newInstance(this)
@@ -746,6 +760,10 @@ class InkCanvasView @JvmOverloads constructor(
     private var imageGestureStartLogicalY: Float = 0f
     private var imageLastLogicalX: Float = 0f
     private var imageLastLogicalY: Float = 0f
+
+    /** Where a finger went down on an unselected picture, or NaN if none did. */
+    private var imageTapStartX: Float = Float.NaN
+    private var imageTapStartY: Float = Float.NaN
     private var imageDragOffsetX: Float = 0f
     private var imageDragOffsetY: Float = 0f
     private var resizeOrigWidth: Float = 0f
@@ -1125,7 +1143,7 @@ class InkCanvasView @JvmOverloads constructor(
         pages.clear()
         clearImageBitmapCache()
         if (doc.pages.isEmpty()) {
-            pages.add(MutablePage(id = "page-1", background = PaperTemplate.DOTS, strokes = mutableListOf()))
+            pages.add(MutablePage(id = "page-1", background = PaperTemplate.RULED, strokes = mutableListOf()))
         } else {
             for (i in 0 until doc.pages.size) {
                 val page = doc.pages[i]
@@ -1290,12 +1308,111 @@ class InkCanvasView @JvmOverloads constructor(
 
     fun isCurrentPageEmpty(): Boolean = currentPage().strokes.isEmpty() && currentPage().images.isEmpty()
 
-    fun addImageToActivePage(image: InkImage) {
+    /**
+     * Adds [image] to the first empty space on this page that fits it, or to an empty page at the end
+     * if there is none. Returns the index of the page it went to.
+     */
+    fun pasteImage(image: InkImage): Int {
+        var y = freeYFor(image)
+        if (y == null) {
+            val last = pages.last()
+            if (last.strokes.isEmpty() && last.images.isEmpty()) selectPage(pages.lastIndex) else addPage()
+            y = freeYFor(image)
+        }
+        val placed = image.copy(y = y ?: 0f)
         val page = currentPage()
-        if (page.images.any { it.id == image.id }) return
-        page.images.add(image)
-        dryInkView.invalidate()
+        page.images.add(placed)
+        recordImageChange(before = null, after = placed)
+        onImageAdded?.invoke(activePageIndex, placed)
         onDocumentMutated?.invoke()
+        dryInkView.invalidate()
+        return activePageIndex
+    }
+
+    private fun freeYFor(image: InkImage): Float? {
+        val page = currentPage()
+        val taken = ArrayList<ClosedFloatingPointRange<Float>>()
+        for (other in page.images) {
+            if (other.x < image.x + image.width && other.x + other.width > image.x) {
+                taken.add(other.y..other.y + other.height)
+            }
+        }
+        for (stroke in page.strokes) {
+            val box = stroke.inkStroke?.shape?.computeBoundingBox()
+            val points = stroke.shapePoints.orEmpty()
+            val left = box?.xMin ?: points.minOfOrNull { it.x } ?: continue
+            val right = box?.xMax ?: points.maxOf { it.x }
+            if (left < image.x + image.width && right > image.x) {
+                taken.add((box?.yMin ?: points.minOf { it.y })..(box?.yMax ?: points.maxOf { it.y }))
+            }
+        }
+        return findFreeY(taken, image.height, portraitSheetHeight)
+    }
+
+    private fun recordImageChange(before: InkImage?, after: InkImage?, beforePageId: String = currentPage().id) {
+        val page = currentPage()
+        pushUndoDelta(page, LocalUndoDelta.ImageChanged(before, after, beforePageId, page.id))
+        val (canUndo, canRedo) = undoRedoPair()
+        onUndoRedoStateChanged?.invoke(canUndo, canRedo)
+    }
+
+    /**
+     * Undoes (or redoes) the latest change if it was to a picture. Returns false if it wasn't, so the
+     * caller handles strokes. Changes to pictures that have since gone elsewhere are skipped.
+     */
+    private fun stepImageHistory(isUndo: Boolean): Boolean {
+        val stack = (if (isUndo) localUndoByPage else localRedoByPage)[currentPage().id] ?: return false
+        while (true) {
+            val delta = stack.lastOrNull() as? LocalUndoDelta.ImageChanged ?: return false
+            stack.removeLast()
+            val applied = if (isUndo) {
+                applyImageChange(delta.after, delta.afterPageId, delta.before, delta.beforePageId)
+            } else {
+                applyImageChange(delta.before, delta.beforePageId, delta.after, delta.afterPageId)
+            }
+            if (!applied) continue
+            // A picture that went back to another page is undone or redone from there.
+            val otherStacks = if (isUndo) localRedoByPage else localUndoByPage
+            pushCapped(otherStacks.getOrPut(currentPage().id) { ArrayDeque() }, delta)
+            clearImageSelection()
+            dryInkView.invalidate()
+            val (canUndo, canRedo) = undoRedoPair()
+            onUndoRedoStateChanged?.invoke(canUndo, canRedo)
+            onDocumentMutated?.invoke()
+            return true
+        }
+    }
+
+    private fun applyImageChange(from: InkImage?, fromPageId: String, to: InkImage?, toPageId: String): Boolean {
+        val fromIndex = pageIndexById(fromPageId)
+        val toIndex = pageIndexById(toPageId)
+        if (fromIndex < 0 || toIndex < 0) return false
+        val fromImages = pages[fromIndex].images
+        val at = fromImages.indexOfFirst { it.id == from?.id }
+        when {
+            from != null && at < 0 -> return false
+            from == null -> {
+                if (to == null || pages.any { page -> page.images.any { it.id == to.id } }) return false
+                fromImages.add(to)
+                onImageAdded?.invoke(toIndex, to)
+            }
+            to == null -> {
+                fromImages.removeAt(at)
+                imageBitmapCache.remove(from.id)?.recycle()
+                onImageDeleted?.invoke(fromIndex, from.id)
+            }
+            fromIndex == toIndex -> {
+                fromImages[at] = to
+                onImageUpdated?.invoke(toIndex, to)
+            }
+            else -> {
+                fromImages.removeAt(at)
+                pages[toIndex].images.add(to)
+                onImageMovedAcrossPages?.invoke(fromIndex, toIndex, to)
+                selectPage(toIndex)
+            }
+        }
+        return true
     }
 
     fun canUndo(): Boolean = undoRedoPair().first
@@ -1303,6 +1420,7 @@ class InkCanvasView @JvmOverloads constructor(
     fun canRedo(): Boolean = undoRedoPair().second
 
     fun undo(): Boolean {
+        if (stepImageHistory(isUndo = true)) return true
         val page = currentPage()
         val pageIdx = activePageIndex
         val undoStack = localUndoByPage[page.id]
@@ -1322,6 +1440,7 @@ class InkCanvasView @JvmOverloads constructor(
                     addedForSync = restoreStrokesDedup(page, delta.strokes)
                     pushCapped(redoStack, delta)
                 }
+                is LocalUndoDelta.ImageChanged -> Unit // Handled by stepImageHistory.
             }
             true
         } else if (page.strokes.isNotEmpty()) {
@@ -1346,6 +1465,7 @@ class InkCanvasView @JvmOverloads constructor(
     }
 
     fun redo(): Boolean {
+        if (stepImageHistory(isUndo = false)) return true
         val page = currentPage()
         val pageIdx = activePageIndex
         val redoStack = localRedoByPage[page.id]
@@ -1366,6 +1486,7 @@ class InkCanvasView @JvmOverloads constructor(
                 removedIdsForSync = delta.strokes.map { it.id }
                 pushCapped(undoStack, delta)
             }
+            is LocalUndoDelta.ImageChanged -> Unit // Handled by stepImageHistory.
         }
 
         clearImageSelection()
@@ -1740,11 +1861,13 @@ class InkCanvasView @JvmOverloads constructor(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                imageTapStartX = Float.NaN
+                imageTapStartY = Float.NaN
                 val toolType = event.getToolType(0)
                 val isFinger = toolType == MotionEvent.TOOL_TYPE_FINGER
                 if (isFinger &&
                     !isFingerNavSuppressed(event, 0) &&
-                    tryBeginImageGesture(event, 0, allowSelectUnselected = true)
+                    tryBeginImageGesture(event, 0)
                 ) {
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     resetFingerNav()
@@ -1753,9 +1876,18 @@ class InkCanvasView @JvmOverloads constructor(
                 if (!isFinger &&
                     selectedImageId != null &&
                     isToolAllowed(toolType) &&
-                    tryBeginImageGesture(event, 0, allowSelectUnselected = false)
+                    tryBeginImageGesture(event, 0)
                 ) {
                     lastStylusEventTimeMs = event.eventTime
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    resetFingerNav()
+                    return true
+                }
+                if (isFinger && !penOnlyMode && !isFingerNavSuppressed(event, 0) && imageAt(event, 0) != null) {
+                    // Wait to see whether this is a tap; see ACTION_UP.
+                    imagePointerId = event.getPointerId(0)
+                    imageTapStartX = event.x
+                    imageTapStartY = event.y
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     resetFingerNav()
                     return true
@@ -1795,7 +1927,7 @@ class InkCanvasView @JvmOverloads constructor(
                         resetFingerNav()
                         if (toolType != MotionEvent.TOOL_TYPE_FINGER &&
                             selectedImageId != null &&
-                            tryBeginImageGesture(event, idx, allowSelectUnselected = false)
+                            tryBeginImageGesture(event, idx)
                         ) {
                             return true
                         }
@@ -2025,6 +2157,8 @@ class InkCanvasView @JvmOverloads constructor(
                         cancelImageGesture()
                     } else {
                         finishImageGesture()
+                        val moved = hypot(event.x - imageTapStartX, event.y - imageTapStartY)
+                        if (moved <= dpToPx(TOP_BAR_TAP_SLOP_DP)) selectImageAt(event, 0) // False for NaN.
                     }
                 } else if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
                     lastStylusEventTimeMs = event.eventTime
@@ -2097,6 +2231,9 @@ class InkCanvasView @JvmOverloads constructor(
                                     fingerStartY <= dpToPx(TOP_BAR_TAP_ZONE_DP)
                                 ) {
                                     onTopBarTapRequested?.invoke()
+                                }
+                                if (elapsedMs in 0L until TOP_BAR_TAP_MAX_MS && movedPx <= dpToPx(TOP_BAR_TAP_SLOP_DP)) {
+                                    selectImageAt(event, fIdx)
                                 }
                             }
                         }
@@ -2322,14 +2459,14 @@ class InkCanvasView @JvmOverloads constructor(
             if (curIndex < pageCount - 1) {
                 val target = curIndex + 1
                 applyPageSlideTranslation(incomingStartPx)
-                selectPage(target, toast = "Page ${target + 1} / $pageCount")
+                selectPage(target, toast = "Page ${target + 1} of $pageCount")
                 true
             } else if (!curEmpty) {
                 applyPageSlideTranslation(incomingStartPx)
-                addPage(toast = "Page ${pageCount + 1} / ${pageCount + 1} · New page")
+                addPage(toast = "Added page ${pageCount + 1}")
                 true
             } else {
-                onPageChanged?.invoke(curIndex, pageCount, "Page $pageCount / $pageCount · Already empty")
+                onPageChanged?.invoke(curIndex, pageCount, "This page is still empty")
                 false
             }
         } else {
@@ -2338,14 +2475,14 @@ class InkCanvasView @JvmOverloads constructor(
                 if (curIndex == pageCount - 1 && pageCount > 1 && curEmpty) {
                     deletePage(
                         index = curIndex,
-                        toast = "Page $curIndex / ${pageCount - 1} · Removed empty",
+                        toast = "Empty page removed",
                     )
                 } else {
-                    selectPage(curIndex - 1, toast = "Page $curIndex / $pageCount")
+                    selectPage(curIndex - 1, toast = "Page $curIndex of $pageCount")
                     true
                 }
             } else {
-                onPageChanged?.invoke(0, pageCount, "Page 1 / $pageCount")
+                onPageChanged?.invoke(0, pageCount, "Page 1 of $pageCount")
                 false
             }
         }
@@ -2713,7 +2850,7 @@ class InkCanvasView @JvmOverloads constructor(
 
     private fun currentPage(): MutablePage {
         if (pages.isEmpty()) {
-            pages.add(MutablePage("page-1", PaperTemplate.DOTS, mutableListOf()))
+            pages.add(MutablePage("page-1", PaperTemplate.RULED, mutableListOf()))
             activePageIndex = 0
         }
         activePageIndex = activePageIndex.coerceIn(0, pages.lastIndex)
@@ -2967,7 +3104,14 @@ class InkCanvasView @JvmOverloads constructor(
         val cached = imageBitmapCache[image.id]
         if (cached != null && !cached.isRecycled) return cached
         val decoded = BitmapFactory.decodeByteArray(image.pngBytes, 0, image.pngBytes.size) ?: return null
+        decoded.setHasMipMap(true) // Crops hold more pixels than the page shows.
         imageBitmapCache[image.id] = decoded
+        val oldest = imageBitmapCache.values.iterator()
+        var bytes = imageBitmapCache.values.sumOf { it.allocationByteCount.toLong() }
+        while (bytes > MAX_IMAGE_CACHE_BYTES && imageBitmapCache.size > 1) {
+            bytes -= oldest.next().allocationByteCount
+            oldest.remove()
+        }
         return decoded
     }
 
@@ -3000,7 +3144,6 @@ class InkCanvasView @JvmOverloads constructor(
     private fun tryBeginImageGesture(
         event: MotionEvent,
         pointerIndex: Int,
-        allowSelectUnselected: Boolean,
     ): Boolean {
         val invScale = 1f / viewScale
         val lx = event.getX(pointerIndex) * invScale
@@ -3015,6 +3158,7 @@ class InkCanvasView @JvmOverloads constructor(
                 imageBitmapCache.remove(sel.id)?.recycle()
                 clearImageSelection()
                 imagePointerId = event.getPointerId(pointerIndex)
+                recordImageChange(before = sel, after = null)
                 onImageDeleted?.invoke(activePageIndex, sel.id)
                 onDocumentMutated?.invoke()
                 dryInkView.invalidate()
@@ -3053,34 +3197,26 @@ class InkCanvasView @JvmOverloads constructor(
             }
         }
 
-        // 4. Finger-only touch on any unselected InkImage (top-most first) -> select & drag immediately
-        if (allowSelectUnselected) {
-            for (i in page.images.lastIndex downTo 0) {
-                val img = page.images[i]
-                if (lx >= img.x && lx <= img.x + img.width && ly >= img.y && ly <= img.y + img.height) {
-                    cancelPageSlideAnimation()
-                    cancelEdgeHoldTimer()
-                    selectedImageId = img.id
-                    imagePointerId = event.getPointerId(pointerIndex)
-                    imageGestureMode = ImageGestureMode.DRAGGING
-                    imageGestureStartLogicalX = lx
-                    imageGestureStartLogicalY = ly
-                    imageLastLogicalX = lx
-                    imageLastLogicalY = ly
-                    imageDragOffsetX = 0f
-                    imageDragOffsetY = 0f
-                    dryInkView.invalidate()
-                    return true
-                }
-            }
-        }
-
-        // 5. Touch outside selected image & handles -> clear image selection cleanly
+        // 4. Touch outside selected image & handles -> clear image selection cleanly
         if (selectedImageId != null) {
             clearImageSelection()
             dryInkView.invalidate()
         }
         return false
+    }
+
+    private fun imageAt(event: MotionEvent, pointerIndex: Int): InkImage? {
+        val lx = event.getX(pointerIndex) / viewScale
+        val ly = event.getY(pointerIndex) / viewScale
+        return currentPage().images.lastOrNull {
+            lx >= it.x && lx <= it.x + it.width && ly >= it.y && ly <= it.y + it.height
+        }
+    }
+
+    /** A picture is selected by tapping it, so that swiping over one doesn't move it. */
+    private fun selectImageAt(event: MotionEvent, pointerIndex: Int) {
+        selectedImageId = (imageAt(event, pointerIndex) ?: return).id
+        dryInkView.invalidate()
     }
 
     private fun continueImageGesture(event: MotionEvent) {
@@ -3167,6 +3303,7 @@ class InkCanvasView @JvmOverloads constructor(
             fromPageIndex + 1
         }
 
+        val originalImg = fromPage.images[imgIdx]
         val movedImg = fromPage.images.removeAt(imgIdx).let {
             it.copy(x = it.x + imageDragOffsetX, y = it.y + imageDragOffsetY)
         }
@@ -3177,7 +3314,7 @@ class InkCanvasView @JvmOverloads constructor(
         edgeHoldSide = 0
 
         if (toPageIndex >= pages.size) {
-            addPageInternal(toast = "Page ${pages.size + 1} / ${pages.size + 1}", clearSel = false)
+            addPageInternal(toast = "Added page ${pages.size + 1}", clearSel = false)
         } else {
             activePageIndex = toPageIndex
             val (canUndo, canRedo) = undoRedoPair()
@@ -3187,6 +3324,7 @@ class InkCanvasView @JvmOverloads constructor(
         }
 
         pages[toPageIndex].images.add(movedImg)
+        recordImageChange(before = originalImg, after = movedImg, beforePageId = fromPage.id)
         onImageMovedAcrossPages?.invoke(fromPageIndex, toPageIndex, movedImg)
         onDocumentMutated?.invoke()
         dryInkView.invalidate()
@@ -3209,8 +3347,10 @@ class InkCanvasView @JvmOverloads constructor(
                     val page = currentPage()
                     val idx = page.images.indexOfFirst { it.id == imgId }
                     if (idx >= 0) {
-                        val updated = page.images[idx].let { it.copy(x = it.x + dx, y = it.y + dy) }
+                        val before = page.images[idx]
+                        val updated = before.copy(x = before.x + dx, y = before.y + dy)
                         page.images[idx] = updated
+                        recordImageChange(before, updated)
                         onImageUpdated?.invoke(activePageIndex, updated)
                         onDocumentMutated?.invoke()
                     }
@@ -3221,8 +3361,10 @@ class InkCanvasView @JvmOverloads constructor(
                     val page = currentPage()
                     val idx = page.images.indexOfFirst { it.id == imgId }
                     if (idx >= 0) {
-                        val updated = page.images[idx].copy(width = resizeCurWidth, height = resizeCurHeight)
+                        val before = page.images[idx]
+                        val updated = before.copy(width = resizeCurWidth, height = resizeCurHeight)
                         page.images[idx] = updated
+                        recordImageChange(before, updated)
                         onImageUpdated?.invoke(activePageIndex, updated)
                         onDocumentMutated?.invoke()
                     }

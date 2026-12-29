@@ -1,21 +1,23 @@
 package com.whiteboard2.app.ui
 
 import android.view.KeyEvent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -25,8 +27,6 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,7 +38,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,25 +53,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.whiteboard2.app.AndroidWhiteboardViewModel
 import com.whiteboard2.app.BuildConfig
-import com.whiteboard2.app.notebooklm.NotebookLmAuthSettingsDialog
-import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
-import com.whiteboard2.app.toInk
-import com.whiteboard2.app.toWb
-import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
-import com.whiteboard2.app.ui.export.PageSelectionModal
-import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
-import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
-import com.whiteboard2.sync.SyncConnectionState
-import com.whiteboard2.sync.SyncMessage
-import com.whiteboard2.ui.canvas.CanvasToolbar
-import com.whiteboard2.ui.canvas.DeletePageConfirmModal
-import com.whiteboard2.ui.common.PlatformBackHandler
-import com.whiteboard2.ui.connect.InternetSyncCallbacks
-import com.whiteboard2.ui.connect.InternetSyncModal
-import com.whiteboard2.ui.connect.MirrorModalMode
-import com.whiteboard2.ui.connect.MirrorToDesktopModal
-import com.whiteboard2.ui.notebook.NotebooksDrawerSheet
-import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.app.ink.INK_PALETTE
 import com.whiteboard2.app.ink.INK_SIZES
 import com.whiteboard2.app.ink.InkCanvasView
@@ -80,7 +63,33 @@ import com.whiteboard2.app.ink.PenButtonAction
 import com.whiteboard2.app.ink.PenButtonBindings
 import com.whiteboard2.app.ink.PenConfigStore
 import com.whiteboard2.app.ink.resolvePenButtonActionForKeyCode
+import com.whiteboard2.app.notebooklm.NotebookLmAuthSettingsDialog
+import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
+import com.whiteboard2.app.toInk
+import com.whiteboard2.app.toWb
+import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
+import com.whiteboard2.app.ui.export.PageSelectionModal
+import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
+import com.whiteboard2.app.ui.pdf.importPdfFromUri
+import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
+import com.whiteboard2.sync.SyncConnectionState
+import com.whiteboard2.sync.SyncMessage
+import com.whiteboard2.ui.canvas.CanvasToolbar
+import com.whiteboard2.ui.canvas.DeletePageConfirmModal
+import com.whiteboard2.ui.common.MessageBar
+import com.whiteboard2.ui.common.PlatformBackHandler
+import com.whiteboard2.ui.connect.InternetSyncCallbacks
+import com.whiteboard2.ui.connect.InternetSyncModal
+import com.whiteboard2.ui.connect.MirrorModalMode
+import com.whiteboard2.ui.connect.MirrorToDesktopModal
+import com.whiteboard2.ui.notebook.NotebookLibrary
+import com.whiteboard2.ui.theme.LocalWhiteboardColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
 
 @Composable
 fun AndroidWhiteboardScreen(
@@ -110,7 +119,7 @@ fun AndroidWhiteboardScreen(
     var previousNonEraserTool by remember { mutableStateOf(InkTool.PEN) }
     var activeSwatchIndex by remember { mutableIntStateOf(0) }
     var activeSizeIndex by remember { mutableIntStateOf(0) } // Default S (3.0f)
-    var paperTemplate by remember { mutableStateOf(PaperTemplate.DOTS) }
+    var paperTemplate by remember { mutableStateOf(PaperTemplate.RULED) }
     var activePageIndex by remember { mutableIntStateOf(0) }
     var pageCount by remember { mutableIntStateOf(1) }
     var canUndo by remember { mutableStateOf(false) }
@@ -126,11 +135,34 @@ fun AndroidWhiteboardScreen(
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     var showPenConfigModal by remember { mutableStateOf(false) }
     var showPdfReader by remember { mutableStateOf(false) }
+    var isImportingPdf by remember { mutableStateOf(false) }
+    // Saved because Android may recreate the activity while the file picker is open.
+    var pdfImportNotebookId by rememberSaveable { mutableStateOf("") }
+    val pdfImportScope = rememberCoroutineScope()
+    val pdfImportContext = LocalContext.current
+    val pdfImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val notebookId = pdfImportNotebookId
+        isImportingPdf = true
+        pdfImportScope.launch {
+            try {
+                val pdf = withContext(Dispatchers.IO) {
+                    importPdfFromUri(pdfImportContext, uri, File(pdfImportContext.filesDir, "pdfs"))
+                }
+                viewModel.addNotebookSource(notebookId, pdf.displayName, pdf.sha256, pdf.pageCount)
+            } catch (e: IOException) {
+                viewModel.showSnackbar("Couldn't add that PDF: ${e.message}")
+            } catch (e: SecurityException) {
+                // PdfRenderer throws this for password-protected files.
+                viewModel.showSnackbar("Couldn't add that PDF. It may be password-protected.")
+            } finally {
+                isImportingPdf = false
+            }
+        }
+    }
     var showQrScanner by remember { mutableStateOf(false) }
     var learningTarget by remember { mutableStateOf<String?>(null) }
     var lastDetectedNote by remember { mutableStateOf<String?>(null) }
-
-    val snackbarHostState = remember { SnackbarHostState() }
 
     fun showPageToast(msg: String?, durationMs: Long = 1600L) {
         if (msg.isNullOrBlank()) return
@@ -154,19 +186,19 @@ fun AndroidWhiteboardScreen(
 
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
+        showPageToast(msg, durationMs = 4000L)
         viewModel.clearSnackbar()
     }
 
     LaunchedEffect(Unit) {
         viewModel.qalcErrors.collect { errorMsg ->
-            showPageToast(errorMsg, durationMs = 2500L)
+            showPageToast(errorMsg, durationMs = 4000L)
         }
     }
 
     LaunchedEffect(Unit) {
         viewModel.pdfTransferToasts.collect { msg ->
-            showPageToast(msg, durationMs = 2000L)
+            showPageToast(msg, durationMs = 4000L)
         }
     }
 
@@ -566,6 +598,9 @@ fun AndroidWhiteboardScreen(
                     onPaperTemplateChanged = { pageIdx, bg ->
                         viewModel.sendPaperTemplateChanged(pageIdx, bg)
                     }
+                    onImageAdded = { pageIdx, image ->
+                        viewModel.sendImageAdded(pageIdx, image)
+                    }
                     onImageUpdated = { pageIdx, image ->
                         viewModel.sendImageUpdated(pageIdx, image)
                     }
@@ -632,10 +667,9 @@ fun AndroidWhiteboardScreen(
                     canvas.activeColorHex = INK_PALETTE[clamped].hexFor(isLight = !uiState.isDark)
                 }
             },
-            onCycleSize = {
-                val next = (activeSizeIndex + 1) % INK_SIZES.size
-                activeSizeIndex = next
-                canvasViewRef?.activeSize = INK_SIZES[next].size
+            onSelectSize = { index ->
+                activeSizeIndex = index
+                canvasViewRef?.activeSize = INK_SIZES[index].size
             },
             onUndo = {
                 canvasViewRef?.let { canvas ->
@@ -662,7 +696,7 @@ fun AndroidWhiteboardScreen(
                 canvasViewRef?.let { canvas ->
                     if (canvas.activePageIndex() > 0) {
                         val nextIdx = canvas.selectPage(canvas.activePageIndex() - 1)
-                        showPageToast("Page ${nextIdx + 1} / ${canvas.pageCount()}")
+                        showPageToast("Page ${nextIdx + 1} of ${canvas.pageCount()}")
                     }
                 }
             },
@@ -671,9 +705,9 @@ fun AndroidWhiteboardScreen(
                     val nextIdx = canvas.activePageIndex() + 1
                     if (nextIdx < canvas.pageCount()) {
                         val selected = canvas.selectPage(nextIdx)
-                        showPageToast("Page ${selected + 1} / ${canvas.pageCount()}")
+                        showPageToast("Page ${selected + 1} of ${canvas.pageCount()}")
                     } else {
-                        val added = canvas.addPage("New page")
+                        val added = canvas.addPage("Added page ${canvas.pageCount() + 1}")
                         activePageIndex = added
                         pageCount = canvas.pageCount()
                     }
@@ -681,7 +715,7 @@ fun AndroidWhiteboardScreen(
             },
             onAddPage = {
                 canvasViewRef?.let { canvas ->
-                    val added = canvas.addPage("New page")
+                    val added = canvas.addPage("Added page ${canvas.pageCount() + 1}")
                     activePageIndex = added
                     pageCount = canvas.pageCount()
                 }
@@ -689,12 +723,12 @@ fun AndroidWhiteboardScreen(
             onRequestDeletePage = {
                 val canvas = canvasViewRef ?: return@CanvasToolbar
                 if (canvas.isCurrentPageEmpty()) {
-                    if (canvas.deletePage(canvas.activePageIndex(), "Removed empty page")) {
+                    if (canvas.deletePage(canvas.activePageIndex(), "Empty page removed")) {
                         activePageIndex = canvas.activePageIndex()
                         pageCount = canvas.pageCount()
                     } else {
                         canvas.clearCurrentPage()
-                        showPageToast("Cleared page")
+                        showPageToast("Page cleared")
                     }
                 } else {
                     showDeletePageConfirm = true
@@ -703,7 +737,7 @@ fun AndroidWhiteboardScreen(
             onTogglePenOnly = {
                 penOnlyMode = !penOnlyMode
                 canvasViewRef?.penOnlyMode = penOnlyMode
-                showPageToast(if (penOnlyMode) "Pen-only mode ON" else "Finger drawing ON")
+                showPageToast(if (penOnlyMode) "Only the pen draws now" else "Finger drawing is on")
             },
             onOpenPenConfig = {
                 learningTarget = null
@@ -746,9 +780,7 @@ fun AndroidWhiteboardScreen(
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                tonalElevation = 3.dp,
+                shape = MaterialTheme.shapes.medium,
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -761,7 +793,7 @@ fun AndroidWhiteboardScreen(
                         tint = MaterialTheme.colorScheme.error,
                     )
                     Text(
-                        text = "Writer conflict (epoch ${internetSyncRawState.credentials.writerEpoch}) · Local notes safe",
+                        text = "Another device is now the writer. Your notes here are safe.",
                         style = MaterialTheme.typography.labelMedium,
                     )
                     TextButton(onClick = viewModel::openInternetSyncModal) {
@@ -787,9 +819,8 @@ fun AndroidWhiteboardScreen(
             val activeLinkedNlm = activeNotebook?.externalNotebookId?.isNotBlank() == true
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                tonalElevation = 2.dp,
+                shape = CircleShape,
+                shadowElevation = 3.dp,
             ) {
                 Row(
                     modifier = Modifier.padding(4.dp),
@@ -812,7 +843,7 @@ fun AndroidWhiteboardScreen(
                     if (showQalcAction) {
                         IconButton(
                             onClick = {
-                                showPageToast("Qalc · Page ${activePageIndex + 1}", durationMs = 1200L)
+                                showPageToast("Opening Qalc for page ${activePageIndex + 1}")
                                 viewModel.openQalcOnDesktop(activePageIndex)
                             },
                         ) {
@@ -827,34 +858,10 @@ fun AndroidWhiteboardScreen(
             }
         }
 
-        // Ephemeral Page Toast Pill
-        AnimatedVisibility(
-            visible = pageToastText != null && canvasFocused,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 24.dp),
-        ) {
-            Surface(
-                color = MaterialTheme.colorScheme.inverseSurface,
-                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-                shape = RoundedCornerShape(20.dp),
-                tonalElevation = 4.dp,
-            ) {
-                Text(
-                    text = pageToastText.orEmpty(),
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                )
-            }
-        }
-
         // Unified Notebooks & Sections Drawer Sheet
         if (uiState.showNotebooksDrawer) {
             Box(modifier = Modifier.fillMaxSize()) {
-                NotebooksDrawerSheet(
+                NotebookLibrary(
                     notebooks = uiState.notebooks,
                     activeNotebookId = uiState.activeNotebookId,
                     activeSectionId = uiState.activeSectionId,
@@ -865,6 +872,20 @@ fun AndroidWhiteboardScreen(
                     onDeleteNotebook = viewModel::deleteNotebook,
                     onCreateSection = viewModel::createSection,
                     onDeleteSection = viewModel::deleteSection,
+                    onRenameNotebook = viewModel::renameNotebook,
+                    onRenameSection = viewModel::renameSection,
+                    onAddSource = { notebookId ->
+                        pdfImportNotebookId = notebookId
+                        pdfImportLauncher.launch(arrayOf("application/pdf"))
+                    },
+                    onOpenSource = { notebookId, sha256 ->
+                        viewModel.openNotebookSource(notebookId, sha256) {
+                            viewModel.dismissNotebooksDrawer()
+                            showPdfReader = true
+                        }
+                    },
+                    onRemoveSource = viewModel::removeNotebookSource,
+                    isImportingSource = isImportingPdf,
                     onDismiss = viewModel::dismissNotebooksDrawer,
                 )
                 if (BuildConfig.ENABLE_NOTEBOOKLM) {
@@ -987,7 +1008,7 @@ fun AndroidWhiteboardScreen(
                 onConfirm = {
                     showDeletePageConfirm = false
                     canvasViewRef?.let { canvas ->
-                        if (canvas.deletePage(canvas.activePageIndex(), "Deleted page")) {
+                        if (canvas.deletePage(canvas.activePageIndex(), "Page deleted")) {
                             activePageIndex = canvas.activePageIndex()
                             pageCount = canvas.pageCount()
                         }
@@ -1051,23 +1072,34 @@ fun AndroidWhiteboardScreen(
                     onPageOpened = { sha256, pageIndex ->
                         viewModel.recordSourcePageOpened(activeNotebook.id, sha256, pageIndex)
                     },
-                    onPasteImage = { pngBytes, x, y, w, h ->
-                        val pageIdx = canvasViewRef?.activePageIndex() ?: activePageIndex
-                        viewModel.pasteImageToActivePage(pageIdx, pngBytes, x, y, w, h)
+                    onPasteImage = { image ->
+                        val canvas = canvasViewRef
+                        if (canvas != null) {
+                            val fromPage = canvas.activePageIndex()
+                            val pageIdx = canvas.pasteImage(image)
+                            showPageToast(
+                                if (pageIdx == fromPage) {
+                                    "Pasted to page ${pageIdx + 1}"
+                                } else {
+                                    "No room on page ${fromPage + 1}. Pasted to page ${pageIdx + 1}"
+                                },
+                            )
+                        }
                         showPdfReader = false
-                        showPageToast("Pasted to Page ${pageIdx + 1}")
                     },
                     onClose = { showPdfReader = false },
                 )
             }
         }
 
-        SnackbarHost(
-            hostState = snackbarHostState,
+        // Every message in the app shows here. Last in the Box, so open dialogs don't cover it.
+        MessageBar(
+            message = pageToastText,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = 16.dp),
+                .imePadding()
+                .padding(16.dp),
         )
     }
 }
