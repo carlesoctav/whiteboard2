@@ -126,13 +126,13 @@ class JdbcWhiteboardReadStore(
 
     override fun readItems(vaultId: String, noteId: String): List<Item> = read(vaultId) { it.itemsOf(noteId) }
 
-    override fun readItemsWithoutNote(vaultId: String): List<Item> = read(vaultId) { it.itemsWithoutNote() }
+    override fun readItem(vaultId: String, itemId: String): Item? = read(vaultId) { it.item(itemId) }
 }
 
-/** The note whose pages are drawn, or the [problem] of that note. */
-data class RenderTarget(val notebook: Notebook, val note: NoteMeta, val problem: ItemMeta? = null) {
-    val docId: String get() = problem?.id ?: note.id
-    val title: String get() = problem?.title ?: note.name
+/** The note whose pages are drawn, or the [problem]. Only a problem can be without a note. */
+data class RenderTarget(val notebook: Notebook, val note: NoteMeta?, val problem: ItemMeta? = null) {
+    val docId: String = requireNotNull(problem?.id ?: note?.id) { "Nothing to draw" }
+    val title: String get() = problem?.title ?: note?.name.orEmpty()
 }
 
 class Wb2Renderer(
@@ -155,7 +155,7 @@ class Wb2Renderer(
 
     fun readItems(vaultId: String, noteId: String): List<Item> = readStore.readItems(vaultId, noteId)
 
-    fun readItemsWithoutNote(vaultId: String): List<Item> = readStore.readItemsWithoutNote(vaultId)
+    fun readItem(vaultId: String, itemId: String): Item? = readStore.readItem(vaultId, itemId)
 
     private class Selection(val tenantId: String, val writerEpoch: Long, val doc: WbDocument, val pageNumbers: List<Int>)
 

@@ -31,14 +31,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.whiteboard2.model.ItemMeta
-import com.whiteboard2.model.ItemType
-import com.whiteboard2.model.NoteMeta
+import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.ProblemStatus
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 
@@ -47,53 +45,42 @@ internal const val LONG_PROBLEM_LIST = 12
 
 private val StatusBesideTitleMinWidth = 480.dp
 
-/** The problems of a notebook under the name of their note, as rows of the grid that holds the whole page. */
+/** Every problem of a notebook once, also those in no note, as rows of the grid that holds the whole page. */
 internal fun LazyGridScope.problemRows(
-    notes: List<NoteMeta>,
+    notebook: Notebook,
     openProblemId: String?,
     actions: (ItemMeta) -> List<MenuAction>,
     onOpen: (ItemMeta) -> Unit,
 ) {
-    val groups = notes.map { note -> note to note.items.filter { it.type == ItemType.PROBLEM } }
-        .filter { (_, problems) -> problems.isNotEmpty() }
-    if (groups.isEmpty()) {
+    val problems = notebook.problems
+    if (problems.isEmpty()) {
         item(key = "no-problems", span = { GridItemSpan(maxLineSpan) }) {
             Box(Modifier.padding(bottom = 20.dp)) { SupportingText("No problems yet. Ask your AI to add some.") }
         }
         return
     }
-    for ((note, problems) in groups) {
-        item(key = "problems-of-${note.id}", span = { GridItemSpan(maxLineSpan) }) {
-            Text(
-                text = note.name,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(start = 4.dp, bottom = 8.dp).semantics { heading() },
-            )
-        }
-        itemsIndexed(
-            items = problems,
-            key = { _, problem -> "problem-${problem.id}" },
-            span = { _, _ -> GridItemSpan(maxLineSpan) },
-            contentType = { _, _ -> "problem" },
-        ) { index, problem ->
-            ProblemRow(
-                problem = problem,
-                isOpen = problem.id == openProblemId,
-                isFirst = index == 0,
-                isLast = index == problems.lastIndex,
-                actions = actions(problem),
-                onClick = { onOpen(problem) },
-            )
-        }
+    itemsIndexed(
+        items = problems,
+        key = { _, problem -> "problem-${problem.id}" },
+        span = { _, _ -> GridItemSpan(maxLineSpan) },
+        contentType = { _, _ -> "problem" },
+    ) { index, problem ->
+        ProblemRow(
+            problem = problem,
+            noteNames = notebook.notesWith(problem.id).map { it.name },
+            isOpen = problem.id == openProblemId,
+            isFirst = index == 0,
+            isLast = index == problems.lastIndex,
+            actions = actions(problem),
+            onClick = { onOpen(problem) },
+        )
     }
 }
 
 @Composable
 private fun ProblemRow(
     problem: ItemMeta,
+    noteNames: List<String>,
     isOpen: Boolean,
     isFirst: Boolean,
     isLast: Boolean,
@@ -127,7 +114,7 @@ private fun ProblemRow(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val details = listOf(if (statusBesideTitle) "" else status, problem.reference)
+                    val details = (listOf(if (statusBesideTitle) "" else status, problem.reference) + noteNames)
                         .filter { it.isNotBlank() }.joinToString(" · ")
                     if (details.isNotEmpty()) RowDetail(details, isOpen, maxLines = if (statusBesideTitle) 1 else 2)
                 }

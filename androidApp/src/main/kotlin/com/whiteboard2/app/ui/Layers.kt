@@ -15,7 +15,7 @@ data class Layers(
     val itemId: String? = null,
     private val pdfFrom: Layer = Layer.CANVAS,
 ) {
-    /** [items] are those of the open note, and [problemId] is the open problem. */
+    /** [items] are those of the open note or only the open problem, and [problemId] is the open problem. */
     fun swipeUpOnCanvas(items: List<Item>, problemId: String?): Layers {
         val item = items.firstOrNull { it.id == problemId } ?: items.firstOrNull { it.id == itemId } ?: items.firstOrNull()
         return if (item == null) openPdf() else copy(top = Layer.ITEMS, itemId = item.id)

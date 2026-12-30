@@ -106,8 +106,9 @@ data class AndroidWhiteboardUiState(
 
     val docTitle: String
         get() {
+            val problem = activeNotebook?.problems?.firstOrNull { it.id == activeProblemId }
             val note = activeNotebook?.notes?.firstOrNull { it.id == activeNoteId }
-            val problem = note?.items?.firstOrNull { it.id == activeProblemId }
+                ?.takeIf { problem == null || problem in it.items }
             return listOfNotNull(activeNotebook?.name, note?.name, problem?.title).joinToString(" · ").ifEmpty { "2Sigma" }
         }
 }
@@ -501,10 +502,12 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
         launchChange { openNote(notebookId, noteId) }
     }
 
-    /** Opens the pages of a problem. Its note becomes the open note, and Back returns to it. */
-    fun openProblem(notebookId: String, noteId: String, problemId: String) {
+    /** Opens the pages of a problem. A note becomes the open one too, and Back returns to it. */
+    fun openProblem(notebookId: String, problemId: String) {
         dismissNotebooksDrawer()
         launchChange {
+            val notebook = _uiState.value.notebooks.firstOrNull { it.id == notebookId }
+            val noteId = notebook?.noteFor(problemId, _uiState.value.activeNoteId)?.id ?: return@launchChange
             if (switcher.wanted?.noteId != noteId) {
                 val manifest = readNotes { store.setActiveNote(notebookId, noteId) }
                 _uiState.update { it.copy(notebooks = manifest.notebooks) }
@@ -614,9 +617,9 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
     private suspend fun applyManifest(manifest: NotebookManifest) {
         _uiState.update { it.copy(notebooks = manifest.notebooks) }
         val open = switcher.wanted
-        val note = manifest.notebooks.firstOrNull { it.id == open?.notebookId }?.notes?.firstOrNull { it.id == open?.noteId }
-        val isThere = note?.id == manifest.activeNoteId &&
-            (open?.problemId == null || note.items.any { it.id == open.problemId })
+        val notebook = manifest.notebooks.firstOrNull { it.id == open?.notebookId }
+        val isThere = open?.noteId == manifest.activeNoteId && notebook?.notes.orEmpty().any { it.id == open.noteId } &&
+            (open.problemId == null || notebook?.problems.orEmpty().any { it.id == open.problemId })
         if (!isThere) openDoc(DocKey(manifest.activeNotebookId, manifest.activeNoteId))
     }
 
@@ -660,9 +663,11 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
     }
 
     private suspend fun loadItems() {
-        val noteId = _uiState.value.activeNoteId
-        val items = readNotes { store.items(noteId) }
-        _uiState.update { if (it.activeNoteId == noteId) it.copy(items = items) else it }
+        val open = _uiState.value
+        val items = readNotes { store.items(open.activeNoteId, open.activeProblemId) }
+        _uiState.update {
+            if (it.activeNoteId == open.activeNoteId && it.activeProblemId == open.activeProblemId) it.copy(items = items) else it
+        }
     }
 
     // ---------------------------------------------------------------------------------------

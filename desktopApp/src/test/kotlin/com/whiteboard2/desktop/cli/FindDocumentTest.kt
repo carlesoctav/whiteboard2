@@ -10,7 +10,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class FindDocumentTest {
-    private fun problem(id: String, noteId: String, title: String) = ItemMeta(id = id, noteId = noteId, type = ItemType.PROBLEM, title = title)
+    private fun problem(id: String, title: String) = ItemMeta(id = id, type = ItemType.PROBLEM, title = title)
 
     private val manifest = NotebookManifest(
         notebooks = listOf(notebook("nb1", "Analysis"), notebook("nb2", "Algebra")),
@@ -25,8 +25,10 @@ class FindDocumentTest {
         id = id, name = name, color = "#000000",
         notes = listOf(
             note("$id-quick", id, "Quick Notes"),
-            note("$id-quiz", id, "$name quiz", listOf(problem("$id-p", "$id-quiz", "Limits"), problem("$id-q", "$id-quiz", "Only $name"))),
+            note("$id-quiz", id, "$name quiz", listOf(problem("$id-p", "Limits"))),
         ),
+        // The second is in no note.
+        items = listOf(problem("$id-p", "Limits"), problem("$id-q", "Only $name")),
         updatedAt = 1L,
     )
 

@@ -61,11 +61,11 @@ internal class FakeHub : AutoCloseable {
           {"name":"wb_context","description":"What is open.","inputSchema":{"type":"object","properties":{}}},
           {"name":"wb_quiz_context","description":"Read this before a quiz. Then ask.","inputSchema":{"type":"object","properties":{"notebook":{"type":"string","description":"Id or name"}}}},
           {"name":"wb_problem_unlock","description":"Unlock a solution.","inputSchema":{"type":"object","properties":{"problem":{"type":"string"},"force":{"type":"boolean"}},"required":["problem"]}},
-          {"name":"wb_problem_add","description":"Add one problem to a note.","inputSchema":{"type":"object","properties":{
-            "note":{"type":"string","description":"Id or name of the note"},"title":{"type":"string"},"body":{"type":"string"},"solution":{"type":"string"},
-            "source_page":{"type":"integer"},"scale":{"type":"number"}},"required":["note","title","body","solution"]}},
-          {"name":"wb_explanation_add","description":"Add an explanation to a note.","inputSchema":{"type":"object","properties":{
-            "note":{"type":"string","description":"Id or name of the note"},"title":{"type":"string"},"body":{"type":"string"}},"required":["note","title","body"]}}
+          {"name":"wb_problem_add","description":"Add one problem to a notebook.","inputSchema":{"type":"object","properties":{
+            "notebook":{"type":"string","description":"Id or name of the notebook"},"title":{"type":"string"},"body":{"type":"string"},"solution":{"type":"string"},
+            "source_page":{"type":"integer"},"scale":{"type":"number"}},"required":["notebook","title","body","solution"]}},
+          {"name":"wb_explanation_add","description":"Add an explanation to a notebook.","inputSchema":{"type":"object","properties":{
+            "notebook":{"type":"string","description":"Id or name of the notebook"},"title":{"type":"string"},"body":{"type":"string"}},"required":["notebook","title","body"]}}
         ]}"""
     }
 }
@@ -92,7 +92,7 @@ class HubCommandsTest {
     fun `a command calls its tool with typed arguments and texts from files`() {
         val body = dir.resolve("body.typ").also { Files.writeString(it, "Prove that \$x > 0\$.\n") }
         val result = wb(
-            "problem", "add", "Quiz 1", "--title", "42", "--body", "@$body", "--solution", "-", "--source-page=17", "--scale", "1.5",
+            "problem", "add", "Analysis", "--title", "42", "--body", "@$body", "--solution", "-", "--source-page=17", "--scale", "1.5",
             stdin = "By \"definition\".",
         )
         assertEquals(0, result.code, result.err)
@@ -100,7 +100,7 @@ class HubCommandsTest {
         assertEquals("wb_problem_add", hub.lastTool)
         assertEquals<JsonElement>(
             Json.parseToJsonElement(
-                """{"note":"Quiz 1","title":"42","body":"Prove that ${'$'}x > 0${'$'}.\n","solution":"By \"definition\".","source_page":17,"scale":1.5}""",
+                """{"notebook":"Analysis","title":"42","body":"Prove that ${'$'}x > 0${'$'}.\n","solution":"By \"definition\".","source_page":17,"scale":1.5}""",
             ),
             hub.lastArguments!!,
         )
@@ -131,7 +131,7 @@ class HubCommandsTest {
         assertFails(wb("problem", "ad"), "wb problem unlock")
         assertFails(wb("problem", "add", "Quiz", "--source_page", "two"), "whole number")
         assertFails(wb("problem", "add", "Quiz", "--colour", "red"), "has no --colour")
-        assertFails(wb("problem", "add", "Quiz", "--note", "Other"), "given twice")
+        assertFails(wb("problem", "add", "Quiz", "--notebook", "Other"), "given twice")
         assertFails(wb("problem", "add", "Quiz", "--body", "@${dir.resolve("no.typ")}"), "File not found")
         assertFails(wb("problem", "add", "Quiz", "--title"), "Missing value")
         assertEquals(null, hub.lastTool)
@@ -159,7 +159,7 @@ class HubCommandsTest {
         assertTrue("wb problem add" in all && "wb explanation add" in all && "wb quiz context     Read this before a quiz\n" in all, all)
         assertFalse(all.lines().any { it.trim().startsWith("wb context") }, all)
         val one = wb("help", "problem", "add").out
-        assertTrue("wb problem add [note]" in one && "--source_page (integer, optional)" in one, one)
+        assertTrue("wb problem add [notebook]" in one && "--source_page (integer, optional)" in one, one)
         assertEquals(one, wb("problem", "add", "--help").out)
     }
 
@@ -174,7 +174,7 @@ class HubCommandsTest {
         }
         hub.answer = """{"content":[{"type":"text","text":"{\"id\":\"exp-1\",\"status\":\"added\"}"}]}"""
         val unusedOut = dir.resolve("should-not-exist").toFile()
-        val result = wb("explanation", "add", "Quiz 1", "--title", "Widget", "--body", "@$body", "--out", unusedOut.path)
+        val result = wb("explanation", "add", "Analysis", "--title", "Widget", "--body", "@$body", "--out", unusedOut.path)
         assertEquals(0, result.code, result.err)
         assertEquals("{\"id\":\"exp-1\",\"status\":\"added\"}\n", result.out)
         assertEquals("wb_explanation_add", hub.lastTool)

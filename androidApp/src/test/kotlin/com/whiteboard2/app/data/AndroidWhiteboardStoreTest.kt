@@ -40,7 +40,7 @@ class AndroidWhiteboardStoreTest {
     }
 
     private fun problem(id: String) =
-        Item(id, ItemType.PROBLEM, "Title $id", "Show it.", "<p>Show it.</p>", solution = "Clear.", solutionHtml = "<p>Clear.</p>")
+        Item(id, ItemType.PROBLEM, "Title $id", "Show it.", "<p>Show it.</p>", solution = "Clear.", solutionHtml = "<p>Clear.</p>", notebookId = "nb")
 
     private fun place(id: String, note: String = "note") = change(WbOpPayload.PutNoteItem(note, id, "i", updatedAt = 1))
 

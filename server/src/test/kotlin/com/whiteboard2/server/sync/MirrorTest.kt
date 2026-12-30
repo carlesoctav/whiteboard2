@@ -67,6 +67,7 @@ class MirrorTest {
 
     private fun problem(id: String, body: String = "Show it.", at: Long = 5) = Item(
         id, ItemType.PROBLEM, "Problem $id", body, "<p>$body</p>", solution = "Clear.", solutionHtml = "<p>Clear.</p>", createdAt = at, updatedAt = at,
+        notebookId = "nb",
     )
 
     private fun placed(item: Item, note: String): Array<WbOpPayload> =
@@ -312,9 +313,9 @@ class MirrorTest {
         service.projector.appendCreateNotebookSourceOp(vault.vaultId, "nb-ai", "Topology", "#34D399")
         service.projector.appendAttachSourceOp(vault.vaultId, "nb-ai", pdfSha, "munkres.pdf", 500)
         val quiz = WbOpPayload.UpsertNote("note-q1", "nb-ai", "Quiz 1", NoteType.QUIZ, updatedAt = 10)
-        val p1v1 = problem("p1", "Original", at = 20)
+        val p1v1 = problem("p1", "Original", at = 20).copy(notebookId = "nb-ai")
         val p1v2 = p1v1.copy(body = "Edited", updatedAt = 30)
-        val exp = Item("e1", ItemType.EXPLANATION, "Note E1", "Recall open sets.", createdAt = 40, updatedAt = 40)
+        val exp = Item("e1", ItemType.EXPLANATION, "Note E1", "Recall open sets.", createdAt = 40, updatedAt = 40, notebookId = "nb-ai")
         val mark = Mark("m1", "p1", Verdict.CORRECT, "Nice proof.", createdAt = 50)
         val places = arrayOf(WbOpPayload.PutNoteItem("note-q1", "p1", "i", 20), WbOpPayload.PutNoteItem("note-q1", "e1", "j", 40))
         service.projector.change(vault.vaultId, "nb-ai") {

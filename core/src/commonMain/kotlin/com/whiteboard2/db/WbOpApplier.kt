@@ -25,12 +25,15 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
         when (op) {
             is WbOpPayload.UpsertNotebook -> upsertNotebook(op)
             is WbOpPayload.DeleteNotebook -> {
-                val notes = db.query("SELECT id FROM notes WHERE source = ? AND notebook_id = ?", source, op.id) { it.string(0) }
-                notes.forEach(::deleteNote)
+                deleteInk("note_id IN (SELECT id FROM notes WHERE source = ? AND notebook_id = ?)", source, op.id)
+                deleteInk("problem_id IN (SELECT id FROM items WHERE source = ? AND notebook_id = ?)", source, op.id)
                 db.exec("DELETE FROM notebooks WHERE source = ? AND id = ?", source, op.id)
             }
             is WbOpPayload.UpsertNote -> upsertNote(op)
-            is WbOpPayload.DeleteNote -> deleteNote(op.id)
+            is WbOpPayload.DeleteNote -> {
+                deleteInk("note_id = ?", op.id)
+                db.exec("DELETE FROM notes WHERE source = ? AND id = ?", source, op.id)
+            }
             is WbOpPayload.PutItem -> putItem(op.item)
             is WbOpPayload.PutNoteItem -> putNoteItem(op)
             is WbOpPayload.RemoveNoteItem -> db.exec(
@@ -38,9 +41,10 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
                 op.removedAt.coerceAtLeast(1L), op.removedAt, source, op.noteId, op.itemId, op.removedAt,
             )
             is WbOpPayload.UpsertItemV2 -> with(op.item) {
+                val notebookId = db.stringOf("SELECT notebook_id FROM notes WHERE source = ? AND id = ?", source, noteId)
                 putItem(
                     Item(
-                        id = id, type = type, title = title, body = body, reference = reference, sourceSha256 = sourceSha256,
+                        id = id, notebookId = notebookId.orEmpty(), type = type, title = title, body = body, reference = reference, sourceSha256 = sourceSha256,
                         sourcePage = sourcePage, createdAt = createdAt, updatedAt = updatedAt, solution = solution,
                         solutionUnlockedAt = solutionUnlockedAt,
                     ),
@@ -109,7 +113,9 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
             SourceOpType.CHANGE -> {
                 val change = requireNotNull(op.change) { "The hub sent an empty change ${op.opId}" }
                 require(mayHubSend(change)) { "The hub can't send ${change::class.simpleName}" }
-                apply(change)
+                // An older version sent an item without its notebook, but it is the one that the change is for.
+                val isOldItem = change is WbOpPayload.PutItem && change.item.notebookId.isEmpty()
+                apply(if (isOldItem) WbOpPayload.PutItem(change.item.copy(notebookId = op.notebookId)) else change)
             }
         }
     }
@@ -219,11 +225,11 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
         addFirstPage(noteId = op.id, problemId = null)
     }
 
-    private fun deleteNote(id: String) {
-        val pages = "SELECT id FROM pages WHERE source = ? AND note_id = ?"
-        db.exec("DELETE FROM strokes WHERE source = ? AND page_id IN ($pages)", source, source, id)
-        db.exec("DELETE FROM page_images WHERE source = ? AND page_id IN ($pages)", source, source, id)
-        db.exec("DELETE FROM notes WHERE source = ? AND id = ?", source, id)
+    /** The pages themselves go with their note or problem, but only once they are empty. */
+    private fun deleteInk(ofPages: String, vararg args: Any?) {
+        for (table in listOf("strokes", "page_images")) {
+            db.exec("DELETE FROM $table WHERE source = ? AND page_id IN (SELECT id FROM pages WHERE source = ? AND $ofPages)", source, source, *args)
+        }
     }
 
     /**
@@ -247,7 +253,7 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
             item.bodyHtml, item.body, item.bodyHtml, item.body, source, item.id,
         )
         if (changed == 0) {
-            db.exec("INSERT INTO items(source, id, type) VALUES (?, ?, ?)", source, item.id, item.type.dbValue)
+            db.exec("INSERT INTO items(source, id, type, notebook_id) VALUES (?, ?, ?, ?)", source, item.id, item.type.dbValue, item.notebookId)
             db.exec(
                 """
                 INSERT INTO $table(

@@ -138,8 +138,8 @@ private fun howToMake(kind: String, canChange: Boolean): String {
         How to make a $kind:
         1. Ask what it should cover, unless you know. wb_context shows what the student is working on.
         2. Read those pages of the book with wb_read_source_pages. A $kind is about $about.
-        3. Call wb_create_note(notebook, name, type="$kind").
-        4. Call wb_problem_add once for each problem. Take problems from the book when you can, and set reference and source_page.
+        3. Call wb_problem_add(notebook, ...) once for each problem. Take problems from the book when you can, and set reference and source_page. wb_problem_list shows the problems that are there already, which a $kind can have too.
+        4. Call wb_create_note(notebook, name, type="$kind", items="...") with the ids of the problems, in order.
         5. Tell the student that the $kind is on the tablet. Don't show the solutions.
     """.trimIndent()
 }
@@ -162,6 +162,6 @@ private fun whatToDo(kind: String, found: FoundNote, problems: List<FoundItem>, 
 
         Solutions: the ones below are for you. While solution_unlocked is false, don't show or quote them, also not in a mark or in the chat. Call wb_problem_unlock only when you have seen a real attempt and the student is done with the problem or wants the solution.
 
-        To add a problem: read the page of the book with wb_read_source_pages, then call wb_problem_add(note="${found.note.id}", ...) with reference and source_page.
+        To add a problem: read the page of the book with wb_read_source_pages, call wb_problem_add(notebook="${found.notebook.id}", ...) with reference and source_page, then wb_item_place(item, note="${found.note.id}").
     """.trimIndent()
 }

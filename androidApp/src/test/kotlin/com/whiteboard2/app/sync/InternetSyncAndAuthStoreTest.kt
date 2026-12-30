@@ -105,7 +105,7 @@ class InternetSyncAndAuthStoreTest {
             WbOpPayload.UpsertNotebook(id = "nb-1", name = "Math", updatedAt = 1L, origin = "notebooklm", externalNotebookId = "notebooks/1"),
             WbOpPayload.UpsertNote(id = "sec-1", notebookId = "nb-1", name = "Notes", updatedAt = 1L),
             WbOpPayload.DeleteNote("sec-1", 2L),
-            WbOpPayload.PutItem(Item("p", ItemType.PROBLEM, "Title", "Body")),
+            WbOpPayload.PutItem(Item("p", ItemType.PROBLEM, "Title", "Body", notebookId = "nb-1")),
             WbOpPayload.PutNoteItem("sec-1", "p", "i", 1L),
             WbOpPayload.RemoveNoteItem("sec-1", "p", 2L),
             WbOpPayload.DeleteItem("p", 2L),

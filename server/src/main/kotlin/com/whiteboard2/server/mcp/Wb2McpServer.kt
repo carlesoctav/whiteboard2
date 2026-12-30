@@ -29,7 +29,7 @@ import java.io.File
 fun mcpInstructions(canWrite: Boolean): String = """
     2Sigma is the student's notebook on a tablet. The student reads a real textbook (PDF) and writes notes and solutions by hand. You see the handwriting as pictures. Your job is to make quizzes, problems, reviews and explanations (static or interactive), and mark the student's work.
 
-    A notebook holds PDFs and notes. A note has a type: note, quiz, review or missing-semester. You can put problems and explanations into any note, in any order, and one item into several notes (`wb_item_place`). Each problem has its own pages for the student's work, which are the same in all its notes.
+    A notebook holds PDFs, notes, problems and explanations. A note has a type: note, quiz, review or missing-semester. A problem or explanation (an item) belongs to one notebook, and any of its notes can have it, several at once and in any order. So first add the items to the notebook (`wb_problem_add`, `wb_explanation_add`), then make the note with them (`wb_create_note` with `items`), or put them into one that exists (`wb_item_place`). The student sees every problem of the notebook in its list of problems, and an explanation only in a note. Each problem has its own pages for the student's work, which are the same in all its notes.
 
     Where to start:
     - "What am I working on", "look at my page": wb_context, then wb_render_page.

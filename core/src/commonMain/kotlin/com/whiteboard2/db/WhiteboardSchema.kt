@@ -23,7 +23,7 @@ data class ColumnMigration(
 
 object WhiteboardSchema {
     const val DB_NAME = "whiteboard.db"
-    const val DB_VERSION = 3
+    const val DB_VERSION = 4
     const val SOURCE_LOCAL = "local"
     const val SOURCE_ANDROID = "android"
 
@@ -106,14 +106,23 @@ object WhiteboardSchema {
         )
     """
 
-    /** A problem or an explanation, which has the rest in `problems` or `explanations`. */
+    /**
+     * A problem or an explanation, which has the rest in `problems` or `explanations`. It is always in one
+     * notebook, and in as many notes of it as you like, or none, see [CREATE_NOTE_ITEMS].
+     */
     const val CREATE_ITEMS = """
         CREATE TABLE IF NOT EXISTS items (
             source TEXT NOT NULL DEFAULT 'local',
             id TEXT NOT NULL,
             type TEXT NOT NULL REFERENCES item_types(name),
-            PRIMARY KEY (source, id)
+            notebook_id TEXT NOT NULL,
+            PRIMARY KEY (source, id),
+            FOREIGN KEY (source, notebook_id) REFERENCES notebooks(source, id) ON DELETE CASCADE
         )
+    """
+
+    const val CREATE_IDX_ITEMS_NOTEBOOK = """
+        CREATE INDEX IF NOT EXISTS idx_items_notebook ON items(source, notebook_id)
     """
 
     /**
@@ -297,6 +306,7 @@ object WhiteboardSchema {
         CREATE_IDX_NOTES,
         CREATE_ITEM_TYPES,
         CREATE_ITEMS,
+        CREATE_IDX_ITEMS_NOTEBOOK,
         CREATE_PROBLEMS,
         CREATE_EXPLANATIONS,
         CREATE_NOTE_ITEMS,
@@ -328,21 +338,37 @@ object WhiteboardSchema {
         ColumnMigration("sources", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
     )
 
+    /** The version of a database that [ensureUpToDate] would convert, or null when it is empty or up to date. */
+    fun olderVersion(db: SqlDb): Int? {
+        val items = db.columnsOf("items")
+        return when {
+            db.columnsOf("sections").isNotEmpty() -> 1
+            "note_id" in items -> 2
+            items.isNotEmpty() && "notebook_id" !in items -> 3
+            else -> null
+        }
+    }
+
     /**
      * Creates the tables, or brings a database of any older version up to date. Safe to run on every
      * start. Run it in a transaction: when it throws, the old database must stay as it was.
      */
     fun ensureUpToDate(db: SqlDb): MigrationReport? {
-        val isV1 = SchemaV1.setAside(db)
-        val isV2 = !isV1 && SchemaV2.setAside(db)
+        val older = olderVersion(db)
+        when (older) {
+            1 -> SchemaV1.setAside(db)
+            2 -> SchemaV2.setAside(db)
+            3 -> SchemaV3.setAside(db)
+        }
         ALL_DDL.forEach { db.exec(it) }
         for (type in ItemType.entries) {
             db.exec("INSERT OR IGNORE INTO item_types(name) VALUES (?)", type.dbValue)
         }
         addColumns(db, ADDITIVE_COLUMNS)
-        return when {
-            isV1 -> SchemaV1.moveIn(db)
-            isV2 -> SchemaV2.moveIn(db)
+        return when (older) {
+            1 -> SchemaV1.moveIn(db)
+            2 -> SchemaV2.moveIn(db)
+            3 -> SchemaV3.moveIn(db)
             else -> null
         }
     }

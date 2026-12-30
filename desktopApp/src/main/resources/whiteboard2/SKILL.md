@@ -14,7 +14,7 @@ description: |
 - `wb context`, `wb ls` and `wb render` read the copy on this computer. They work offline.
 - All other commands run on the user's 2Sigma server. `wb help` lists them.
 
-A notebook has PDFs and notes. A note has a type: note, quiz, review or missing-semester. It can have problems and explanations, and each problem has its own pages for the user's work.
+A notebook has PDFs, notes, problems and explanations. A note has a type: note, quiz, review or missing-semester. Any note can have problems and explanations of its notebook, and one of these can be in several notes. Each problem has its own pages for the user's work.
 
 ## Look at the handwriting
 
@@ -41,10 +41,14 @@ wb quiz context        # or: wb review context
 `wb help problem add` or `wb help explanation add` shows the arguments of one command. Give long texts from a file (`@file.typ`), or from stdin with `-`. Math and scripts stay intact that way:
 
 ```bash
-wb problem add "Quiz 1" --title "Limits" --body @body.typ --solution @solution.typ
-wb explanation add "Quiz 1" --title "Epsilon-Delta Explorer" --body @explorer.typ
+wb problem add "Analysis" --title "Limits" --body @body.typ --solution @solution.typ
+wb explanation add "Analysis" --title "Epsilon-Delta Explorer" --body @explorer.typ
+wb create note "Analysis" --name "Quiz 1" --type quiz --items problem-1a2b,explanation-3c4d
+wb item place "Limits" --note "Quiz 1"
 wb problem render "Limits"
 ```
+
+First add problems and explanations to a notebook. Then make a note with their ids, or put them into one that exists. The user sees every problem in the notebook's list of problems, and an explanation only in a note.
 
 Pictures in an answer are saved, and their paths are printed. Open them. `--out <folder>` chooses the folder. `wb problem render` and the like give the handwriting. `wb problem add/edit` and `wb explanation add/edit` give the text as the student sees it in dark mode, where buttons, inputs and canvases are only boxes with their names. An error goes to stderr with exit code 1.
 

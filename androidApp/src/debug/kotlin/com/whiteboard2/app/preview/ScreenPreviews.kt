@@ -54,7 +54,7 @@ private val sampleNotebooks = listOf(
             "Exam prep" to 1,
         ) + NoteMeta(
             "la-q", "la", "Quiz: vector spaces", NoteType.QUIZ, 6,
-            items = listOf(ItemMeta("la-p1", "la-q", ItemType.PROBLEM, "A basis of the plane", writtenPages = 1)),
+            items = listOf(ItemMeta("la-p1", ItemType.PROBLEM, "A basis of the plane", writtenPages = 1)),
         ),
         sources = samplePdfs,
     ),

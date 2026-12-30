@@ -90,8 +90,16 @@ class ItemToolsTest {
 
         fun readToken(): String = oauth.mintAccessToken("c", scope = "wb:read")
 
-        suspend fun addProblem(note: String, title: String, vararg more: Pair<String, Any>) =
-            ok("wb_problem_add", "note" to note, "title" to title, "body" to "Show \$x = x\$.", "solution" to "By *$SECRET*.", *more)
+        suspend fun addToNotebook(notebook: String, title: String, vararg more: Pair<String, Any>) =
+            ok("wb_problem_add", "notebook" to notebook, "title" to title, "body" to "Show \$x = x\$.", "solution" to "By *$SECRET*.", *more)
+
+        /** Makes a problem and puts it into a note. */
+        suspend fun addProblem(note: String, title: String, position: Int? = null, vararg more: Pair<String, Any>): Answer {
+            val notebook = vault.read { it.manifest() }.notebooks.single { nb -> nb.notes.any { it.id == note } }
+            return addToNotebook(notebook.id, title, *more).also {
+                ok("wb_item_place", *listOfNotNull("item" to it.id, "note" to note, position?.let { "position" to it }).toTypedArray())
+            }
+        }
 
         fun write(problem: String, stroke: String = "ink-$problem") =
             vault.push(WbOpPayload.AddStrokes(firstPageId(problem), listOf(lineStroke(stroke))), WbOpPayload.SetActiveState(docId = problem, workedAt = System.currentTimeMillis()))
@@ -133,18 +141,23 @@ class ItemToolsTest {
         assertContains(none.all, "wb_create_note")
         assertContains(none.all, "abbott.pdf")
 
-        val quiz = ok("wb_create_note", "notebook" to "analysis", "name" to "Quiz 1", "type" to "quiz").json.text("note_id")
-        assertContains(fails("wb_create_note", "notebook" to "nb", "name" to "quiz 1"), quiz)
-        val added = addProblem(quiz, "Exercise 1.2.3", "reference" to "Abbott, Exercise 1.2.3", "source_page" to 12)
+        val added = addToNotebook("analysis", "Exercise 1.2.3", "reference" to "Abbott, Exercise 1.2.3", "source_page" to 12)
         assertEquals(2, added.images)
         assertNull(added.json["typst_warnings"])
         assertEquals("""["body","solution"]""", added.json["previews"].toString())
         assertEquals("abbott.pdf", added.json.text("source"), "the open PDF is the default")
         assertEquals("12", added.json.text("source_page"))
         assertEquals("new", added.json.text("status"))
-        assertFalse(SECRET in ok("wb_problem_list", "note" to quiz).all, "problem list never leaks locked solution")
+        assertNull(added.json["note_id"], "it is in no note yet")
         val problem = added.id
-        addProblem(quiz, "Second")
+        val second = addToNotebook("nb", "Second").id
+        val made = ok("wb_create_note", "notebook" to "analysis", "name" to "Quiz 1", "type" to "quiz", "items" to "$problem, $second").json
+        assertEquals("2", made.text("item_count"))
+        val quiz = made.text("note_id")
+        assertEquals(listOf(problem, second), vault.read { r -> r.itemsOf(quiz).map { it.id } })
+        assertContains(fails("wb_create_note", "notebook" to "nb", "name" to "quiz 1"), quiz)
+        assertContains(fails("wb_create_note", "notebook" to "nb2", "name" to "Quiz", "items" to problem), "No problem or explanation")
+        assertFalse(SECRET in ok("wb_problem_list", "note" to quiz).all, "problem list never leaks locked solution")
         assertEquals(listOf(NoteType.QUIZ), sent().mapNotNull { (it.change as? WbOpPayload.UpsertNote)?.type })
         assertEquals(2, sent().count { it.change is WbOpPayload.PutItem })
 
@@ -210,7 +223,7 @@ class ItemToolsTest {
         val (a, b, c) = listOf("A", "B", "C").map { addProblem("n1", it).id }
         suspend fun titles() = ok("wb_problem_list", "note" to "n1").json["problems"]!!.jsonArray.map { it.jsonObject.text("title") }
         assertEquals(listOf("A", "B", "C"), titles())
-        addProblem("n1", "First", "position" to 1)
+        addProblem("n1", "First", 1)
         val before = sent().size
         ok("wb_item_place", "item" to a, "note" to "n1", "position" to 4)
         assertEquals(1, sent().size - before, "only the one that moves is sent")
@@ -231,7 +244,7 @@ class ItemToolsTest {
 
         ok("wb_problem_delete", "problem" to c)
         assertEquals(listOf("First", "New name", "A"), titles())
-        addProblem("n1", "Third", "position" to 3)
+        addProblem("n1", "Third", 3)
         assertEquals(listOf("First", "New name", "Third", "A"), titles(), "the deleted one isn't counted")
         write(b)
         assertContains(fails("wb_problem_delete", "problem" to b), "has written on")
@@ -242,10 +255,12 @@ class ItemToolsTest {
 
     @Test
     fun `one problem in two notes`() = tools {
+        vault.push(WbOpPayload.UpsertNote("n3", "nb", "Quiz", NoteType.QUIZ, updatedAt = 1))
         val problem = addProblem("n1", "Shared").id
-        addProblem("n2", "Other")
-        val placed = ok("wb_item_place", "item" to problem, "note" to "n2", "position" to 1).json
-        assertEquals("n2" to "1", placed.text("note_id") to placed.text("position"))
+        addProblem("n3", "Other")
+        assertContains(fails("wb_item_place", "item" to problem, "note" to "n2"), "belongs to the notebook 'Analysis'")
+        val placed = ok("wb_item_place", "item" to problem, "note" to "n3", "position" to 1).json
+        assertEquals("n3" to "1", placed.text("note_id") to placed.text("position"))
         assertContains(placed["also_in"].toString(), "\"n1\"")
         assertEquals(2, ok("wb_problem_list").json["problems"]!!.jsonArray.size, "listed once")
         write(problem)
@@ -254,13 +269,15 @@ class ItemToolsTest {
 
         ok("wb_item_remove", "item" to problem, "note" to "n1")
         assertContains(fails("wb_item_remove", "item" to problem, "note" to "n1"), "doesn't have it")
-        assertContains(fails("wb_item_remove", "item" to problem, "note" to "n2"), "only note")
-        assertEquals(listOf("Shared", "Other"), vault.read { r -> r.itemsOf("n2").map { it.title } })
+        assertEquals(listOf("Shared", "Other"), vault.read { r -> r.itemsOf("n3").map { it.title } })
+        assertNull(ok("wb_item_remove", "item" to problem, "note" to "n3").json["note_id"])
 
-        vault.push(WbOpPayload.DeleteNote("n2", System.currentTimeMillis()))
-        val lost = ok("wb_problem_list").json
-        assertEquals(0, lost["problems"]!!.jsonArray.size)
-        assertContains(lost["in_no_note"].toString(), problem)
+        vault.push(WbOpPayload.DeleteNote("n3", System.currentTimeMillis()))
+        val left = ok("wb_problem_list", "notebook" to "nb").json["problems"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(listOf("Shared" to false, "Other" to false), left.map { it.text("title") to ("note_id" in it) }, "both stay in the notebook")
+        assertContains(ok("wb_context").json["recent_pages"].toString(), problem)
+        assertContains(ok("wb_get_notebook", "notebook" to "nb").json["notebook"]!!.jsonObject["items_in_no_note"].toString(), problem)
+        assertEquals(1, ok("wb_problem_render", "problem" to problem).images)
         ok("wb_item_place", "item" to "shared", "note" to "n1")
         assertEquals(1, ok("wb_problem_render", "problem" to problem).images, "with its handwriting")
     }
@@ -298,7 +315,7 @@ class ItemToolsTest {
 
     @Test
     fun `explanations`() = tools {
-        val id = ok("wb_explanation_add", "note" to "n1", "title" to "Eigenvalues", "body" to "Recall \$A v = lambda v\$.", "source" to "abbott", "source_page" to 2).id
+        val id = ok("wb_explanation_add", "notebook" to "nb", "title" to "Eigenvalues", "body" to "Recall \$A v = lambda v\$.", "source" to "abbott", "source_page" to 2).id
         ok("wb_explanation_edit", "explanation" to id, "body" to "Recall *it*.")
         val got = ok("wb_explanation_get", "explanation" to "eigenvalues")
         assertEquals("Recall *it*.", got.json.text("body"))
@@ -322,7 +339,7 @@ class ItemToolsTest {
             document.getElementById("step").onclick = () => { n += 1; };
             ```.text)
         """.trimIndent()
-        val added = ok("wb_explanation_add", "note" to "n1", "title" to "Parabola Explorer", "body" to widget)
+        val added = ok("wb_explanation_add", "notebook" to "nb", "title" to "Parabola Explorer", "body" to widget)
         assertEquals(1, added.images)
         assertNull(added.json["typst_warnings"])
 
@@ -340,13 +357,13 @@ class ItemToolsTest {
         val largeScript = (1..800).joinToString("\n") { "  moves.push($it); // nim heap transition $it" }
         val largeWidget = "#html.elem(\"div\")[Arena \$G\$]\n#html.elem(\"script\", ```js\nconst moves = [];\n$largeScript\n```.text)"
         assertTrue(largeWidget.length > 35_000)
-        val big = ok("wb_explanation_add", "note" to "n1", "title" to "Game Arena", "body" to largeWidget)
+        val big = ok("wb_explanation_add", "notebook" to "nb", "title" to "Game Arena", "body" to largeWidget)
         assertNull(big.json["typst_warnings"])
     }
 
     @Test
     fun `a name that fits several is an error that lists them`() = tools {
-        val message = fails("wb_problem_add", "note" to "chapter 1", "title" to "t", "body" to "b", "solution" to "s")
+        val message = fails("wb_item_place", "item" to addToNotebook("nb", "t").id, "note" to "chapter 1")
         for (part in listOf("n1", "n2", "Analysis", "Algebra")) assertContains(message, part)
         val one = addProblem("n1", "Same").id
         val two = addProblem("n2", "Same").id
@@ -363,7 +380,7 @@ class ItemToolsTest {
 
     @Test
     fun `a text with an error is not saved`() = tools {
-        val message = fails("wb_problem_add", "note" to "n1", "title" to "t", "body" to "fine", "solution" to "one\n\$nope\$")
+        val message = fails("wb_problem_add", "notebook" to "nb", "title" to "t", "body" to "fine", "solution" to "one\n\$nope\$")
         assertContains(message, "The solution doesn't compile")
         assertContains(message, "Line 2")
         assertEquals(0, sent().size)
@@ -372,7 +389,7 @@ class ItemToolsTest {
 
     @Test
     fun `without typst nothing is saved and it says so`() = tools(TypstChecker("/no/such/typst")) {
-        assertContains(fails("wb_problem_add", "note" to "n1", "title" to "T", "body" to "B", "solution" to "S"), "no Typst")
+        assertContains(fails("wb_problem_add", "notebook" to "nb", "title" to "T", "body" to "B", "solution" to "S"), "no Typst")
         assertEquals(0, sent().size)
     }
 
@@ -401,7 +418,7 @@ class ItemToolsTest {
         for ((toolName, args) in listOf(
             "wb_problem_unlock" to buildJsonObject { put("problem", problem) },
             "wb_problem_mark" to buildJsonObject { put("problem", problem); put("verdict", "correct"); put("feedback", "ok") },
-            "wb_problem_add" to buildJsonObject { put("note", "n1"); put("title", "T"); put("body", "B"); put("solution", "S") },
+            "wb_problem_add" to buildJsonObject { put("notebook", "nb"); put("title", "T"); put("body", "B"); put("solution", "S") },
             "wb_create_note" to buildJsonObject { put("notebook", "nb"); put("name", "N") },
             "wb_create_notebook" to buildJsonObject { put("name", "NB") },
         )) {

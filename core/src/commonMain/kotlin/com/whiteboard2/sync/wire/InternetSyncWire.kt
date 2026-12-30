@@ -23,7 +23,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlin.io.encoding.Base64
 
-const val INTERNET_SYNC_PROTOCOL_VERSION = 3
+const val INTERNET_SYNC_PROTOCOL_VERSION = 4
 const val DEFAULT_BLOB_CHUNK_BYTES = 4 * 1024 * 1024
 const val MAX_BLOB_BYTES = 200L * 1024 * 1024
 

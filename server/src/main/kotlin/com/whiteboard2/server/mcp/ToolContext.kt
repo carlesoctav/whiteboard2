@@ -86,11 +86,13 @@ internal class ToolContext(
         put("id", item.id)
         put("type", item.type.dbValue)
         put("title", item.title)
-        put("note_id", found.note.id)
-        put("note_name", found.note.name)
         put("notebook_id", found.notebook.id)
         put("notebook_name", found.notebook.name)
-        put("position", found.note.items.indexOfFirst { it.id == item.id } + 1)
+        found.note?.let { note ->
+            put("note_id", note.id)
+            put("note_name", note.name)
+            put("position", note.items.indexOfFirst { it.id == item.id } + 1)
+        }
         if (found.alsoIn.isNotEmpty()) putJsonArray("also_in") {
             for (note in found.alsoIn) addJsonObject {
                 put("note_id", note.id)
@@ -113,8 +115,10 @@ internal class ToolContext(
         val filename = "${target.docId}-p${page.pageNumber}.${if (page.format == "jpeg") "jpg" else "png"}"
         put("notebook_id", target.notebook.id)
         put("notebook_name", target.notebook.name)
-        put("note_id", target.note.id)
-        put("note_name", target.note.name)
+        target.note?.let {
+            put("note_id", it.id)
+            put("note_name", it.name)
+        }
         target.problem?.let {
             put("problem_id", it.id)
             put("problem_title", it.title)
@@ -128,7 +132,7 @@ internal class ToolContext(
         put("height", page.height)
         put("mime_type", page.mimeType)
         put("cache_hit", page.cacheHit)
-        put("updated_at", target.problem?.workedAt ?: target.note.updatedAt)
+        put("updated_at", target.problem?.workedAt ?: target.note?.updatedAt)
         mediaUrlSigner?.let { put("media_url", it(page.file, page.mimeType, filename)) }
         outputFileBuilder?.let { put("file_path", it(page.file, filename).absolutePath) }
     }

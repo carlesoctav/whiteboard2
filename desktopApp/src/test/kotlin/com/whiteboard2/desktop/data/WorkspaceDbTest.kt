@@ -29,8 +29,8 @@ internal fun hubChange(seq: Long, change: WbOpPayload) = SourceOpEnvelope(
 )
 
 /** The hub adds a problem to a note: change [seq] and the one after it. */
-internal fun problemChanges(seq: Long, id: String, noteId: String) = listOf(
-    hubChange(seq, WbOpPayload.PutItem(Item(id = id, type = ItemType.PROBLEM, title = "Problem $id", body = "Prove it.", bodyHtml = "<p>Prove it.</p>"))),
+internal fun problemChanges(seq: Long, id: String, noteId: String, notebookId: String = "nb") = listOf(
+    hubChange(seq, WbOpPayload.PutItem(Item(id = id, type = ItemType.PROBLEM, title = "Problem $id", body = "Prove it.", bodyHtml = "<p>Prove it.</p>", notebookId = notebookId))),
     hubChange(seq + 1, WbOpPayload.PutNoteItem(noteId, id, "i", updatedAt = 1)),
 )
 
@@ -77,6 +77,25 @@ internal fun writeVersion1(file: Path) = DriverManager.getConnection("jdbc:sqlit
     }
 }
 
+/** Turns the notes in [file] into those of version 3, in which items had no notebook. */
+private fun makeVersion3(file: Path) = DriverManager.getConnection("jdbc:sqlite:$file").use { conn ->
+    conn.createStatement().use { st ->
+        listOf(
+            "PRAGMA foreign_keys = OFF",
+            "PRAGMA legacy_alter_table = ON",
+            """
+            CREATE TABLE old_items (source TEXT NOT NULL DEFAULT 'local', id TEXT NOT NULL,
+                type TEXT NOT NULL REFERENCES item_types(name), PRIMARY KEY (source, id))
+            """,
+            "INSERT INTO old_items SELECT source, id, type FROM items",
+            "DROP TABLE items",
+            "ALTER TABLE old_items RENAME TO items",
+            "PRAGMA user_version = 3",
+            "PRAGMA journal_mode = DELETE",
+        ).forEach { st.execute(it) }
+    }
+}
+
 class WorkspaceDbTest {
     private fun strokes(db: WorkspaceDb, docId: String) = db.document(docId)!!.pages.flatMap { it.strokes }.map { it.id }
 
@@ -89,6 +108,23 @@ class WorkspaceDbTest {
             }
         }
         return Files.readAllBytes(file)
+    }
+
+    @Test
+    fun `notes of version 3 can be read as they are, and are copied before they are converted`(@TempDir root: Path) {
+        val file = root.resolve("local.db")
+        DesktopWhiteboardStore(root).local.use { db ->
+            val open = db.manifest()
+            db.applySourceOps(problemChanges(1, "p1", open.activeNoteId, open.activeNotebookId))
+        }
+        makeVersion3(file)
+        val before = Files.readAllBytes(file)
+        fun problems(db: WorkspaceDb) = db.manifest().notebooks.single().problems.map { it.id }
+        WorkspaceDb(file, readOnly = true).use { assertEquals(listOf("p1"), problems(it)) }
+        assertContentEquals(before, Files.readAllBytes(file))
+
+        DesktopWhiteboardStore(root).local.use { assertEquals(listOf("p1"), problems(it)) }
+        assertTrue(Files.exists(root.resolve("local.db.v3")))
     }
 
     @Test

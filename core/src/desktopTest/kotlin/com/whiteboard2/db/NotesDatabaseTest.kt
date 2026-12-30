@@ -23,6 +23,7 @@ import java.sql.SQLException
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -59,7 +60,7 @@ class NotesDatabaseTest {
 
     private fun problem(id: String) = Item(
         id = id, type = ItemType.PROBLEM, title = "Title $id", body = "Show $ 1 < 2 $.", bodyHtml = "<p>body</p>",
-        solution = "Clear.", solutionHtml = "<p>solution</p>", createdAt = 5, updatedAt = 5,
+        solution = "Clear.", solutionHtml = "<p>solution</p>", createdAt = 5, updatedAt = 5, notebookId = "nb",
     )
 
     private fun put(item: Item, rank: String, note: String = "note", at: Long = 5) {
@@ -124,7 +125,7 @@ class NotesDatabaseTest {
         newDatabase()
         repeat(2) { put(problem("p2"), "j") }
         put(problem("p1"), "i")
-        put(Item("e", ItemType.EXPLANATION, "Limits", "= Limits"), "k")
+        put(Item("e", ItemType.EXPLANATION, "Limits", "= Limits", notebookId = "nb"), "k")
         assertEquals(listOf("p1", "p2", "e"), read.itemsOf("note").map { it.id })
         assertEquals(listOf(firstPageId("p1")), pagesOf("p1"))
         assertEquals(1, pagesOf("note").size, "pages of a problem aren't part of the note")
@@ -176,7 +177,8 @@ class NotesDatabaseTest {
         apply.apply(WbOpPayload.UnlockSolution("p", 70))
         assertEquals(1000f, read.document("p")!!.canvasHeight)
         val metas = read.manifest().notebooks.single().notes.map { note -> note.items.single { it.id == "p" } }
-        assertEquals(setOf("note", "quiz"), metas.map { it.noteId }.toSet())
+        assertEquals(2, metas.size)
+        assertEquals(listOf("p", "q"), read.manifest().notebooks.single().problems.map { it.id }, "the notebook lists it once")
         metas.forEach { assertEquals(ProblemStatus.SOLVED to true, it.status to it.solutionUnlocked) }
         assertEquals(1, read.recentPages(9).count { it.problemId == "p" })
         apply.apply(WbOpPayload.SetActiveState(activeNoteId = "note"))
@@ -184,11 +186,44 @@ class NotesDatabaseTest {
 
         apply.apply(WbOpPayload.DeleteNote("quiz", 80))
         assertEquals(listOf("q", "p"), itemsOf("note"))
-        assertTrue(read.itemsWithoutNote().isEmpty())
         apply.apply(WbOpPayload.DeleteNote("note", 81))
-        assertEquals(setOf("p", "q"), read.itemsWithoutNote().map { it.id }.toSet())
-        assertEquals("s", read.document("p")!!.pages.single().strokes.single().id, "the handwriting is still there")
-        assertTrue(read.recentPages(9).isEmpty())
+        assertEquals(listOf("p", "q"), read.manifest().notebooks.single().problems.map { it.id }, "both stay in the notebook")
+        assertEquals("s", read.document("p")!!.pages.single().strokes.single().id, "with the handwriting")
+        assertEquals(listOf("nb", null, "p"), read.recentPages(9).single().let { listOf(it.notebookId, it.noteId, it.problemId) })
+    }
+
+    @Test
+    fun aProblemIsMadeInANotebookAndANoteCanTakeItLater() {
+        newDatabase()
+        apply.apply(WbOpPayload.PutItem(problem("p")))
+        val nb = read.manifest().notebooks.single()
+        assertEquals("p", nb.problems.single().id)
+        assertEquals("nb", read.item("p")!!.notebookId)
+        assertTrue(nb.notes.all { it.items.isEmpty() })
+        assertEquals(1, read.document("p")!!.pages.size, "it can be solved right away")
+        assertEquals("note", nb.noteFor("p", "gone")!!.id, "any note to go back to")
+
+        apply.apply(WbOpPayload.UpsertNote("quiz", "nb", "Quiz", NoteType.QUIZ, updatedAt = 2))
+        apply.apply(WbOpPayload.PutNoteItem("quiz", "p", "i", 3))
+        assertEquals("quiz", read.manifest().notebooks.single().noteFor("p", "note")!!.id)
+        // An older version doesn't send the notebook, which stays as it was.
+        apply.apply(WbOpPayload.PutItem(problem("p").copy(title = "New", notebookId = "", updatedAt = 9)))
+        assertEquals("New" to "nb", read.item("p")!!.let { it.title to it.notebookId })
+        assertFails { apply.apply(WbOpPayload.PutItem(problem("q").copy(notebookId = "gone"))) }
+    }
+
+    @Test
+    fun aDeletedNotebookTakesItsProblemsAlong() {
+        newDatabase()
+        apply.apply(WbOpPayload.UpsertNotebook("nb2", "Algebra", updatedAt = 1))
+        put(problem("p"), "i")
+        apply.apply(WbOpPayload.PutItem(problem("other").copy(notebookId = "nb2")))
+        for (id in listOf("p", "other")) apply.apply(WbOpPayload.AddStrokes(firstPageId(id), listOf(stroke("ink-$id"))))
+        addPages("page-2")
+        apply.apply(WbOpPayload.DeleteNotebook("nb", 9))
+        assertNull(read.item("p"))
+        assertEquals(listOf("ink-other"), db.query("SELECT id FROM strokes") { it.string(0) })
+        assertEquals(0, db.query("PRAGMA foreign_key_check") { 1 }.size)
     }
 
     @Test
@@ -244,6 +279,8 @@ class NotesDatabaseTest {
         apply.applyHub(change(WbOpPayload.PutItem(problem("p1"))))
         apply.applyHub(change(WbOpPayload.PutNoteItem("quiz", "p1", "i", 3)))
         assertEquals("p1", read.itemsOf("quiz").single().id)
+        apply.applyHub(change(WbOpPayload.PutItem(problem("old").copy(notebookId = ""))))
+        assertEquals("nb", read.item("old")!!.notebookId, "an older version didn't send it")
         assertFailsWith<IllegalArgumentException> { apply.applyHub(change(WbOpPayload.DeleteNote("note", 1))) }
         assertFailsWith<IllegalArgumentException> { apply.applyHub(change(WbOpPayload.ClearPage("x", 1))) }
 
@@ -256,6 +293,39 @@ class NotesDatabaseTest {
         assertEquals("Book.pdf", nb.sources.single().name)
         assertEquals("f", nb.activeSourceSha256)
         assertEquals(firstPageId(nb.notes.single().id), pagesOf(nb.notes.single().id).single())
+    }
+
+    @Test
+    fun versionThreeGivesItemsTheirNotebook() {
+        V3_TABLES.forEach { db.exec(it) }
+        for (type in ItemType.entries) db.exec("INSERT INTO item_types VALUES (?)", type.dbValue)
+        for ((i, nb) in listOf("nb", "nb2").withIndex()) {
+            db.exec("INSERT INTO notebooks(id, name, color, sort_order, updated_at) VALUES (?, ?, '#fff', ?, 1)", nb, nb, i)
+            db.exec("INSERT INTO notes(id, notebook_id, name, updated_at) VALUES (?, ?, 'Quiz', 1)", "note-$nb", nb)
+        }
+        for ((i, id) in listOf("p", "taken-out", "lost").withIndex()) {
+            db.exec("INSERT INTO items(id, type) VALUES (?, 'problem')", id)
+            db.exec("INSERT INTO problems(item_id, title, created_at, updated_at, body, body_html, worked_at) VALUES (?, ?, ?, 7, 'x', '<p>x</p>', 3)", id, id, i)
+            db.exec("INSERT INTO pages(id, problem_id, page_index) VALUES (?, ?, 0)", "$id/page-1", id)
+            db.exec("INSERT INTO strokes(page_id, id, z_order, tool, color, size) VALUES (?, 's', 0, 'line', '#000', 1)", "$id/page-1")
+        }
+        db.exec("INSERT INTO items(id, type) VALUES ('e', 'explanation')")
+        db.exec("INSERT INTO explanations(item_id, title, created_at, updated_at, body) VALUES ('e', 'E', 9, 7, 'y')")
+        db.exec("INSERT INTO marks(id, problem_id, verdict, created_at) VALUES ('m', 'p', 'correct', 5)")
+        db.exec("INSERT INTO note_items(note_id, item_id, rank, updated_at) VALUES ('note-nb2', 'p', 'j', 5)")
+        db.exec("INSERT INTO note_items(note_id, item_id, rank, updated_at) VALUES ('note-nb2', 'e', 'i', 5)")
+        db.exec("INSERT INTO note_items(note_id, item_id, rank, updated_at, deleted_at) VALUES ('note-nb2', 'taken-out', 'i', 5, 6)")
+
+        assertEquals(MigrationReport(3, 0, 0, 0, 0), WhiteboardSchema.ensureUpToDate(db))
+        assertNull(WhiteboardSchema.ensureUpToDate(db), "the second start has nothing to do")
+        val (nb, nb2) = read.manifest().notebooks
+        assertEquals(listOf("lost"), nb.items.map { it.id }, "what no note ever had is in the first notebook")
+        assertEquals(listOf("p", "taken-out", "e"), nb2.items.map { it.id })
+        assertEquals(listOf("e", "p"), itemsOf("note-nb2"))
+        assertEquals(ProblemStatus.SOLVED to 1, nb2.problems.first().let { it.status to it.writtenPages })
+        assertEquals("s", read.document("lost")!!.pages.single().strokes.single().id)
+        assertEquals(0, db.query("PRAGMA foreign_key_check") { 1 }.size)
+        assertEquals(emptyList(), db.query("SELECT name FROM sqlite_master WHERE name LIKE 'v3%' OR sql LIKE '%v3_%'") { it.string(0) })
     }
 
     private fun versionOne(db: SqlDb) = V1_TABLES.forEach { db.exec(it) }
@@ -383,9 +453,16 @@ class NotesDatabaseTest {
                 val ink = "SELECT id, tool, color, size, hex(inputs_blob), shape_points_json, z_order FROM strokes ORDER BY id"
                 fun rows() = sql.query(ink) { r -> (0..6).map { if (r.isNull(it)) "" else r.string(it) } }
                 val before = rows()
-                val oldItems = if (sql.columnsOf("items").isEmpty()) null else sql.query(
-                    "SELECT i.note_id, i.id, i.title, i.body FROM items i JOIN notes n ON n.id = i.note_id WHERE i.deleted_at = 0 ORDER BY i.note_id, i.position",
-                ) { r -> (0..3).map(r::string) }
+                val itemsBefore = when {
+                    sql.columnsOf("items").isEmpty() -> null
+                    "note_id" in sql.columnsOf("items") ->
+                        "SELECT i.note_id, i.id, i.title, i.body FROM items i JOIN notes n ON n.id = i.note_id WHERE i.deleted_at = 0 ORDER BY i.note_id, i.position"
+                    else ->
+                        "SELECT l.note_id, i.item_id, i.title, i.body FROM note_items l JOIN (SELECT item_id, title, body, deleted_at FROM problems " +
+                            "UNION ALL SELECT item_id, title, body, deleted_at FROM explanations) i ON i.item_id = l.item_id " +
+                            "WHERE i.deleted_at = 0 AND l.deleted_at = 0 ORDER BY l.note_id, l.rank"
+                }
+                val oldItems = itemsBefore?.let { query -> sql.query(query) { r -> (0..3).map(r::string) } }
                 val report = assertNotNull(sql.transaction { WhiteboardSchema.ensureUpToDate(it) })
                 println("Moved $report")
                 assertEquals(before, rows())
@@ -393,7 +470,8 @@ class NotesDatabaseTest {
                 assertEquals(0, sql.query("PRAGMA foreign_key_check") { 1 }.size)
                 val reader = WbReader(sql)
                 val notes = reader.manifest().notebooks.flatMap { it.notes }
-                val docs = notes.map { it.id } + notes.flatMap { it.items }.filter { it.type == ItemType.PROBLEM }.map { it.id }.distinct()
+                val docs = notes.map { it.id } + reader.manifest().notebooks.flatMap { it.problems }.map { it.id }
+                reader.manifest().notebooks.forEach { nb -> println("${nb.name}: ${nb.problems.size} problems, ${nb.items.size} items") }
                 val deleted = sql.intOf("SELECT COUNT(*) FROM strokes k JOIN pages p ON p.id = k.page_id WHERE p.deleted_at > 0")
                 assertEquals(before.size - deleted, docs.sumOf { id -> reader.document(id)!!.pages.sumOf { it.strokes.size } })
                 if (oldItems != null) {
@@ -407,6 +485,11 @@ class NotesDatabaseTest {
             copy.delete()
         }
     }
+}
+
+private val V3_TABLES = WhiteboardSchema.ALL_DDL.minus(WhiteboardSchema.CREATE_IDX_ITEMS_NOTEBOOK).map {
+    if (it != WhiteboardSchema.CREATE_ITEMS) it else
+        "CREATE TABLE items (source TEXT NOT NULL DEFAULT 'local', id TEXT NOT NULL, type TEXT NOT NULL REFERENCES item_types(name), PRIMARY KEY (source, id))"
 }
 
 private val V1_TABLES = listOf(

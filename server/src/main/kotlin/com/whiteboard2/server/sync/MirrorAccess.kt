@@ -58,8 +58,7 @@ interface WhiteboardReadStore {
     fun readDocument(vaultId: String, docId: String): WbDocument
     fun readItems(vaultId: String, noteId: String): List<Item>
 
-    /** Items that the AI made and that no note has any more. */
-    fun readItemsWithoutNote(vaultId: String): List<Item>
+    fun readItem(vaultId: String, itemId: String): Item?
 }
 
 interface MirrorAccess {

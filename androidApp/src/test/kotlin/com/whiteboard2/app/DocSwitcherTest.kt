@@ -49,7 +49,7 @@ class DocSwitcherTest {
         store = AndroidWhiteboardStore(JdbcDatabase(folder.newFile("whiteboard.db")).apply { prepare() })
         store.createNotebook("Analysis", id = "nb", initialNoteId = "note")
         store.createNote("nb", "Other", id = "other")
-        val item = Item("p", ItemType.PROBLEM, "Title", "Body")
+        val item = Item("p", ItemType.PROBLEM, "Title", "Body", notebookId = "nb")
         store.applyHub(SourceOpEnvelope(1, "o", SourceOpType.CHANGE, "nb", createdAt = 1, change = WbOpPayload.PutItem(item)))
         store.applyHub(SourceOpEnvelope(2, "o2", SourceOpType.CHANGE, "nb", createdAt = 1, change = WbOpPayload.PutNoteItem("note", "p", "i", 1)))
     }

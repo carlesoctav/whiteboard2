@@ -1,6 +1,7 @@
 package com.whiteboard2.server.mcp
 
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
+import com.whiteboard2.db.Rank
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.NoteType
@@ -68,9 +69,9 @@ internal fun Server.registerNotebookTools(context: ToolContext) = with(context) 
                     for (p in pages) addJsonObject {
                         put("notebook_id", p.notebookId)
                         put("notebook_name", p.notebookName)
-                        put("note_id", p.noteId)
-                        put("note_name", p.noteName)
-                        put("note_type", p.noteType.dbValue)
+                        p.noteId?.let { put("note_id", it) }
+                        p.noteName?.let { put("note_name", it) }
+                        p.noteType?.let { put("note_type", it.dbValue) }
                         p.problemId?.let { put("problem_id", it) }
                         p.problemTitle?.let { put("problem_title", it) }
                         put("page_id", p.pageId)
@@ -117,6 +118,7 @@ internal fun Server.registerNotebookTools(context: ToolContext) = with(context) 
                 putJsonArray("notebooks") {
                     for (nb in manifest.notebooks) addJsonObject {
                         putNotebook(nb, manifest.activeNotebookId)
+                        put("problem_count", nb.problems.size)
                         if (includeNotes) putJsonArray("notes") {
                             for (note in nb.notes) addJsonObject {
                                 putNote(note, manifest.activeNoteId)
@@ -160,9 +162,11 @@ internal fun Server.registerNotebookTools(context: ToolContext) = with(context) 
                                     }
                                 }
                             }
-                            putJsonArray("items") { note.items.forEach { add(itemJson(FoundItem(nb, note, it))) } }
+                            putJsonArray("items") { view.lookup.items(FoundNote(nb, note)).forEach { add(itemJson(it)) } }
                         }
                     }
+                    val withoutNote = view.lookup.items(nb.id).filter { it.note == null }
+                    if (withoutNote.isNotEmpty()) putJsonArray("items_in_no_note") { withoutNote.forEach { add(itemJson(it)) } }
                     putJsonArray("sources") { nb.sources.forEach { add(view.sourceJson(nb, it, withUrl = true)) } }
                 }
             }
@@ -220,8 +224,10 @@ internal fun Server.registerNotebookTools(context: ToolContext) = with(context) 
                         putJsonObject("pdf") {
                             put("notebook_id", target.notebook.id)
                             put("notebook_name", target.notebook.name)
-                            put("note_id", target.note.id)
-                            put("note_name", target.note.name)
+                            target.note?.let {
+                                put("note_id", it.id)
+                                put("note_name", it.name)
+                            }
                             target.problem?.let { put("problem_id", it.id) }
                             put("filename", filename)
                             put("page_numbers", buildJsonArray { numbers.forEach { add(JsonPrimitive(it)) } })
@@ -276,19 +282,24 @@ internal fun Server.registerCreateNotebook(
 internal fun Server.registerCreateNote(context: ToolContext, send: SendChange) = with(context) {
     addTool(
         name = "wb_create_note",
-        description = "Make an empty note in a notebook. Use type 'quiz' or 'review' to give the student problems, then add them " +
-            "with wb_problem_add. Use 'missing-semester' for things from earlier courses that the student forgot, with wb_explanation_add.",
+        description = "Make a note in a notebook, with the problems and explanations in 'items'. First add those with wb_problem_add and " +
+            "wb_explanation_add, or find them with wb_problem_list, then make the note. Use type 'quiz' or 'review' to give the student problems, " +
+            "and 'missing-semester' for things from earlier courses that the student forgot.",
         inputSchema = params {
             text("notebook", "Id or name of the notebook", required = true)
             text("name", "Name of the note, such as 'Quiz: compact sets'", required = true)
             text("type", "Kind of note (default note)", values = NoteType.entries.map { it.dbValue })
+            text("items", "Ids of problems and explanations of this notebook, in order, separated by commas (default: none)")
         },
         toolAnnotations = ADDS,
     ) { req ->
         toolCall {
             val args = req.arguments
-            val nb = view().lookup.notebook(args.reqString("notebook"))
+            val lookup = view().lookup
+            val nb = lookup.notebook(args.reqString("notebook"))
             val name = args.reqString("name").trim()
+            val items = args.optString("items").orEmpty().split(",").map(String::trim).filter(String::isNotEmpty)
+                .map { lookup.item(it, nb.id).item.id }.distinct()
             val type = args.optString("type")?.let { raw ->
                 requireNotNull(NoteType.entries.firstOrNull { it.dbValue == raw.lowercase() }) {
                     "There is no type '$raw'. Use one of: ${NoteType.entries.joinToString { it.dbValue }}"
@@ -299,7 +310,10 @@ internal fun Server.registerCreateNote(context: ToolContext, send: SendChange) =
                 val twin = read.manifest().notebooks.firstOrNull { it.id == nb.id }?.notes.orEmpty()
                     .firstOrNull { it.name.equals(name, ignoreCase = true) }
                 require(twin == null) { "The notebook '${nb.name}' already has '$name' (${twin?.id}). Use that one, or choose another name." }
-                listOf(WbOpPayload.UpsertNote(id, nb.id, name, type, sortOrder = read.nextNoteOrder(nb.id), updatedAt = System.currentTimeMillis()))
+                val now = System.currentTimeMillis()
+                val ranks = generateSequence(Rank.between(null, null)) { Rank.between(it, null) }
+                listOf(WbOpPayload.UpsertNote(id, nb.id, name, type, sortOrder = read.nextNoteOrder(nb.id), updatedAt = now)) +
+                    items.zip(ranks.take(items.size).toList()) { item, rank -> WbOpPayload.PutNoteItem(id, item, rank, now) }
             }
             result {
                 put("note_id", id)
@@ -307,6 +321,7 @@ internal fun Server.registerCreateNote(context: ToolContext, send: SendChange) =
                 put("type", type.dbValue)
                 put("notebook_id", nb.id)
                 put("notebook_name", nb.name)
+                put("item_count", items.size)
             }
         }
     }

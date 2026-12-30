@@ -27,16 +27,14 @@ internal object SchemaV1 {
         ColumnMigration("page_images", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
     )
 
-    /** Frees the table names that version 2 uses for something else. False when [db] isn't version 1. */
-    fun setAside(db: SqlDb): Boolean {
-        if (db.columnsOf("sections").isEmpty()) return false
+    /** Frees the table names that version 2 uses for something else. */
+    fun setAside(db: SqlDb) {
         WhiteboardSchema.addColumns(db, COLUMNS)
         db.exec("DROP INDEX IF EXISTS idx_strokes_page")
         db.exec("DROP INDEX IF EXISTS idx_page_images_page")
         for (table in listOf("pages", "strokes", "page_images")) {
             if (db.columnsOf(table).isNotEmpty()) db.exec("ALTER TABLE $table RENAME TO v1_$table")
         }
-        return true
     }
 
     fun moveIn(db: SqlDb): MigrationReport {

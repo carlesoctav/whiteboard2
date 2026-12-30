@@ -92,6 +92,7 @@ import androidx.compose.ui.unit.dp
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.ItemMeta
 import com.whiteboard2.model.NOTEBOOK_ACCENT_COLORS
+import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
@@ -349,8 +350,12 @@ fun NotebookLibrary(
             onDismiss = close,
         ) {
             SupportingText(
-                "This permanently deletes the note, ${noteContents(current.note)}, with everything you wrote there. " +
-                    "You can't undo this.",
+                "This permanently deletes the note and its ${countLabel(current.note.pageCount, "page")}, with everything you wrote there. " +
+                    "You can't undo this." + if (current.note.items.any { it.type == ItemType.PROBLEM }) {
+                        " Its problems, with your work on them, stay in the notebook."
+                    } else {
+                        ""
+                    },
             )
         }
         is LibraryDialog.RemoveSource -> InWindowDialog(
@@ -635,7 +640,7 @@ private fun NotebookDetail(
                     onAction = { scope.launch { gridState.scrollToItem(gridState.layoutInfo.totalItemsCount - 1) } },
                 )
                 problemRows(
-                    notes = notebook.notes,
+                    notebook = notebook,
                     openProblemId = openProblemId,
                     actions = { listOfNotNull(deletedPagesAction(it.id, it.title)) },
                     onOpen = onOpenProblem,
@@ -879,8 +884,9 @@ fun DeleteNotebookDialog(notebook: Notebook, onConfirm: () -> Unit, onDismiss: (
         onDismiss = onDismiss,
     ) {
         SupportingText(
-            "This permanently deletes ${notebookSummary(notebook)} of notes, " +
-                "here and on any synced devices. You can't undo this.",
+            "This permanently deletes ${notebookSummary(notebook)} of notes" +
+                (if (notebook.problems.isEmpty()) "" else " and ${countLabel(notebook.problems.size, "problem")} with your work on them") +
+                ", here and on any synced devices. You can't undo this.",
         )
     }
 }
@@ -1051,9 +1057,6 @@ private fun sourceSummary(source: Source): String {
 }
 
 internal fun countLabel(count: Int, noun: String) = if (count == 1) "1 $noun" else "$count ${noun}s"
-
-private fun noteContents(note: NoteMeta) = "its " + countLabel(note.pageCount, "page") +
-    if (note.items.isEmpty()) "" else " and its " + countLabel(note.items.size, "item")
 
 private fun notebookSummary(notebook: Notebook) =
     "${countLabel(notebook.notes.size, "note")}, ${countLabel(notebook.notes.sumOf { it.pageCount }, "page")}"

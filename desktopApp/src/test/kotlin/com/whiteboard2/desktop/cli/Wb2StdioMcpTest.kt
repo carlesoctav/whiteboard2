@@ -48,7 +48,7 @@ class Wb2StdioMcpTest {
             val local = store.local
             val noteId = local.manifest().activeNoteId
             local.apply(WbOpPayload.AddStrokes(local.pageId(noteId, 0)!!, listOf(stroke("stroke-1"))))
-            local.applySourceOps(problemChanges(1, "p1", noteId))
+            local.applySourceOps(problemChanges(1, "p1", noteId, local.manifest().activeNotebookId))
             local.apply(WbOpPayload.AddStrokes(local.pageId("p1", 0)!!, listOf(stroke("stroke-2"))))
         } finally {
             store.device?.close()
@@ -137,10 +137,10 @@ class Wb2StdioMcpTest {
                     send("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"$name","arguments":$arguments}}""")
                     return readJson()["result"]!!.jsonObject
                 }
-                val result = call("wb_problem_add", """{"note":"Quiz","source_page":3}""")
+                val result = call("wb_problem_add", """{"notebook":"Analysis","source_page":3}""")
                 assertEquals("done", result["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content)
                 assertEquals("wb_problem_add", hub.lastTool)
-                assertEquals<JsonElement>(json.parseToJsonElement("""{"note":"Quiz","source_page":3}"""), hub.lastArguments!!)
+                assertEquals<JsonElement>(json.parseToJsonElement("""{"notebook":"Analysis","source_page":3}"""), hub.lastArguments!!)
 
                 val list = call("wb_problem_list", "{}")["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
                 assertTrue("Problem p1" in list && "\"needs_mark\":true" in list, list)

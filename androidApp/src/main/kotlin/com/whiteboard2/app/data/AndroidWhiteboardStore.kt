@@ -302,7 +302,11 @@ class AndroidWhiteboardStore(private val db: LocalDatabase) {
         return synchronized(dbLock) { reader.document(docId) }
     }
 
-    fun items(noteId: String): List<Item> = synchronized(dbLock) { reader.itemsOf(noteId) }
+    /** The items of a note. When [problemId] isn't one of them, only that problem. */
+    fun items(noteId: String, problemId: String? = null): List<Item> = synchronized(dbLock) {
+        val items = reader.itemsOf(noteId)
+        if (problemId == null || items.any { it.id == problemId }) items else listOfNotNull(reader.item(problemId))
+    }
 
     fun deletedPages(docId: String): List<DeletedPage> = synchronized(dbLock) { reader.deletedPages(docId) }
 

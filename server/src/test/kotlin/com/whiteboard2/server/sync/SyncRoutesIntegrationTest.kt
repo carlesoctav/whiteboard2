@@ -747,7 +747,7 @@ class SyncRoutesIntegrationTest {
 
                 override fun readItems(vaultId: String, noteId: String): List<Item> = emptyList()
 
-                override fun readItemsWithoutNote(vaultId: String): List<Item> = emptyList()
+                override fun readItem(vaultId: String, itemId: String): Item? = null
 
                 override fun change(vaultId: String, notebookId: String, make: (WbReader) -> List<WbOpPayload>): List<SourceOpEnvelope> =
                     throw UnsupportedOperationException()

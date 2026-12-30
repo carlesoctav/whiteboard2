@@ -70,7 +70,6 @@ private fun Params.itemTexts(isProblem: Boolean, isNew: Boolean) {
     text("reference", "Where it comes from, such as 'Abbott, Exercise 1.3.4'" + if (isNew) "" else ". Empty text removes it")
     text("source", "The PDF it comes from: file name or SHA-256 " + if (isNew) "(default: the open PDF of the notebook)" else "(default: as it was)")
     int("source_page", "Page of that PDF, from 1. The student swipes from here to that page")
-    if (isNew) int("position", "Place in the note from 1 (default: at the end). The others make room")
 }
 
 private fun JsonObject?.has(key: String): Boolean = this?.get(key)?.jsonPrimitive?.contentOrNull != null
@@ -122,7 +121,7 @@ internal fun Server.registerItemTools(context: ToolContext) = with(context) {
         name = "wb_problem_list",
         description = "List problems with their status: new (nothing written), started (written, not marked), " +
             "try_again (last mark was partial or wrong), solved. 'needs_mark' is true when the student wrote after the last mark. " +
-            "A problem in several notes is listed once, with the others in 'also_in'.",
+            "A problem in several notes is listed once, with the others in 'also_in'. One without 'note_id' is in no note.",
         inputSchema = params {
             text("notebook", "Id or name (default: all notebooks)")
             text("note", "Id or name of a note, quiz or review (default: all)")
@@ -139,23 +138,12 @@ internal fun Server.registerItemTools(context: ToolContext) = with(context) {
             }
             val view = view()
             val note = args.optString("note")
-            val notes = if (note != null) listOf(view.lookup.note(args.optString("notebook"), note)) else view.lookup.notes(args.optString("notebook"))
-            val problems = view.lookup.items(notes).filter { it.item.type == ItemType.PROBLEM && (status == null || it.item.status == status) }
-            val everywhere = note == null && args.optString("notebook") == null
-            val withoutNote = if (everywhere) renderer.readItemsWithoutNote(vaultId) else emptyList()
+            val notebook = args.optString("notebook")
+            val items = if (note != null) view.lookup.items(view.lookup.note(notebook, note)) else view.lookup.items(notebook)
+            val problems = items.filter { it.item.type == ItemType.PROBLEM && (status == null || it.item.status == status) }
             result {
                 with(view) { putMirror() }
                 putJsonArray("problems") { problems.forEach { add(itemJson(it)) } }
-                if (withoutNote.isNotEmpty()) {
-                    putJsonArray("in_no_note") {
-                        for (item in withoutNote) addJsonObject {
-                            put("id", item.id)
-                            put("type", item.type.dbValue)
-                            put("title", item.title)
-                        }
-                    }
-                    put("next", "The student can't see what is in_no_note, since its last note was deleted. wb_item_place puts one into a note again.")
-                }
             }
         }
     }
@@ -248,7 +236,7 @@ private fun Server.registerGet(context: ToolContext, type: ItemType) = with(cont
         toolCall {
             val view = view()
             val found = view.lookup.item(type, req.arguments.reqString(kind))
-            val item = renderer.readItems(vaultId, found.note.id).first { it.id == found.item.id }
+            val item = checkNotNull(renderer.readItem(vaultId, found.item.id)) { "'${found.item.title}' was deleted" }
             // It is saved already, so an error is only something to report.
             val problems = ArrayList<String>()
             val checks = buildMap {
@@ -303,13 +291,15 @@ private fun Server.registerAdd(context: ToolContext, send: SendChange, type: Ite
     addTool(
         name = "wb_${kind}_add",
         description = if (isProblem) {
-            "Add one problem to a note, usually a quiz or review. Take it from the textbook when you can: read the page with " +
+            "Add one problem to a notebook. The student finds it in the notebook's list of problems. To make a quiz or review, add all its " +
+                "problems first and then call wb_create_note with their ids. Take it from the textbook when you can: read the page with " +
                 "wb_read_source_pages, keep the book's wording, and set reference and source_page. Texts are Typst, " +
                 "which the server turns into HTML: on an error nothing is saved and you get the line. " +
                 "Use clean Typst math (MathML) and #html.frame(...) for vector diagrams. " +
                 PICTURE_RULE + "Example body:\n" + EXAMPLE_BODY
         } else {
-            "Attach an explanation to a note — full freedom: static Typst math/diagrams OR rich interactive HTML/CSS/JS widgets, games, " +
+            "Add an explanation to a notebook. The student sees it only in a note, so then put it into one with wb_item_place, or with " +
+                "wb_create_note. Full freedom: static Typst math/diagrams OR rich interactive HTML/CSS/JS widgets, games, " +
                 "calculators, graphs and simulations. The server turns the Typst into HTML, which the tablet keeps and shows offline. " +
                 "Use #html.elem(\"style\", \"...\"), #html.elem(\"script\", ```js ... ```.text) (string or raw .text, never [...] blocks), " +
                 "#html.elem(\"button\"/\"canvas\", ...), #html.frame(...) for SVG, and \$...\$ for MathML, with the CSS colors " +
@@ -318,7 +308,7 @@ private fun Server.registerAdd(context: ToolContext, send: SendChange, type: Ite
                 "Point to the book with reference and source_page when helpful."
         },
         inputSchema = params {
-            text("note", "Id or name of the note", required = true)
+            text("notebook", "Id or name of the notebook", required = true)
             itemTexts(isProblem, isNew = true)
         },
         toolAnnotations = ADDS,
@@ -326,25 +316,23 @@ private fun Server.registerAdd(context: ToolContext, send: SendChange, type: Ite
         toolCall {
             val args = req.arguments
             val view = view()
-            val found = view.lookup.note(null, args.reqString("note"))
+            val notebook = view.lookup.notebook(args.reqString("notebook"))
             val title = plainTitle(args.reqString("title"))
             val body = args.reqString("body")
             val solution = if (isProblem) args.reqString("solution") else ""
-            val (sha256, page) = sourceOf(view, found.notebook, args, "", 0)
+            val (sha256, page) = sourceOf(view, notebook, args, "", 0)
             val checks = buildMap {
                 put("body", typst.check("body", body))
                 if (isProblem) put("solution", typst.check("solution", solution))
             }
             val now = System.currentTimeMillis()
             val item = Item(
-                id = "$kind-${CryptoUtil.randomHex(8)}", type = type, title = title, body = body, bodyHtml = checks.getValue("body").html,
+                id = "$kind-${CryptoUtil.randomHex(8)}", notebookId = notebook.id, type = type, title = title, body = body, bodyHtml = checks.getValue("body").html,
                 solution = solution, solutionHtml = checks["solution"]?.html.orEmpty(),
                 reference = args.optString("reference")?.trim().orEmpty(), sourceSha256 = sha256, sourcePage = page,
                 createdAt = now, updatedAt = now,
             )
-            send(found.notebook.id) { read ->
-                listOf(WbOpPayload.PutItem(item), place(read, found.note.id, item.id, args.optInt("position")))
-            }
+            send(notebook.id) { listOf(WbOpPayload.PutItem(item)) }
             val saved = view().lookup.item(type, item.id)
             result(*previews(checks)) {
                 putItem(saved)
@@ -514,7 +502,7 @@ private const val ANY_ITEM = "Id or title of a problem or explanation"
 private fun Server.registerPlace(context: ToolContext, send: SendChange) = with(context) {
     addTool(
         name = "wb_item_place",
-        description = "Put a problem or explanation that exists into a note, or move it to another place there. It stays in the notes that have it already, " +
+        description = "Put a problem or explanation into a note of its notebook, or move it to another place there. It stays in the notes that have it already, " +
             "and a problem has the same pages, marks and solution lock in all of them. For a fresh try with empty pages add a new problem instead.",
         inputSchema = params {
             text("item", ANY_ITEM, required = true)
@@ -526,14 +514,19 @@ private fun Server.registerPlace(context: ToolContext, send: SendChange) = with(
         toolCall {
             val args = req.arguments
             val view = view()
-            val id = view.lookup.itemId(args.reqString("item"), renderer.readItemsWithoutNote(vaultId))
+            val item = view.lookup.item(args.reqString("item"))
+            val id = item.item.id
             val found = view.lookup.note(null, args.reqString("note"))
+            require(found.notebook.id == item.notebook.id) {
+                "'${item.item.title}' belongs to the notebook '${item.notebook.name}', but '${found.note.name}' is in '${found.notebook.name}'. " +
+                    "Add a new one to that notebook instead."
+            }
             send(found.notebook.id) { read ->
                 checkNotNull(read.item(id)) { "'$id' was deleted" }
                 listOf(place(read, found.note.id, id, args.optInt("position")))
             }
             val lookup = view().lookup
-            result { putItem(lookup.items(listOf(lookup.note(null, found.note.id))).first { it.item.id == id }) }
+            result { putItem(lookup.items(lookup.note(null, found.note.id)).first { it.item.id == id }) }
         }
     }
 }
@@ -541,8 +534,7 @@ private fun Server.registerPlace(context: ToolContext, send: SendChange) = with(
 private fun Server.registerRemove(context: ToolContext, send: SendChange) = with(context) {
     addTool(
         name = "wb_item_remove",
-        description = "Take a problem or explanation out of one note. It stays in its other notes, with the handwriting. " +
-            "Refused when it is in no other note, because then the student couldn't find it.",
+        description = "Take a problem or explanation out of one note. It stays in the notebook and in its other notes, with the handwriting.",
         inputSchema = params {
             text("item", ANY_ITEM, required = true)
             text("note", "Id or name of the note", required = true)
@@ -553,16 +545,14 @@ private fun Server.registerRemove(context: ToolContext, send: SendChange) = with
             val args = req.arguments
             val view = view()
             val found = view.lookup.note(null, args.reqString("note"))
-            val id = view.lookup.itemId(args.reqString("item"), emptyList())
+            val id = view.lookup.item(args.reqString("item"), found.notebook.id).item.id
             send(found.notebook.id) { read ->
-                val notes = read.notesWith(id)
-                check(found.note.id in notes) { "'${found.note.name}' doesn't have it." }
-                check(notes.size > 1) { "'${found.note.name}' is the only note that has it. Put it into another one first with wb_item_place, or delete it." }
+                check(read.placesIn(found.note.id).any { it.itemId == id }) { "'${found.note.name}' doesn't have it." }
                 val at = maxOf(System.currentTimeMillis(), (read.placeChangedAt(found.note.id, id) ?: 0L) + 1)
                 listOf(WbOpPayload.RemoveNoteItem(found.note.id, id, at))
             }
-            val lookup = view().lookup
-            result { putItem(lookup.items(lookup.notes(null)).first { it.item.id == id }) }
+            val saved = view().lookup.item(id)
+            result { putItem(saved) }
         }
     }
 }

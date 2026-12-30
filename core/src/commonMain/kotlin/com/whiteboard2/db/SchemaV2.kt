@@ -18,16 +18,17 @@ internal object SchemaV2 {
     private const val PAGES = "source, id, note_id, problem_id, page_index, background, deleted_at"
     private const val MARKS = "source, id, problem_id, verdict, feedback, created_at"
 
-    /** Frees the table names. False when [db] isn't version 2. */
-    fun setAside(db: SqlDb): Boolean {
-        if ("note_id" !in db.columnsOf("items")) return false
+    /** Frees the table names. */
+    fun setAside(db: SqlDb) {
         INDEXES.forEach { db.exec("DROP INDEX IF EXISTS $it") }
         TABLES.forEach { db.exec("ALTER TABLE $it RENAME TO v2_$it") }
-        return true
     }
 
     fun moveIn(db: SqlDb): MigrationReport {
-        db.exec("INSERT INTO items(source, id, type) SELECT source, id, type FROM v2_items")
+        db.exec(
+            "INSERT INTO items(source, id, type, notebook_id) SELECT i.source, i.id, i.type, n.notebook_id " +
+                "FROM v2_items i JOIN notes n ON n.source = i.source AND n.id = i.note_id",
+        )
         val shared = "title, reference, source_sha256, source_page, created_at, updated_at, deleted_at, body"
         db.exec(
             """

@@ -75,8 +75,8 @@ class ConversionTest {
         val db = versionOne()
         db.checkpoint()
         db.close()
-        val backup = File(folder.root, V1_BACKUP_NAME)
-        assertEquals(V1_BACKUP_NAME, backupNameFor(JdbcDatabase(db.file)))
+        val backup = File(folder.root, "whiteboard-v1-backup.db")
+        assertEquals("whiteboard-v1-backup.db", backupNameFor(JdbcDatabase(db.file)))
 
         val full = assertThrows(CannotOpenNotesException::class.java) { backUpBeforeConversion(db.file, backup, freeBytes = 1000) }
         assertTrue(full.message!!.contains("almost full"))
@@ -94,7 +94,7 @@ class ConversionTest {
     fun aDatabaseOfVersionTwoIsCopiedToo() {
         val db = JdbcDatabase(folder.newFile("v2.db"))
         db.exec("CREATE TABLE items (id TEXT PRIMARY KEY, note_id TEXT NOT NULL)")
-        assertEquals(V2_BACKUP_NAME, backupNameFor(db))
+        assertEquals("whiteboard-v2-backup.db", backupNameFor(db))
         db.exec("DROP TABLE items")
         assertNull(backupNameFor(db))
         db.prepare()
@@ -102,10 +102,17 @@ class ConversionTest {
     }
 
     @Test
+    fun aDatabaseOfVersionThreeIsCopiedToo() {
+        val db = JdbcDatabase(folder.newFile("v3.db"))
+        db.exec("CREATE TABLE items (id TEXT PRIMARY KEY, type TEXT NOT NULL)")
+        assertEquals("whiteboard-v3-backup.db", backupNameFor(db))
+    }
+
+    @Test
     fun aDatabaseWithAnUnfinishedLogIsNotCopied() {
         val db = versionOne() // still open, so its log has the newest strokes
         assertThrows(CannotOpenNotesException::class.java) {
-            backUpBeforeConversion(db.file, File(folder.root, V1_BACKUP_NAME), Long.MAX_VALUE)
+            backUpBeforeConversion(db.file, File(folder.root, "whiteboard-v1-backup.db"), Long.MAX_VALUE)
         }
     }
 
@@ -149,8 +156,9 @@ class ConversionTest {
         assertEquals(pagesBefore + report.recoveredPages, count("pages"))
         assertEquals(calcBefore, calcDocuments())
         assertEquals(0, db.query("PRAGMA foreign_key_check") { 1 }.size)
-        val notes = store.loadManifest().notebooks.flatMap { it.notes }
-        val docs = notes.flatMap { note -> listOf(note.id) + note.items.filter { it.type == ItemType.PROBLEM }.map { it.id } }.distinct()
+        val notebooks = store.loadManifest().notebooks
+        val notes = notebooks.flatMap { it.notes }
+        val docs = notes.map { it.id } + notebooks.flatMap { it.problems }.map { it.id }
         assertEquals(inkBefore.size, docs.sumOf { id -> store.document(id)!!.pages.sumOf { it.strokes.size } + store.deletedPages(id).sumOf { it.strokeCount } })
 
         // What a new server gets.

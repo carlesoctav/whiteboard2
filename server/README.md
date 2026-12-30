@@ -26,7 +26,7 @@ It needs Java 21 and **Typst 0.15.1**. The AI writes every problem, solution, ma
 
 ## Update from an older version
 
-Copy the data folder first, install Typst, and update the server before the tablet. The new tablet app doesn't sync with an older server, and an older tablet app gets nothing that the AI adds until it is updated. A mirror with the old tables is moved to the new ones when it is first opened, in one transaction. The old server can't open it after that. The `courses` folder isn't used any more and isn't deleted.
+Copy the data folder first, install Typst, and update the server before the tablet. The new tablet app doesn't sync with an older server, and an older tablet app gets nothing that the AI adds until it is updated. A mirror with the old tables is moved to the new ones when it is first opened, in one transaction. The old server can't open it after that. Since version 4 of the tables a problem or explanation belongs to one notebook. One that was in a note gets the notebook of that note, and any other goes into the first notebook. The `courses` folder isn't used any more and isn't deleted.
 
 ## Rights of an AI
 

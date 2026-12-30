@@ -227,7 +227,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         get() {
             val nb = manifest.notebooks.firstOrNull { it.id == activeNotebookId } ?: return "Empty Mirror"
             val note = nb.notes.firstOrNull { it.id == activeNoteId } ?: return nb.name
-            val problem = note.items.firstOrNull { it.id == activeProblemId }
+            val problem = nb.problems.firstOrNull { it.id == activeProblemId }
             return "${nb.name} / ${problem?.title ?: note.name}"
         }
 
@@ -528,7 +528,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         view = when {
             note == null -> null
             // The problem was deleted.
-            shown.problemId != null && note.items.none { it.id == shown.problemId } -> View(note.notebookId, note.id).takeIf { isActiveSourceReadOnly }
+            shown.problemId != null && loaded.notebooks.none { nb -> nb.problems.any { it.id == shown.problemId } } -> View(note.notebookId, note.id).takeIf { isActiveSourceReadOnly }
             else -> shown.copy(notebookId = note.notebookId).takeIf { isActiveSourceReadOnly || it.problemId != null }
         }
         val doc = store.active.document(activeDocId) ?: WbDocument()
@@ -564,7 +564,8 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     }
 
     fun selectProblem(notebookId: String, problem: ItemMeta) {
-        view = View(notebookId, problem.noteId, problem.id)
+        val note = manifest.notebooks.firstOrNull { it.id == notebookId }?.noteFor(problem.id, activeNoteId) ?: return
+        view = View(notebookId, note.id, problem.id)
         reload()
     }
 

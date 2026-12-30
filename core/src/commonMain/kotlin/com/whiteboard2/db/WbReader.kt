@@ -17,13 +17,14 @@ import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbStroke
 import kotlin.io.encoding.Base64
 
-/** A page of a note, or of a problem of that note when [problemId] is set. */
+/** A page of a note, or of a problem when [problemId] is set. */
 data class RecentPage(
     val notebookId: String,
     val notebookName: String,
-    val noteId: String,
-    val noteName: String,
-    val noteType: NoteType,
+    /** Null for a problem that is in no note, as are the next two. */
+    val noteId: String?,
+    val noteName: String?,
+    val noteType: NoteType?,
     val problemId: String?,
     val problemTitle: String?,
     val pageId: String,
@@ -58,7 +59,12 @@ data class NoteItem(
 class WbReader(private val db: SqlDb, private val source: String = WhiteboardSchema.SOURCE_LOCAL) {
 
     fun manifest(): NotebookManifest {
-        val items = itemMetas().groupBy { it.noteId }
+        val allItems = itemMetas()
+        val itemsById = allItems.associate { (_, item) -> item.id to item }
+        val items = db.query("SELECT note_id, item_id FROM note_items WHERE source = ? AND deleted_at = 0 ORDER BY rank", source) {
+            it.string(0) to itemsById[it.string(1)]
+        }.groupBy({ it.first }, { it.second })
+        val itemsOfNotebook = allItems.groupBy({ it.first }, { it.second })
         val notes = db.query(
             """
             SELECT n.id, n.notebook_id, n.name, n.type, n.updated_at,
@@ -75,7 +81,7 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
                 type = NoteType.fromDb(it.string(3)),
                 updatedAt = it.long(4),
                 pageCount = it.int(5),
-                items = items[it.string(0)].orEmpty(),
+                items = items[it.string(0)].orEmpty().filterNotNull(),
             )
         }.groupBy { it.notebookId }
 
@@ -121,6 +127,7 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
                 origin = it.string(6),
                 externalNotebookId = it.string(7),
                 externalSyncedAt = it.long(8),
+                items = itemsOfNotebook[id].orEmpty(),
             )
         }
 
@@ -241,19 +248,6 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
         db.query("SELECT updated_at FROM note_items WHERE source = ? AND note_id = ? AND item_id = ?", source, noteId, itemId) { it.long(0) }
             .firstOrNull()
 
-    /** The ids of the notes that have an item. */
-    fun notesWith(itemId: String): List<String> =
-        db.query("SELECT note_id FROM note_items WHERE source = ? AND item_id = ? AND deleted_at = 0", source, itemId) { it.string(0) }
-
-    /** Items that aren't deleted but in no note any more, such as after the last note with them was deleted. */
-    fun itemsWithoutNote(): List<Item> = db.query(
-        """
-        SELECT i.id FROM items i WHERE i.source = ? AND NOT EXISTS (
-            SELECT 1 FROM note_items l WHERE l.source = i.source AND l.item_id = i.id AND l.deleted_at = 0)
-        """,
-        source,
-    ) { it.string(0) }.mapNotNull(::item)
-
     /** Items and marks with a text that the server hasn't turned into a page yet. */
     fun itemsWithoutHtml(): List<Item> = db.query(
         """
@@ -283,7 +277,8 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
             """
             SELECT i.id, i.type, ${either("title")}, ${either("body")}, ${either("body_html")}, ${either("reference")},
                    ${either("source_sha256")}, ${either("source_page")}, ${either("created_at")}, ${either("updated_at")},
-                   COALESCE(p.solution, ''), COALESCE(p.solution_html, ''), COALESCE(p.solution_unlocked_at, 0)
+                   COALESCE(p.solution, ''), COALESCE(p.solution_html, ''), COALESCE(p.solution_unlocked_at, 0),
+                   i.notebook_id
             FROM items i $join $ITEM_TEXTS
             WHERE i.source = ? AND $where AND ${either("deleted_at")} = 0 ORDER BY $order
             """,
@@ -294,14 +289,14 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
                     id = row.string(0), type = type, title = row.string(2), body = row.string(3), bodyHtml = row.string(4),
                     reference = row.string(5), sourceSha256 = row.string(6), sourcePage = row.int(7),
                     createdAt = row.long(8), updatedAt = row.long(9), solution = row.string(10), solutionHtml = row.string(11),
-                    solutionUnlockedAt = row.long(12), marks = marks[row.string(0)].orEmpty(),
+                    solutionUnlockedAt = row.long(12), notebookId = row.string(13), marks = marks[row.string(0)].orEmpty(),
                 )
             }
         }.filterNotNull()
     }
 
-    /** Of every note, in order. An item that two notes have is in it twice. */
-    private fun itemMetas(): List<ItemMeta> {
+    /** Every item with the id of its notebook, the oldest first. */
+    private fun itemMetas(): List<Pair<String, ItemMeta>> {
         val newest = db.query(
             "SELECT problem_id, verdict, created_at FROM marks WHERE source = ? ORDER BY created_at, id DESC", source,
         ) { Triple(it.string(0), Verdict.fromDb(it.string(1)), it.long(2)) }.associateBy { it.first }
@@ -317,17 +312,17 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
         fun either(column: String) = "COALESCE(p.$column, e.$column)"
         return db.query(
             """
-            SELECT i.id, l.note_id, i.type, ${either("title")}, ${either("reference")}, ${either("source_sha256")},
+            SELECT i.id, i.notebook_id, i.type, ${either("title")}, ${either("reference")}, ${either("source_sha256")},
                    ${either("source_page")}, ${either("updated_at")}, COALESCE(p.worked_at, 0), COALESCE(p.solution_unlocked_at, 0)
-            FROM note_items l JOIN items i ON i.source = l.source AND i.id = l.item_id $ITEM_TEXTS
-            WHERE l.source = ? AND l.deleted_at = 0 AND ${either("deleted_at")} = 0 ORDER BY l.note_id, l.rank
+            FROM items i $ITEM_TEXTS
+            WHERE i.source = ? AND ${either("deleted_at")} = 0 ORDER BY ${either("created_at")}, i.id
             """,
             source,
         ) { row ->
             ItemType.fromDb(row.string(2))?.let { type ->
                 val mark = newest[row.string(0)]
-                ItemMeta(
-                    id = row.string(0), noteId = row.string(1), type = type, title = row.string(3), reference = row.string(4),
+                row.string(1) to ItemMeta(
+                    id = row.string(0), type = type, title = row.string(3), reference = row.string(4),
                     sourceSha256 = row.string(5), sourcePage = row.int(6), updatedAt = row.long(7),
                     workedAt = row.long(8), solutionUnlocked = row.long(9) != 0L, writtenPages = written[row.string(0)] ?: 0,
                     verdict = mark?.second, markedAt = mark?.third ?: 0L,
@@ -348,10 +343,11 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
                    COALESCE(m.worked_at, n.updated_at) AS changed_at
             FROM pages p
             LEFT JOIN problems m ON m.source = p.source AND m.item_id = p.problem_id
-            JOIN notes n ON n.source = p.source AND n.deleted_at = 0 AND n.id = COALESCE(p.note_id, (
+            LEFT JOIN items i ON i.source = p.source AND i.id = p.problem_id
+            LEFT JOIN notes n ON n.source = p.source AND n.deleted_at = 0 AND n.id = COALESCE(p.note_id, (
                 SELECT l.note_id FROM note_items l WHERE l.source = p.source AND l.item_id = p.problem_id AND l.deleted_at = 0
                 ORDER BY l.note_id = ? DESC, l.updated_at LIMIT 1))
-            JOIN notebooks b ON b.source = n.source AND b.id = n.notebook_id AND b.deleted_at = 0
+            JOIN notebooks b ON b.source = p.source AND b.id = COALESCE(n.notebook_id, i.notebook_id) AND b.deleted_at = 0
             WHERE p.source = ? AND p.deleted_at = 0 AND (m.item_id IS NULL OR (m.deleted_at = 0 AND m.worked_at > 0))
             ORDER BY changed_at DESC, p.page_index = COALESCE(m.active_page, n.active_page) DESC, p.page_index DESC
             LIMIT ?
@@ -359,8 +355,10 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
             activeNote.orEmpty(), source, limit,
         ) {
             RecentPage(
-                notebookId = it.string(0), notebookName = it.string(1), noteId = it.string(2), noteName = it.string(3),
-                noteType = NoteType.fromDb(it.string(4)),
+                notebookId = it.string(0), notebookName = it.string(1),
+                noteId = if (it.isNull(2)) null else it.string(2),
+                noteName = if (it.isNull(3)) null else it.string(3),
+                noteType = if (it.isNull(4)) null else NoteType.fromDb(it.string(4)),
                 problemId = if (it.isNull(5)) null else it.string(5),
                 problemTitle = if (it.isNull(6)) null else it.string(6),
                 pageId = it.string(7), pageNumber = it.int(8) + 1, strokeCount = it.int(9), imageCount = it.int(10),

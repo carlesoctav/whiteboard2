@@ -227,13 +227,21 @@ data class Notebook(
     val externalNotebookId: String = "",
     @SerialName("external_synced_at")
     val externalSyncedAt: Long = 0L,
+    /** Every problem and explanation of this notebook once, the oldest first, whether a note has it or not. */
+    val items: List<ItemMeta> = emptyList(),
 ) {
     val activeSource: Source?
         get() = sources.firstOrNull { it.sha256 == activeSourceSha256 } ?: sources.firstOrNull()
 
-    /** Every problem of this notebook, note by note. */
     val problems: List<ItemMeta>
-        get() = notes.flatMap { note -> note.items.filter { it.type == ItemType.PROBLEM } }
+        get() = items.filter { it.type == ItemType.PROBLEM }
+
+    /** The notes that have an item. */
+    fun notesWith(itemId: String): List<NoteMeta> = notes.filter { note -> note.items.any { it.id == itemId } }
+
+    /** The note to go back to from a problem: the open one if it has the problem, then another that has it, then any. */
+    fun noteFor(problemId: String, openNoteId: String): NoteMeta? = notesWith(problemId).ifEmpty { notes }
+        .let { fits -> fits.firstOrNull { it.id == openNoteId } ?: fits.firstOrNull() }
 }
 
 @Serializable

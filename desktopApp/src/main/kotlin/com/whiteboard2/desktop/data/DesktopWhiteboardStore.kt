@@ -154,6 +154,7 @@ class WorkspaceDb(
             SourceOpType.ATTACH_SOURCE -> exists("notebooks", "id", op.notebookId)
             SourceOpType.CHANGE -> when (val change = op.change) {
                 is WbOpPayload.UpsertNote -> exists("notebooks", "id", change.notebookId)
+                is WbOpPayload.PutItem -> exists("notebooks", "id", change.item.notebookId.ifEmpty { op.notebookId }) || exists("items", "id", change.item.id)
                 is WbOpPayload.PutNoteItem -> exists("notes", "id", change.noteId) && exists("items", "id", change.itemId)
                 is WbOpPayload.UpsertItemV2 -> exists("notes", "id", change.item.noteId)
                 is WbOpPayload.DeleteItem -> exists("items", "id", change.id)
@@ -205,7 +206,7 @@ class WorkspaceDb(
                 conn.createStatement().use { it.execute("PRAGMA query_only=ON") }
                 checkNotNewer(JdbcSqlDb(conn))
             }
-            if (!isVersion1(conn)) return conn
+            if (WhiteboardSchema.olderVersion(JdbcSqlDb(conn)) == null) return conn
             conn.close()
             val copy = DriverManager.getConnection("jdbc:sqlite::memory:")
             return copy.closeOnError {
@@ -216,16 +217,13 @@ class WorkspaceDb(
         }
 
         /** Keeps a copy of a database as it was before the app converts it. */
-        internal fun backUpVersion1(file: Path) {
-            val copy = Path.of("$file.v1")
-            if (!Files.exists(file) || Files.exists(copy)) return
+        internal fun backUpOlder(file: Path) {
+            if (!Files.exists(file)) return
             DriverManager.getConnection("jdbc:sqlite:$file").use { conn ->
-                if (isVersion1(conn)) JdbcSqlDb(conn).exec("VACUUM INTO ?", copy.toString())
+                val copy = Path.of("$file.v${WhiteboardSchema.olderVersion(JdbcSqlDb(conn)) ?: return}")
+                if (!Files.exists(copy)) JdbcSqlDb(conn).exec("VACUUM INTO ?", copy.toString())
             }
         }
-
-        private fun isVersion1(conn: Connection): Boolean =
-            JdbcSqlDb(conn).query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sections'") { true }.isNotEmpty()
 
         private fun checkNotNewer(db: JdbcSqlDb) {
             if (db.query("PRAGMA user_version") { it.int(0) }.single() > WhiteboardSchema.DB_VERSION) {
@@ -278,7 +276,7 @@ class DesktopWhiteboardStore(
     init {
         Files.createDirectories(devicesDir)
         val localFile = root.resolve("local.db")
-        WorkspaceDb.backUpVersion1(localFile)
+        WorkspaceDb.backUpOlder(localFile)
         local = WorkspaceDb(localFile).also { it.seedIfEmpty() }
         local.meta(META_LAST_DEVICE_ID)?.let { id ->
             val file = deviceFile(root, id)

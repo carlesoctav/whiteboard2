@@ -49,10 +49,13 @@ class NotebookPageTest {
     private val events = mutableListOf<String>()
 
     private fun problem(id: String, title: String, reference: String = "", pages: Int = 0, verdict: Verdict? = null) =
-        ItemMeta(id, "n", ItemType.PROBLEM, title, reference, writtenPages = pages, verdict = verdict)
+        ItemMeta(id, ItemType.PROBLEM, title, reference, writtenPages = pages, verdict = verdict)
 
-    private fun notebook(notes: List<NoteMeta>) =
-        Notebook("a", "Analysis", notes = notes, sources = listOf(Source("sha", "Abbott.pdf", pageCount = 300)))
+    private fun notebook(notes: List<NoteMeta>, loose: List<ItemMeta> = emptyList()) =
+        Notebook(
+            "a", "Analysis", notes = notes, sources = listOf(Source("sha", "Abbott.pdf", pageCount = 300)),
+            items = notes.flatMap { it.items }.distinctBy { it.id } + loose,
+        )
 
     private fun note(id: String, name: String, type: NoteType = NoteType.NOTE, items: List<ItemMeta> = emptyList()) =
         NoteMeta(id, "a", name, type, items = items)
@@ -87,7 +90,7 @@ class NotebookPageTest {
     )
 
     @Test
-    fun problemsAreListedByNoteWithTheirReferenceAndStatus() = runComposeUiTest {
+    fun problemsAreListedWithTheirReferenceNoteAndStatus() = runComposeUiTest {
         show(
             notebook(
                 listOf(
@@ -96,7 +99,7 @@ class NotebookPageTest {
                         items = listOf(
                             problem("p1", "A bounded set", "Abbott, Exercise 1.3.4"),
                             problem("p2", "A sequence", pages = 2),
-                            ItemMeta("e", "n", ItemType.EXPLANATION, "About suprema"),
+                            ItemMeta("e", ItemType.EXPLANATION, "About suprema"),
                         ),
                     ),
                     note(
@@ -109,7 +112,7 @@ class NotebookPageTest {
         )
         onNodeWithText("Quiz").assertExists()
         onNodeWithText("1 of 4 solved").assertExists()
-        onNode(hasText("A bounded set") and hasText("Abbott, Exercise 1.3.4") and hasText("Not started")).performClick()
+        onNode(hasText("A bounded set") and hasText("Abbott, Exercise 1.3.4 · Limits") and hasText("Not started")).performClick()
         onNode(hasText("A sequence") and hasText("Open now · Started")).assertIsSelected()
         val page = onNode(hasScrollToNodeAction() and !hasAnyDescendant(hasText("Analysis")), useUnmergedTree = true)
         page.performScrollToNode(hasText("Density"))
@@ -118,6 +121,21 @@ class NotebookPageTest {
         onNode(hasText("Cuts") and hasText("Solved")).performClick()
         onAllNodesWithText("About suprema").assertCountEquals(0)
         assertEquals(listOf("problem a/p1", "problem a/p4"), events)
+    }
+
+    @Test
+    fun aProblemOfTwoNotesOrOfNoneIsListedOnce() = runComposeUiTest {
+        val shared = problem("p", "Density")
+        show(
+            notebook(
+                listOf(note("n", "Limits", items = listOf(shared)), note("q", "First quiz", NoteType.QUIZ, listOf(shared))),
+                loose = listOf(problem("free", "Cuts")),
+            ),
+        )
+        onNodeWithText("0 of 2 solved").assertExists()
+        onNode(hasText("Density") and hasText("Limits · First quiz")).assertExists()
+        onNode(hasText("Cuts") and hasText("Not started")).performClick()
+        assertEquals(listOf("problem a/free"), events)
     }
 
     @Test
@@ -206,7 +224,7 @@ class NotebookPageTest {
                         items = listOf(
                             problem("p1", "Uniform continuity on compact intervals", "Abbott, Exercise 4.4.3"),
                             problem("p2", "Cauchy sequences and completeness", "Abbott, Exercise 2.6.2", pages = 2),
-                            ItemMeta("e", "n", ItemType.EXPLANATION, "Epsilon-delta refresher"),
+                            ItemMeta("e", ItemType.EXPLANATION, "Epsilon-delta refresher"),
                         ),
                     ),
                     NoteMeta(
@@ -223,7 +241,7 @@ class NotebookPageTest {
                     Source("sha1", "Abbott-Understanding-Analysis.pdf", pageCount = 312, lastPage = 84),
                     Source("sha2", "Lecture-04-Topology.pdf", pageCount = 28, lastPage = 11, origin = "notebooklm"),
                 ),
-            ),
+            ).let { nb -> nb.copy(items = nb.notes.flatMap { it.items } + problem("p5", "The Cantor set", "Abbott, Section 3.1")) },
             Notebook(
                 id = "b",
                 name = "Linear Algebra",

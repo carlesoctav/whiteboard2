@@ -18,7 +18,8 @@ enum class ItemType(val dbValue: String, val label: String) {
 }
 
 /**
- * Something the AI made: a problem or an explanation. It can be in several notes, see [com.whiteboard2.db.WbReader.itemsOf].
+ * Something the AI made: a problem or an explanation. It is in one notebook, and can be in several of its notes or in
+ * none, see [com.whiteboard2.db.WbReader.itemsOf].
  * The AI writes its texts in Typst, and the server turns each into HTML once, see [com.whiteboard2.typst.TypstPage].
  */
 @Serializable
@@ -52,6 +53,9 @@ data class Item(
     val solutionUnlockedAt: Long = 0L,
     /** Only for a problem, newest first. */
     val marks: List<Mark> = emptyList(),
+    /** Stays as it is after the item was made. Blank in what an older version sent. */
+    @SerialName("notebook_id")
+    val notebookId: String = "",
 )
 
 @Serializable
@@ -85,13 +89,10 @@ data class Mark(
     val createdAt: Long,
 )
 
-/** An [Item] of a note without its texts, for lists. What is about a problem is the same in every note that has it. */
+/** An [Item] without its texts, for lists. */
 @Serializable
 data class ItemMeta(
     val id: String,
-    /** The note whose list this is in. */
-    @SerialName("note_id")
-    val noteId: String,
     val type: ItemType,
     val title: String,
     val reference: String = "",

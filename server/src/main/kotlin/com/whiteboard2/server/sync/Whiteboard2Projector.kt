@@ -77,7 +77,7 @@ class Whiteboard2Projector(
 
     override fun readItems(vaultId: String, noteId: String): List<Item> = readStore.readItems(vaultId, noteId)
 
-    override fun readItemsWithoutNote(vaultId: String): List<Item> = readStore.readItemsWithoutNote(vaultId)
+    override fun readItem(vaultId: String, itemId: String): Item? = readStore.readItem(vaultId, itemId)
 
     override fun <T> read(vaultId: String, block: (WbReader) -> T): T =
         openReadOnlyConnection(vaultId).use { conn -> JdbcSqlDb(conn).transaction { block(WbReader(it)) } }

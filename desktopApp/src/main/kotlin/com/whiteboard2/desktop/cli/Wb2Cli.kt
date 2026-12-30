@@ -8,6 +8,7 @@ import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.ink.buildWbInkStroke
 import com.whiteboard2.ink.resolveWbBrushColorArgb
+import com.whiteboard2.model.ItemMeta
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
@@ -59,7 +60,7 @@ Usage:
   wb skill [--install]
 
   wb help [command]                       list the commands of the server, or show one
-  wb <group> <verb> [text] [--name value] run one, such as: wb problem add "Quiz 1" --title "Limits" --body @limit.typ --solution -
+  wb <group> <verb> [text] [--name value] run one, such as: wb problem add "Analysis" --title "Limits" --body @limit.typ --solution -
 
 A value '@file' is read from the file and '-' from stdin. A text that starts with '@' is written '@@...'.
 Pictures are saved to '--out <folder>', or to a new temporary folder. Their paths are printed.
@@ -148,12 +149,16 @@ private fun printManifest(db: WorkspaceDb) {
             val type = if (note.type == NoteType.NOTE) "" else "${note.type.dbValue}, "
             val active = if (isActive) db.document(note.id)?.let { ", active: *${it.activePage + 1}" }.orEmpty() else ""
             println("    ${if (isActive) "*" else " "} ${note.name} [${note.id}] ($type${plural(note.pageCount, "page")}$active)")
-            for (problem in note.items.filter { it.type == ItemType.PROBLEM }) {
-                println("        problem: ${problem.title} [${problem.id}] (${problem.status.label.lowercase()})")
-            }
+            for (problem in note.items.filter { it.type == ItemType.PROBLEM }) printProblem(problem)
         }
+        val withoutNote = nb.problems.filter { nb.notesWith(it.id).isEmpty() }
+        if (withoutNote.isNotEmpty()) println("      Problems in no note")
+        withoutNote.forEach(::printProblem)
     }
 }
+
+private fun printProblem(problem: ItemMeta) =
+    println("        problem: ${problem.title} [${problem.id}] (${problem.status.label.lowercase()})")
 
 private fun plural(count: Int, noun: String) = if (count == 1) "1 $noun" else "$count ${noun}s"
 
@@ -198,7 +203,7 @@ private fun runContext(args: List<String>) {
         } else {
             for (p in pages) {
                 val mark = if (p.isActive) "*" else " "
-                val target = p.problemId?.let { "--problem ${quoteArg(it)}" } ?: "--note ${quoteArg(p.noteId)}"
+                val target = p.problemId?.let { "--problem ${quoteArg(it)}" } ?: "--note ${quoteArg(p.noteId!!)}"
                 val place = listOfNotNull(p.notebookName, p.noteName, p.problemTitle).joinToString(" / ")
                 println(
                     "  $mark $place p${p.pageNumber} (${plural(p.strokeCount, "stroke")})" +
@@ -550,7 +555,7 @@ internal fun findDocument(manifest: NotebookManifest, notebookOpt: String?, note
         pick(near.ifEmpty { notes }, wanted, "note", { it.id }, { it.name })
     }
     if (problemOpt != null) {
-        val problems = (note?.let(::listOf) ?: notes).flatMap { it.items }.filter { it.type == ItemType.PROBLEM }
+        val problems = note?.items?.filter { it.type == ItemType.PROBLEM } ?: notebooks.flatMap { it.problems }
         return pick(problems, problemOpt, "problem", { it.id }, { it.title }).id
     }
     return (note ?: notes.firstOrNull { it.id == manifest.activeNoteId } ?: notes.firstOrNull())?.id
