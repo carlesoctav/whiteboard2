@@ -12,17 +12,20 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
-import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.unit.Dp
@@ -44,6 +47,7 @@ import java.io.File
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class NotebookPageTest {
     private val events = mutableListOf<String>()
@@ -67,6 +71,14 @@ class NotebookPageTest {
         width: Dp = 1000.dp,
     ) = setContent {
         WhiteboardTheme { Box(Modifier.size(width, 700.dp)) { Library(notebook, openProblem, readOnly) } }
+    }
+
+    private val ComposeUiTest.page
+        get() = onAllNodes(hasScrollToNodeAction(), useUnmergedTree = true).onLast()
+
+    private fun ComposeUiTest.toggleProblems() {
+        page.performScrollToNode(hasText("Problems"))
+        onNodeWithText("Problems").performClick()
     }
 
     @Composable
@@ -110,11 +122,10 @@ class NotebookPageTest {
             ),
             openProblem = "p2",
         )
-        onNodeWithText("Quiz").assertExists()
-        onNodeWithText("1 of 4 solved").assertExists()
+        toggleProblems()
+        onNodeWithText("1 of 4 solved", substring = true).assertExists()
         onNode(hasText("A bounded set") and hasText("Abbott, Exercise 1.3.4 · Limits") and hasText("Not started")).performClick()
         onNode(hasText("A sequence") and hasText("Open now · Started")).assertIsSelected()
-        val page = onNode(hasScrollToNodeAction() and !hasAnyDescendant(hasText("Analysis")), useUnmergedTree = true)
         page.performScrollToNode(hasText("Density"))
         onNode(hasText("Density") and hasText("Try again")).assertIsDisplayed()
         page.performScrollToNode(hasText("Cuts"))
@@ -132,7 +143,8 @@ class NotebookPageTest {
                 loose = listOf(problem("free", "Cuts")),
             ),
         )
-        onNodeWithText("0 of 2 solved").assertExists()
+        toggleProblems()
+        onNodeWithText("0 of 2 solved", substring = true).assertExists()
         onNode(hasText("Density") and hasText("Limits · First quiz")).assertExists()
         onNode(hasText("Cuts") and hasText("Not started")).performClick()
         assertEquals(listOf("problem a/free"), events)
@@ -145,12 +157,55 @@ class NotebookPageTest {
     }
 
     @Test
-    fun theSourcesAreOneTapAwayBehindAHundredProblems() = runComposeUiTest {
+    fun theProblemsAreClosedBelowTheSourcesUntilTapped() = runComposeUiTest {
         show(notebook(listOf(note("n", "Limits", items = List(100) { problem("p$it", "Problem $it") }))))
-        onNodeWithText("Abbott").assertDoesNotExist()
-        onNodeWithText("Go to sources").performClick()
-        onNodeWithText("Abbott").assertIsDisplayed().performClick()
-        assertEquals(listOf("source sha"), events)
+        val source = onNodeWithText("Abbott").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(source.bottom <= onNodeWithText("Problems").getBoundsInRoot().top)
+        onNodeWithText("Problem 0").assertDoesNotExist()
+        toggleProblems()
+        onNodeWithText("Problem 0").assertIsDisplayed()
+        toggleProblems()
+        onNodeWithText("Problem 0").assertDoesNotExist()
+    }
+
+    @Test
+    fun problemsAreFoundByTextAndStatus() = runComposeUiTest {
+        show(
+            notebook(
+                listOf(
+                    note("n", "Limits", items = listOf(problem("p1", "A bounded set", "Exercise 1.3.4"), problem("p2", "A closed set", pages = 1))),
+                    note("q", "First quiz", NoteType.QUIZ, listOf(problem("p3", "Density"))),
+                ),
+            ),
+        )
+        toggleProblems()
+        fun assertFound(vararg titles: String) {
+            for (title in listOf("A bounded set", "A closed set", "Density")) {
+                onAllNodesWithText(title).assertCountEquals(if (title in titles) 1 else 0)
+            }
+        }
+        val search = onNode(hasSetTextAction())
+        search.performTextInput("SET limits")
+        assertFound("A bounded set", "A closed set")
+        // The first node is the filter, the others are rows.
+        onAllNodesWithText("Started").onFirst().performClick()
+        assertFound("A closed set")
+        search.performTextReplacement("quiz")
+        assertFound()
+        onNodeWithText("No problem matches.").assertIsDisplayed()
+        onNodeWithText("All").performClick()
+        assertFound("Density")
+        onNodeWithContentDescription("Clear the search").performClick()
+        assertFound("A bounded set", "A closed set", "Density")
+    }
+
+    @Test
+    fun eachTypeOfNoteHasItsOwnSection() = runComposeUiTest {
+        show(notebook(listOf(note("q", "First test", NoteType.QUIZ), note("n", "Limits"), note("r", "Midterm", NoteType.REVIEW))))
+        for (title in listOf("Notes", "Quizzes", "Reviews")) onNodeWithText(title).assertIsDisplayed()
+        val tops = listOf("Limits", "First test", "Midterm").map { onNodeWithText(it).getBoundsInRoot().top }
+        assertEquals(tops.distinct().sorted(), tops)
+        onNodeWithText("Missing Semester").assertDoesNotExist()
     }
 
     @Test
@@ -171,6 +226,7 @@ class NotebookPageTest {
     fun notesAndProblemsLeadToTheirDeletedPages() = runComposeUiTest {
         show(notebook(listOf(note("n", "Limits", items = listOf(problem("p1", "A bounded set"))))))
         for (name in listOf("Limits", "A bounded set")) {
+            if (name == "A bounded set") toggleProblems()
             onNodeWithContentDescription("Options for $name").performClick()
             onNodeWithText("Deleted pages").performClick()
         }
@@ -182,6 +238,7 @@ class NotebookPageTest {
         show(notebook(listOf(note("n", "Limits", items = listOf(problem("p1", "A bounded set"))))), readOnly = true, width = 400.dp)
         onNodeWithText("Analysis").performClick()
         onNodeWithText("New note").assertDoesNotExist()
+        toggleProblems()
         for (name in listOf("Analysis", "Limits", "A bounded set")) {
             onNodeWithContentDescription("Options for $name").assertDoesNotExist()
         }
@@ -315,6 +372,8 @@ class NotebookPageTest {
             afterRender = {
                 onNodeWithText("Real Analysis").performClick()
                 waitForIdle()
+                onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Problems"))
+                onNodeWithText("Problems").performClick()
                 onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Nested compact sets intersection"))
             },
         ) { RichLibrary(showSourceSwitcher = false) }
@@ -377,7 +436,16 @@ class NotebookPageTest {
                 ),
             ),
         )
-        snap("many-problems-dark.png", 1280, 800, darkTheme = true) {
+        snap(
+            "many-problems-dark.png",
+            1280,
+            800,
+            darkTheme = true,
+            afterRender = {
+                page.performScrollToNode(hasText("Problems"))
+                onNodeWithText("Problems").performClick()
+            },
+        ) {
             RichLibrary(notebooks = listOf(manyNotebook), openProblem = "mp2")
         }
 

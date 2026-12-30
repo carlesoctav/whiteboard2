@@ -75,6 +75,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -139,6 +140,12 @@ private const val LOSSLESS_EFFORT = 40
 private const val KEY_POSITION_PREFIX = "pdf_position_"
 private const val SAVE_DELAY_MS = 400L
 private const val ZOOM_PILL_MS = 3_000L
+
+/** How far to swipe down to leave the reader. */
+private const val PULL_CLOSE_DP = 120f
+
+/** A shorter pull shows no message, so a tap that slips doesn't flash one. */
+private const val PULL_MESSAGE_DP = 24f
 
 private const val TOC_OVERSCROLL_CLOSE_DP = 90f
 private const val TOC_OVERSCROLL_MAX_VISUAL_DP = 110f
@@ -251,6 +258,8 @@ fun PdfReaderOverlay(
     onRemovePdf: (pdfSha256: String) -> Unit,
     onPageOpened: (pdfSha256: String, pageIndex: Int) -> Unit,
     onPasteImage: (InkImage) -> Unit,
+    /** Where [onClose] leads, such as "your page". */
+    closesTo: String,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -328,6 +337,7 @@ fun PdfReaderOverlay(
             },
             onPageOpened = { pageIndex -> onPageOpened(activePdf.sha256, pageIndex) },
             onPasteImage = onPasteImage,
+            closesTo = closesTo,
             onClose = onClose,
         )
     }
@@ -368,6 +378,7 @@ private fun PdfDocumentReader(
     onRemovePdf: (String) -> Unit,
     onPageOpened: (Int) -> Unit,
     onPasteImage: (InkImage) -> Unit,
+    closesTo: String,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -401,6 +412,11 @@ private fun PdfDocumentReader(
     var locked by remember { mutableStateOf(false) }
     var restored by remember { mutableStateOf(false) }
     var showZoomPill by remember { mutableStateOf(false) }
+
+    val density = LocalDensity.current.density
+    var pullDp by remember { mutableFloatStateOf(0f) }
+    // The PDF view keeps the callbacks it was made with.
+    val currentOnClose by rememberUpdatedState(onClose)
 
     var showChrome by remember { mutableStateOf(true) }
     var cropMode by remember { mutableStateOf(false) }
@@ -451,7 +467,8 @@ private fun PdfDocumentReader(
                             page = newPage
                             zoom = newZoom
                         },
-                        onSwipeDown = onClose,
+                        onPull = { pullDp = it / density },
+                        onPullReleased = { if (it / density >= PULL_CLOSE_DP) currentOnClose() },
                     ).apply {
                         setLinkClickListener(
                             object : PdfView.LinkClickListener {
@@ -576,6 +593,14 @@ private fun PdfDocumentReader(
             )
         }
 
+        MessageBar(
+            message = pullMessage(pullDp, closesTo),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = if (showChrome) 104.dp else 16.dp),
+        )
+
         AnimatedVisibility(
             visible = showStackPopover && !cropMode && !showToc,
             enter = fadeIn(),
@@ -611,6 +636,14 @@ private fun PdfDocumentReader(
             )
         }
     }
+}
+
+/** [pullDp] is positive for a finger that moves down, which leaves the reader. Up leads nowhere. */
+internal fun pullMessage(pullDp: Float, closesTo: String): String? = when {
+    pullDp >= PULL_CLOSE_DP -> "Release to go back to $closesTo"
+    pullDp >= PULL_MESSAGE_DP -> "Swipe down to go back to $closesTo"
+    pullDp <= -PULL_MESSAGE_DP -> "Swipe left or right to turn the page"
+    else -> null
 }
 
 private fun flattenVisibleToc(

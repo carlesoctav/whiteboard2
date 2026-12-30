@@ -72,6 +72,7 @@ import com.whiteboard2.app.ui.items.ItemsLayer
 import com.whiteboard2.app.ui.items.prepareItems
 import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
 import com.whiteboard2.app.ui.pdf.importPdfFromUri
+import com.whiteboard2.model.ItemType
 import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
@@ -1127,6 +1128,13 @@ fun AndroidWhiteboardScreen(
                             )
                         }
                         layers = layers.toCanvas()
+                    },
+                    closesTo = layers.down().let { below ->
+                        when (uiState.items.firstOrNull { it.id == below.itemId }?.type.takeIf { below.top == Layer.ITEMS }) {
+                            ItemType.PROBLEM -> "the problem"
+                            ItemType.EXPLANATION -> "the explanation"
+                            null -> "your page"
+                        }
                     },
                     onClose = { layers = layers.down() },
                 )

@@ -38,8 +38,10 @@ internal class LockablePdfView(
     context: Context,
     private val onTap: () -> Unit,
     private val onMoved: (page: Int, zoom: Float) -> Unit,
-    /** A long swipe down that began with the page at its top, where there is nothing to scroll. */
-    private val onSwipeDown: () -> Unit,
+    /** The finger pulls the page past its top (positive) or its end (negative). 0 when it lets go. */
+    private val onPull: (px: Float) -> Unit,
+    /** The finger was lifted after pulling this far. */
+    private val onPullReleased: (px: Float) -> Unit,
 ) : PdfView(context) {
 
     private val density = resources.displayMetrics.density
@@ -218,12 +220,13 @@ internal class LockablePdfView(
     private var pendingPage: Int? = null
     private var velocityTracker: VelocityTracker? = null
 
-    private enum class Drag { UNDECIDED, SCROLL, TURN_PAGE, CLOSE, IGNORE }
+    private enum class Drag { UNDECIDED, SCROLL, TURN_PAGE, PULL_DOWN, PULL_UP, IGNORE }
 
     private var drag = Drag.UNDECIDED
     private var downX = 0f
     private var downY = 0f
     private var downAtTop = false
+    private var downAtEnd = false
     private var lastTapTime = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
@@ -248,14 +251,19 @@ internal class LockablePdfView(
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
                 downX = event.x
                 downY = event.y
-                downAtTop = shownPageSpan()?.let { fitsOnScreen() || scrollY <= it.start + 1f } ?: false
+                val span = shownPageSpan()
+                downAtTop = span != null && (fitsOnScreen() || scrollY <= span.start + 1f)
+                downAtEnd = span != null && (fitsOnScreen() || scrollY + height >= span.endInclusive - 1f)
                 val isDoubleTap = event.eventTime - lastTapTime < ViewConfiguration.getDoubleTapTimeout() &&
                     hypot(downX - lastTapX, downY - lastTapY) < doubleTapSlop
                 drag = if (locked && isDoubleTap) Drag.IGNORE else Drag.UNDECIDED
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (drag == Drag.TURN_PAGE) slideTo(0f)
-                if (drag == Drag.CLOSE) drag = Drag.IGNORE
+                if (isPulling) {
+                    onPull(0f)
+                    drag = Drag.IGNORE
+                }
                 if (locked && drag != Drag.IGNORE) {
                     cancelViewerGesture(event)
                     drag = Drag.IGNORE
@@ -274,12 +282,16 @@ internal class LockablePdfView(
                         drag = Drag.TURN_PAGE
                     } else if (downAtTop && dy > 2 * abs(dx)) {
                         cancelViewerGesture(event)
-                        drag = Drag.CLOSE
+                        drag = Drag.PULL_DOWN
+                    } else if (downAtEnd && -dy > 2 * abs(dx)) {
+                        cancelViewerGesture(event)
+                        drag = Drag.PULL_UP
                     } else if (!fitsOnScreen()) {
                         drag = Drag.SCROLL
                     }
                 }
                 if (drag == Drag.TURN_PAGE) slideX = PageTurn.offset(dx, hasPage(pageAfterSwipe(dx)))
+                if (isPulling) onPull(pull(dy))
             }
             MotionEvent.ACTION_UP -> {
                 touching = false
@@ -293,8 +305,9 @@ internal class LockablePdfView(
                     return true
                 }
                 stopTrackingVelocity()
-                if (drag == Drag.CLOSE) {
-                    if (event.y - downY > SWIPE_DOWN_DP * density) onSwipeDown()
+                if (isPulling) {
+                    onPull(0f)
+                    onPullReleased(pull(event.y - downY))
                     return true
                 }
                 if (drag == Drag.UNDECIDED) {
@@ -313,12 +326,18 @@ internal class LockablePdfView(
                 touching = false
                 stopTrackingVelocity()
                 if (drag == Drag.TURN_PAGE) slideTo(0f)
+                if (isPulling) onPull(0f)
             }
         }
 
-        if (drag == Drag.TURN_PAGE || drag == Drag.CLOSE || drag == Drag.IGNORE) return true
+        if (drag == Drag.TURN_PAGE || isPulling || drag == Drag.IGNORE) return true
         return super.onTouchEvent(event)
     }
+
+    private val isPulling get() = drag == Drag.PULL_DOWN || drag == Drag.PULL_UP
+
+    /** A finger that goes back past where it began pulls nothing. */
+    private fun pull(dy: Float) = if (drag == Drag.PULL_DOWN) dy.coerceAtLeast(0f) else dy.coerceAtMost(0f)
 
     private fun cancelViewerGesture(event: MotionEvent) {
         val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
@@ -384,6 +403,5 @@ internal class LockablePdfView(
 
     private companion object {
         const val MAX_RELATIVE_ZOOM = 6f
-        const val SWIPE_DOWN_DP = 120f
     }
 }

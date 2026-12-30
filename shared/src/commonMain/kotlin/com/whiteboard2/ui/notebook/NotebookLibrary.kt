@@ -67,13 +67,11 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,13 +95,11 @@ import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookSource
-import com.whiteboard2.model.ProblemStatus
 import com.whiteboard2.model.Source
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.common.InWindowDialog
 import com.whiteboard2.ui.common.PlatformBackHandler
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
-import kotlinx.coroutines.launch
 
 private val TwoPaneMinWidth = 720.dp
 private val NotebookPaneWidth = 320.dp
@@ -506,27 +502,16 @@ private fun NotebookCover(notebook: Notebook, size: Dp) {
 }
 
 @Composable
-private fun OpenLabel() = SmallLabel(
-    text = "Open",
-    color = MaterialTheme.colorScheme.primaryContainer,
-    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-)
-
-@Composable
-private fun TagLabel(text: String) = SmallLabel(
-    text = text,
-    color = MaterialTheme.colorScheme.secondaryContainer,
-    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-)
-
-@Composable
-private fun SmallLabel(text: String, color: Color, contentColor: Color) {
-    Surface(color = color, contentColor = contentColor, shape = CircleShape) {
+private fun OpenLabel() {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        shape = CircleShape,
+    ) {
         Text(
-            text = text,
+            text = "Open",
             style = MaterialTheme.typography.labelSmall,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
@@ -552,10 +537,9 @@ private fun NotebookDetail(
     shape: Shape = MaterialTheme.shapes.extraLarge,
     modifier: Modifier = Modifier,
 ) {
-    val problems = notebook.problems
     val showSources = notebook.sources.isNotEmpty() || onAddSource != null
     val gridState = key(notebook.id) { rememberLazyGridState() }
-    val scope = rememberCoroutineScope()
+    val problemList = remember(notebook.id) { ProblemListState() }
 
     fun deletedPagesAction(docId: String, title: String): MenuAction? = onShowDeletedPages?.let { show ->
         MenuAction("Deleted pages", Icons.Rounded.RestoreFromTrash) { show(docId, title) }
@@ -567,42 +551,47 @@ private fun NotebookDetail(
         shape = shape,
         modifier = modifier,
     ) {
-        Column(Modifier.padding(top = 20.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                NotebookCover(notebook, size = 56.dp)
-                Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                    Text(
-                        text = notebook.name,
-                        style = MaterialTheme.typography.headlineSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    SupportingText(
-                        text = notebook.workDir.ifBlank { notebookSummary(notebook) },
-                        maxLines = 1,
-                    )
+        LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Adaptive(minSize = 200.dp),
+            contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(CardGap),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            // It scrolls away, as a keyboard leaves little room for the problems that a search finds.
+            item(key = "title", span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    NotebookCover(notebook, size = 56.dp)
+                    Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                        Text(
+                            text = notebook.name,
+                            style = MaterialTheme.typography.headlineSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        SupportingText(
+                            text = notebook.workDir.ifBlank { notebookSummary(notebook) },
+                            maxLines = 1,
+                        )
+                    }
+                    if (isNotebookLm(notebook)) NotebookLmChip()
+                    OverflowMenu("Options for ${notebook.name}", notebookActions)
                 }
-                if (isNotebookLm(notebook)) NotebookLmChip()
-                OverflowMenu("Options for ${notebook.name}", notebookActions)
             }
 
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Adaptive(minSize = 200.dp),
-                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 24.dp),
-                horizontalArrangement = Arrangement.spacedBy(CardGap),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                gridHeader("Notes")
-                items(items = notebook.notes, key = { "note-${it.id}" }) { note ->
+            for (type in NoteType.entries) {
+                val notes = notebook.notes.filter { it.type == type }
+                // Ordinary notes always have their section, as it holds the button for a new one.
+                if (notes.isEmpty() && type != NoteType.NOTE) continue
+                gridHeader(type.sectionTitle)
+                items(items = notes, key = { "note-${it.id}" }) { note ->
                     val isOpen = note.id == openNoteId
                     LibraryCard(
                         icon = Icons.Rounded.Description,
-                        tag = note.type.label.takeIf { note.type != NoteType.NOTE },
                         title = note.name,
                         subtitle = noteSummary(note, isOpen),
                         highlighted = isOpen,
@@ -627,86 +616,75 @@ private fun NotebookDetail(
                         onClick = { onOpenNote(note.id) },
                     )
                 }
-                if (!readOnly) {
+                if (type == NoteType.NOTE && !readOnly) {
                     item(key = "add-note") { AddCard("New note", onClick = onNewNote) }
                 }
+            }
 
-                val solved = problems.count { it.status == ProblemStatus.SOLVED }
-                gridHeader(
-                    text = "Problems",
-                    detail = if (problems.isEmpty()) "" else "$solved of ${problems.size} solved",
-                    // The list can be long, and the sources come after it.
-                    action = if (showSources && problems.size > LONG_PROBLEM_LIST) "Go to sources" else null,
-                    onAction = { scope.launch { gridState.scrollToItem(gridState.layoutInfo.totalItemsCount - 1) } },
-                )
-                problemRows(
-                    notebook = notebook,
-                    openProblemId = openProblemId,
-                    actions = { listOfNotNull(deletedPagesAction(it.id, it.title)) },
-                    onOpen = onOpenProblem,
-                )
-
-                if (showSources) {
-                    gridHeader("Sources")
-                    items(items = notebook.sources, key = { "source-${it.sha256}" }) { source ->
-                        LibraryCard(
-                            icon = if (source.kind == "pdf") Icons.Rounded.PictureAsPdf else Icons.Rounded.Description,
-                            title = source.name.removeSuffix(".pdf"),
-                            subtitle = sourceSummary(source),
-                            menuLabel = "Options for ${source.name}",
-                            actions = if (onRemoveSource == null) {
-                                emptyList()
-                            } else {
-                                listOf(
-                                    MenuAction("Remove source", Icons.Rounded.DeleteOutline, destructive = true) {
-                                        onRemoveSource(source)
-                                    },
-                                )
-                            },
-                            onClick = if (onOpenSource != null && source.kind == "pdf") {
-                                { onOpenSource(source) }
-                            } else {
-                                null
-                            },
-                        )
-                    }
-                    if (onAddSource != null) {
-                        item(key = "add-source") {
-                            AddCard("Add source", onClick = onAddSource, busy = isImportingSource)
-                        }
+            if (showSources) {
+                gridHeader("Sources")
+                items(items = notebook.sources, key = { "source-${it.sha256}" }) { source ->
+                    LibraryCard(
+                        icon = if (source.kind == "pdf") Icons.Rounded.PictureAsPdf else Icons.Rounded.Description,
+                        title = source.name.removeSuffix(".pdf"),
+                        subtitle = sourceSummary(source),
+                        menuLabel = "Options for ${source.name}",
+                        actions = if (onRemoveSource == null) {
+                            emptyList()
+                        } else {
+                            listOf(
+                                MenuAction("Remove source", Icons.Rounded.DeleteOutline, destructive = true) {
+                                    onRemoveSource(source)
+                                },
+                            )
+                        },
+                        onClick = if (onOpenSource != null && source.kind == "pdf") {
+                            { onOpenSource(source) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+                if (onAddSource != null) {
+                    item(key = "add-source") {
+                        AddCard("Add source", onClick = onAddSource, busy = isImportingSource)
                     }
                 }
             }
+
+            problemSection(
+                notebook = notebook,
+                state = problemList,
+                gridState = gridState,
+                openProblemId = openProblemId,
+                actions = { listOfNotNull(deletedPagesAction(it.id, it.title)) },
+                onOpen = onOpenProblem,
+            )
         }
     }
 }
 
-private fun LazyGridScope.gridHeader(
-    text: String,
-    detail: String = "",
-    action: String? = null,
-    onAction: () -> Unit = {},
-) {
+private val NoteType.sectionTitle: String
+    get() = when (this) {
+        NoteType.NOTE -> "Notes"
+        NoteType.QUIZ -> "Quizzes"
+        NoteType.REVIEW -> "Reviews"
+        NoteType.MISSING_SEMESTER -> label
+    }
+
+private fun LazyGridScope.gridHeader(text: String) {
     item(key = "header-$text", span = { GridItemSpan(maxLineSpan) }) {
-        Row(
-            modifier = Modifier.heightIn(min = 48.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.semantics { heading() },
-            )
-            if (detail.isNotEmpty()) SupportingText(detail, maxLines = 1)
-            if (action != null) {
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onAction) { Text(action) }
-            }
-        }
+        Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) { SectionTitle(text) }
     }
 }
+
+@Composable
+internal fun SectionTitle(text: String) = Text(
+    text = text,
+    style = MaterialTheme.typography.titleMedium,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modifier = Modifier.semantics { heading() },
+)
 
 @Composable
 internal fun cardColor(highlighted: Boolean): Color = when {
@@ -735,7 +713,6 @@ private fun LibraryCard(
     actions: List<MenuAction>,
     onClick: (() -> Unit)?,
     highlighted: Boolean = false,
-    tag: String? = null,
 ) {
     Surface(
         color = cardColor(highlighted),
@@ -746,9 +723,7 @@ private fun LibraryCard(
         CardLayout(
             title = title,
             subtitle = subtitle,
-            leading = {
-                if (tag != null) TagLabel(tag) else Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
-            },
+            leading = { Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp)) },
             trailing = { OverflowMenu(menuLabel, actions) },
             modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
         )
