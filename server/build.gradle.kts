@@ -27,6 +27,7 @@ dependencies {
     implementation(libs.mcp.kotlin.sdk)
     implementation(libs.pdfbox)
     implementation(libs.imageio.webp) // Lets ImageIO read the pictures pasted on the tablet.
+    implementation("com.github.weisj:jsvg:2.2.0") // Draws the figures of a course. MIT licence, pure Java.
     implementation(libs.sqlite.jdbc)
     implementation(libs.zxing.core)
     implementation(libs.logback.classic)

@@ -40,6 +40,7 @@ class Whiteboard2Projector(
 
     private val vaultLocks = ConcurrentHashMap<String, Any>()
     private val readStore = JdbcWhiteboardReadStore(this)
+    private val migratedFiles: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     init {
         config.vaultsDir.mkdirs()
@@ -123,6 +124,7 @@ class Whiteboard2Projector(
     override fun openReadOnlyConnection(vaultId: String): Connection {
         val file = mirrorDbFile(vaultId)
             ?: throw SyncException(404, "NOT_FOUND", "No materialized mirror database for vault '$vaultId'")
+        migrateOnce(vaultId, file)
         val conn = DriverManager.getConnection("jdbc:sqlite:file:${file.absolutePath}?mode=ro")
         conn.createStatement().use { st ->
             st.execute("PRAGMA query_only=ON")
@@ -210,10 +212,13 @@ class Whiteboard2Projector(
             createdAt = now,
         )
         val payloadJson = InternetSyncJson.encodeToString(SourceOpEnvelope.serializer(), provisional)
-        val record = store.appendSourceOp(vaultId, opId, SourceOpType.ATTACH_SOURCE.name, payloadJson)
-        val envelope = provisional.copy(sourceSeq = record.sourceSeq, createdAt = record.createdAt)
-        applySourceOpToMirror(vaultId, envelope)
-        eventBus.emit(SyncEvent.SourceHead(vaultId, record.sourceSeq))
+        // One lock for both steps: a replacement must reach the mirror in the order other devices replay it.
+        val envelope = synchronized(lockFor(vaultId)) {
+            val record = store.appendSourceOp(vaultId, opId, SourceOpType.ATTACH_SOURCE.name, payloadJson)
+            provisional.copy(sourceSeq = record.sourceSeq, createdAt = record.createdAt)
+                .also { applySourceOpToMirror(vaultId, it) }
+        }
+        eventBus.emit(SyncEvent.SourceHead(vaultId, envelope.sourceSeq))
         return envelope
     }
 
@@ -312,7 +317,18 @@ class Whiteboard2Projector(
                 replayAllSourceOps(vaultId, conn)
             }
         }
+        migrateOnce(vaultId, target)
         return target
+    }
+
+    /** A mirror written by an older server lacks the newer columns. */
+    private fun migrateOnce(vaultId: String, file: File) {
+        if (file.absolutePath in migratedFiles) return
+        synchronized(lockFor(vaultId)) {
+            if (file.absolutePath in migratedFiles) return
+            withWritableConnection(file) { conn -> ensureSchema(conn) }
+            migratedFiles += file.absolutePath
+        }
     }
 
     private fun replayAllSourceOps(vaultId: String, conn: Connection) {
@@ -371,6 +387,12 @@ class Whiteboard2Projector(
             ps.executeUpdate()
         }
     }
+
+    private fun exists(conn: Connection, sql: String, vararg args: Any?): Boolean =
+        conn.prepareStatement(sql).use { ps ->
+            args.forEachIndexed { idx, arg -> ps.setObject(idx + 1, arg) }
+            ps.executeQuery().use { it.next() }
+        }
 
     private fun applySourceOp(conn: Connection, op: SourceOpEnvelope) {
         when (op.opType) {
@@ -461,6 +483,18 @@ class Whiteboard2Projector(
                     op.externalSourceId,
                     op.externalUrl,
                 )
+                val isCourse = isCourseKind(op.kind)
+                if (isCourse) {
+                    exec(
+                        conn,
+                        REPLACE_COURSE_SOURCE_SQL,
+                        op.createdAt.coerceAtLeast(1L),
+                        LOCAL,
+                        op.notebookId,
+                        op.externalSourceId,
+                        op.sha256,
+                    )
+                }
                 exec(
                     conn,
                     """
@@ -469,7 +503,7 @@ class Whiteboard2Projector(
                         updated_at = ?
                     WHERE source = ? AND id = ?
                     """.trimIndent(),
-                    op.sha256,
+                    if (isCourse) "" else op.sha256,
                     op.createdAt,
                     LOCAL,
                     op.notebookId,
@@ -512,6 +546,7 @@ class Whiteboard2Projector(
                     op.externalNotebookId,
                     op.externalSyncedAt,
                 )
+                exec(conn, CLEAR_COURSE_ACTIVE_SOURCE_SQL, LOCAL, op.id)
             }
 
             is WbOpPayload.DeleteNotebook -> {
@@ -524,8 +559,9 @@ class Whiteboard2Projector(
                     conn,
                     """
                     INSERT INTO sections(
-                        source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at,
+                        tag, course_ref, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                     ON CONFLICT(source, id) DO UPDATE SET
                         notebook_id = excluded.notebook_id,
                         name = excluded.name,
@@ -533,6 +569,8 @@ class Whiteboard2Projector(
                         portrait_sheet_height = excluded.portrait_sheet_height,
                         sort_order = excluded.sort_order,
                         updated_at = excluded.updated_at,
+                        tag = excluded.tag,
+                        course_ref = excluded.course_ref,
                         deleted_at = 0
                     """.trimIndent(),
                     LOCAL,
@@ -543,6 +581,8 @@ class Whiteboard2Projector(
                     op.portraitSheetHeight,
                     op.sortOrder,
                     op.updatedAt,
+                    op.tag,
+                    op.courseRef,
                 )
             }
 
@@ -556,11 +596,13 @@ class Whiteboard2Projector(
                 exec(
                     conn,
                     """
-                    INSERT INTO pages(source, section_id, page_index, id, background, deleted_at)
-                    VALUES (?, ?, ?, ?, ?, 0)
+                    INSERT INTO pages(source, section_id, page_index, id, background, problem_id, scratch, deleted_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0)
                     ON CONFLICT(source, section_id, page_index) DO UPDATE SET
                         id = excluded.id,
                         background = excluded.background,
+                        problem_id = excluded.problem_id,
+                        scratch = excluded.scratch,
                         deleted_at = 0
                     """.trimIndent(),
                     LOCAL,
@@ -568,6 +610,8 @@ class Whiteboard2Projector(
                     op.pageIndex,
                     op.pageId,
                     WhiteboardSchema.paperTemplateToDb(op.background),
+                    op.problemId,
+                    op.scratch,
                 )
             }
 
@@ -701,6 +745,13 @@ class Whiteboard2Projector(
 
             is WbOpPayload.UpsertSource -> {
                 val src = op.source
+                // The hub owns course sources, so a different live blob here is newer than the writer's.
+                if (isCourseKind(src.kind) && exists(
+                        conn, OTHER_COURSE_SOURCE_SQL, LOCAL, op.notebookId, src.externalSourceId, src.sha256,
+                    )
+                ) {
+                    return
+                }
                 exec(
                     conn,
                     """
@@ -743,6 +794,7 @@ class Whiteboard2Projector(
                     LOCAL,
                     op.notebookId,
                 )
+                exec(conn, CLEAR_COURSE_ACTIVE_SOURCE_SQL, LOCAL, op.notebookId)
             }
 
             is WbOpPayload.UpdateSourceProgress -> {

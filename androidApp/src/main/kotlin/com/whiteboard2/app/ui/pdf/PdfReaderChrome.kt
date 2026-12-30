@@ -216,6 +216,8 @@ internal fun PdfPageBar(
     pageCount: Int,
     onGoToPage: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    canGoBack: Boolean = pageIndex > 0,
+    canGoOn: Boolean = pageIndex < pageCount - 1,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -231,7 +233,7 @@ internal fun PdfPageBar(
             modifier = Modifier.heightIn(min = 56.dp).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = { onGoToPage(pageIndex - 1) }, enabled = pageIndex > 0) {
+            IconButton(onClick = { onGoToPage(pageIndex - 1) }, enabled = canGoBack) {
                 Icon(Icons.Rounded.ChevronLeft, contentDescription = "Previous page")
             }
             Text(
@@ -250,7 +252,7 @@ internal fun PdfPageBar(
                     modifier = Modifier.weight(1f).padding(horizontal = 16.dp),
                 )
             }
-            IconButton(onClick = { onGoToPage(pageIndex + 1) }, enabled = pageIndex < pageCount - 1) {
+            IconButton(onClick = { onGoToPage(pageIndex + 1) }, enabled = canGoOn) {
                 Icon(Icons.Rounded.ChevronRight, contentDescription = "Next page")
             }
         }

@@ -122,6 +122,11 @@ data class WbPage(
     val background: WbPaperTemplate = WbPaperTemplate.DOTS,
     val strokes: List<WbStroke> = emptyList(),
     val images: List<WbImage> = emptyList(),
+    /** The course problem this page answers: a problem id, "example:<step id>", or blank for an ordinary page. */
+    @SerialName("problem_id")
+    val problemId: String = "",
+    /** Which attempt at that problem, from 1. Pages with the same problem and scratch are one attempt. 0 when ordinary. */
+    val scratch: Int = 0,
 )
 
 @Serializable
@@ -149,7 +154,18 @@ data class SectionMeta(
     val pageCount: Int = 1,
     @SerialName("updated_at")
     val updatedAt: Long = 0L,
+    /** "chapter", "quiz" or "review" for a course note, blank for an ordinary one. See [NoteTag]. */
+    val tag: String = "",
+    /** The `external_source_id` of the course chapter this note belongs to. */
+    @SerialName("course_ref")
+    val courseRef: String = "",
 )
+
+object NoteTag {
+    const val CHAPTER = "chapter"
+    const val QUIZ = "quiz"
+    const val REVIEW = "review"
+}
 
 @Serializable
 data class Source(
@@ -190,8 +206,12 @@ data class Notebook(
     @SerialName("external_synced_at")
     val externalSyncedAt: Long = 0L,
 ) {
+    /** Sources that open in the PDF reader. The rest are course chapters and check results. */
+    val pdfSources: List<Source>
+        get() = sources.filter { it.kind == "pdf" }
+
     val activeSource: Source?
-        get() = sources.firstOrNull { it.sha256 == activeSourceSha256 } ?: sources.firstOrNull()
+        get() = pdfSources.firstOrNull { it.sha256 == activeSourceSha256 } ?: pdfSources.firstOrNull()
 }
 
 @Serializable

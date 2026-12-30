@@ -100,12 +100,17 @@ data class SyncPage(
     val background: WbPaperTemplate = WbPaperTemplate.DOTS,
     val strokes: List<SyncStroke> = emptyList(),
     val images: List<WbImage> = emptyList(),
+    @SerialName("problem_id")
+    val problemId: String = "",
+    val scratch: Int = 0,
 ) {
     fun toWbPage(): WbPage = WbPage(
         id = id,
         background = background,
         strokes = strokes.map { it.toWbStroke() },
         images = images,
+        problemId = problemId,
+        scratch = scratch,
     )
 
     companion object {
@@ -114,6 +119,8 @@ data class SyncPage(
             background = page.background,
             strokes = page.strokes.map(SyncStroke::fromWbStroke),
             images = page.images,
+            problemId = page.problemId,
+            scratch = page.scratch,
         )
     }
 }

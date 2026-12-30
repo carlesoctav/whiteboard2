@@ -8,6 +8,13 @@ import android.os.Build
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.whiteboard2.app.course.CourseController
+import com.whiteboard2.app.course.CourseFiles
+import com.whiteboard2.app.course.CourseNote
+import com.whiteboard2.app.course.OpenNote
+import com.whiteboard2.app.course.ScratchTag
+import com.whiteboard2.app.course.checkPrompt
+import com.whiteboard2.app.course.isCourseKind
 import com.whiteboard2.app.data.AndroidWhiteboardStore
 import com.whiteboard2.app.export.buildWhiteboardShareContext
 import com.whiteboard2.app.export.cleanupStaleExports
@@ -31,6 +38,7 @@ import com.whiteboard2.app.sync.LanDiscoveryClient
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import com.whiteboard2.model.NoteTag
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.WbDocument
@@ -45,6 +53,9 @@ import com.whiteboard2.ui.connect.InternetSyncDeviceItem
 import com.whiteboard2.ui.connect.InternetSyncUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -53,10 +64,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -111,15 +125,16 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     )
     private val lanDiscovery = LanDiscoveryClient(application)
 
+    private val courseFiles = CourseFiles(File(application.filesDir, "course"))
+
     val internetSyncClient = InternetWriterSyncClient(
         context = application,
         store = store,
         deviceName = Build.MODEL,
-        onManifestUpdated = { manifest ->
-            applyManifestToState(manifest)
-        },
+        courseFiles = courseFiles,
+        onManifestUpdated = { refreshNotebooks() },
         onToast = { msg ->
-            _pdfTransferToasts.tryEmit(msg)
+            _pdfTransferToasts.trySend(msg)
         },
     )
 
@@ -142,6 +157,14 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     private val _uiState = MutableStateFlow(AndroidWhiteboardUiState(isDark = prefs.getBoolean(KEY_IS_DARK, true)))
     val uiState: StateFlow<AndroidWhiteboardUiState> = _uiState.asStateFlow()
+
+    val course = CourseController(
+        store = store,
+        files = courseFiles,
+        openNote = _uiState.map { OpenNote(it.notebooks, it.activeNotebookId, it.activeSectionId) },
+        scope = viewModelScope,
+        dbDispatcher = dbDispatcher,
+    )
 
     val syncState: StateFlow<SyncConnectionState> = syncClient.connectionState
     val discoveredHosts: StateFlow<List<DiscoveredHost>> = lanDiscovery.discoveredHosts
@@ -170,8 +193,9 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private val _qalcErrors = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val qalcErrors: SharedFlow<String> = _qalcErrors.asSharedFlow()
 
-    private val _pdfTransferToasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
-    val pdfTransferToasts: SharedFlow<String> = _pdfTransferToasts.asSharedFlow()
+    /** Messages wait here until the screen is up: sync often brings news before that. */
+    private val _pdfTransferToasts = Channel<String>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val pdfTransferToasts: Flow<String> = _pdfTransferToasts.receiveAsFlow()
 
     private val pdfHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -412,7 +436,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         viewModelScope.launch {
             try {
                 notebookLmSyncManager.syncNotebook(notebookId)
-                _pdfTransferToasts.tryEmit("NotebookLM sync complete")
+                _pdfTransferToasts.trySend("NotebookLM sync complete")
             } catch (t: Throwable) {
                 showSnackbar("NotebookLM sync failed: ${t.message ?: t.javaClass.simpleName}")
             }
@@ -569,6 +593,67 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     fun deleteSection(notebookId: String, sectionId: String) =
         mutateHierarchy { store.deleteSection(notebookId, sectionId) }
 
+    // ---------------------------------------------------------------------------------------
+    // Courses
+    // ---------------------------------------------------------------------------------------
+
+    /** Opens the note of a published chapter, or makes it the first time. */
+    fun openChapter(notebookId: String, courseRef: String) {
+        dismissNotebooksDrawer()
+        val title = course.libraryChapters.value[notebookId]?.firstOrNull { it.ref == courseRef }?.title ?: return
+        mutateHierarchy { store.openCourseSection(notebookId, courseRef, NoteTag.CHAPTER, title) }
+    }
+
+    /** Opens the quiz note of the chapter that is open, or makes it the first time. */
+    fun startQuiz() {
+        val state = _uiState.value
+        val section = state.notebooks.firstOrNull { it.id == state.activeNotebookId }
+            ?.sections?.firstOrNull { it.id == state.activeSectionId } ?: return
+        mutateHierarchy {
+            store.openCourseSection(state.activeNotebookId, section.courseRef, NoteTag.QUIZ, "Quiz: ${section.name}")
+        }
+    }
+
+    /** Also true in the moment before [CourseController.note] has loaded. */
+    fun isCourseNoteOpen(): Boolean = with(_uiState.value) {
+        OpenNote(notebooks, activeNotebookId, activeSectionId).section?.tag?.isNotBlank() == true
+    }
+
+    /** False while another note is still loading. Pages must not be added then. */
+    fun isOnCanvas(sectionId: String): Boolean =
+        appliedSectionKey?.sectionId == sectionId && _uiState.value.activeSectionId == sectionId
+
+    /**
+     * Copies the prompt that asks Claude to check, sends the newest strokes to the server, then calls
+     * [onReady] so the prompt can be shared.
+     */
+    fun checkWithClaude(note: CourseNote, kpId: String?, onReady: (prompt: String) -> Unit) {
+        val prompt = checkPrompt(note, kpId)
+        commitCanvasStrokes?.invoke()
+        val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Whiteboard2", prompt))
+        viewModelScope.launch {
+            withContext(dbDispatcher) {} // the strokes above are in the outbox after this
+            val sync = internetSyncClient.state.value
+            val problem = when {
+                !sync.credentials.isPaired -> "Internet Sync is off, so Claude can't see this note."
+                sync.credentials.role != DeviceRole.WRITER -> "Another device is the writer, so Claude can't see this note."
+                else -> {
+                    val sent = viewModelScope.async(Dispatchers.IO) {
+                        runCatching { internetSyncClient.flushOutboxNow() }.isSuccess && store.countOutbox() == 0
+                    }
+                    if (withTimeoutOrNull(SEND_WAIT_MS) { sent.await() } == true) {
+                        null
+                    } else {
+                        "Your last strokes aren't on the server yet. Wait for sync before you send this."
+                    }
+                }
+            }
+            showSnackbar(problem ?: "Copied. Send it to Claude.")
+            onReady(prompt)
+        }
+    }
+
     private fun mutateHierarchy(mutation: () -> NotebookManifest) {
         viewModelScope.launch {
             val prevKey = currentSectionKey()
@@ -710,13 +795,16 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         }
     }
 
-    fun sendPageAdded(pageId: String, background: PaperTemplate) {
+    fun sendPageAdded(pageId: String, background: PaperTemplate, tag: ScratchTag) {
         val section = sectionId()
         viewModelScope.launch(dbDispatcher) {
-            store.addPage(section, pageId, background.toWb(), selectNewPage = true)
+            store.addPage(section, pageId, background.toWb(), selectNewPage = true, tag = tag)
             applyManifestToState(store.loadManifest())
         }
         syncClient.send(SyncMessage.AddPage(section, pageId, background.toWb()))
+        // AddPage can't say which problem the page is for, a snapshot can.
+        // Posted, because the canvas may be in the middle of moving a picture to this page.
+        if (tag.isScratch) viewModelScope.launch(Dispatchers.Main) { requestActiveSectionResync() }
     }
 
     fun sendPageDeleted(pageIndex: Int) {
@@ -989,22 +1077,25 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     private fun streamPdfToDesktop(notebookId: String, expectedSha256: String) {
+        val source = _uiState.value.notebooks.firstOrNull { it.id == notebookId }
+            ?.sources?.firstOrNull { it.sha256 == expectedSha256 }
+        if (source != null && isCourseKind(source.kind)) return
         val pdfFile = pdfFileFor(notebookId, expectedSha256)
         if (!pdfFile.isFile) return
         val baseUrl = syncClient.currentHttpBaseUrl() ?: return
-        _pdfTransferToasts.tryEmit("Syncing source to desktop...")
+        _pdfTransferToasts.trySend("Syncing source to desktop...")
         val request = Request.Builder()
             .url("$baseUrl/pdf/$expectedSha256")
             .put(pdfFile.asRequestBody("application/pdf".toMediaType()))
             .build()
         try {
             pdfHttpClient.newCall(request).execute().use { response ->
-                _pdfTransferToasts.tryEmit(
+                _pdfTransferToasts.trySend(
                     if (response.isSuccessful) "Source synced to desktop" else "Couldn't sync the source to desktop",
                 )
             }
         } catch (_: IOException) {
-            _pdfTransferToasts.tryEmit("Couldn't sync the source to desktop")
+            _pdfTransferToasts.trySend("Couldn't sync the source to desktop")
         }
     }
 
@@ -1019,6 +1110,17 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 activeNotebookId = manifest.activeNotebookId,
                 activeSectionId = manifest.activeSectionId,
             )
+        }
+    }
+
+    /**
+     * Shows notebooks and sources that the hub changed. The open note is left alone: it may be changing
+     * right now, and strokes are saved to the note that the state names.
+     */
+    private fun refreshNotebooks() {
+        viewModelScope.launch(dbDispatcher) {
+            val manifest = store.loadManifest()
+            _uiState.update { it.copy(notebooks = manifest.notebooks) }
         }
     }
 
@@ -1074,6 +1176,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private companion object {
         const val PREFS_NAME = "whiteboard2_app_prefs"
         const val KEY_IS_DARK = "is_dark"
+        const val SEND_WAIT_MS = 8_000L
     }
 }
 

@@ -486,6 +486,9 @@ sealed interface WbOpPayload {
         val sortOrder: Int = 0,
         @SerialName("updated_at")
         val updatedAt: Long,
+        val tag: String = "",
+        @SerialName("course_ref")
+        val courseRef: String = "",
     ) : WbOpPayload
 
     @Serializable
@@ -506,6 +509,9 @@ sealed interface WbOpPayload {
         @SerialName("page_id")
         val pageId: String,
         val background: WbPaperTemplate = WbPaperTemplate.DOTS,
+        @SerialName("problem_id")
+        val problemId: String = "",
+        val scratch: Int = 0,
     ) : WbOpPayload
 
     @Serializable

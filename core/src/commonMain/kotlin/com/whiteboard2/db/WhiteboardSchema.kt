@@ -87,6 +87,8 @@ object WhiteboardSchema {
             sort_order INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             deleted_at INTEGER NOT NULL DEFAULT 0,
+            tag TEXT NOT NULL DEFAULT '',
+            course_ref TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (source, id),
             FOREIGN KEY (source, notebook_id) REFERENCES notebooks(source, id) ON DELETE CASCADE
         )
@@ -100,6 +102,8 @@ object WhiteboardSchema {
             id TEXT NOT NULL,
             background TEXT NOT NULL DEFAULT 'dots',
             deleted_at INTEGER NOT NULL DEFAULT 0,
+            problem_id TEXT NOT NULL DEFAULT '',
+            scratch INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source, section_id, page_index),
             FOREIGN KEY (source, section_id) REFERENCES sections(source, id) ON DELETE CASCADE
         )
@@ -183,7 +187,11 @@ object WhiteboardSchema {
         ColumnMigration("sources", "external_url", "TEXT NOT NULL DEFAULT ''"),
         ColumnMigration("sources", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
         ColumnMigration("sections", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("sections", "tag", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("sections", "course_ref", "TEXT NOT NULL DEFAULT ''"),
         ColumnMigration("pages", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
+        ColumnMigration("pages", "problem_id", "TEXT NOT NULL DEFAULT ''"),
+        ColumnMigration("pages", "scratch", "INTEGER NOT NULL DEFAULT 0"),
         ColumnMigration("strokes", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
         ColumnMigration("page_images", "image_sha256", "TEXT NOT NULL DEFAULT ''"),
         ColumnMigration("page_images", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),

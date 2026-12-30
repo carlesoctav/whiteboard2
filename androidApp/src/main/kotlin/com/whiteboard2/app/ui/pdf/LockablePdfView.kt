@@ -18,6 +18,7 @@ import androidx.core.graphics.withSave
 import androidx.pdf.PdfDocument
 import androidx.pdf.PdfPoint
 import androidx.pdf.view.PdfView
+import com.whiteboard2.app.ui.PageTurn
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -270,7 +271,7 @@ internal class LockablePdfView(
                         drag = Drag.SCROLL
                     }
                 }
-                if (drag == Drag.TURN_PAGE) slideX = if (hasPage(pageAfterSwipe(dx))) dx else dx * END_RESISTANCE
+                if (drag == Drag.TURN_PAGE) slideX = PageTurn.offset(dx, hasPage(pageAfterSwipe(dx)))
             }
             MotionEvent.ACTION_UP -> {
                 touching = false
@@ -279,8 +280,7 @@ internal class LockablePdfView(
                     velocityTracker?.computeCurrentVelocity(1000)
                     val velocity = velocityTracker?.xVelocity ?: 0f
                     stopTrackingVelocity()
-                    val flicked = abs(velocity) > FLICK_DP_PER_S * density
-                    val turns = if (flicked) velocity * dx > 0 else abs(dx) > width * TURN_FRACTION
+                    val turns = PageTurn.turns(dx, velocity, width, density)
                     if (turns && hasPage(pageAfterSwipe(dx))) turnPage(pageAfterSwipe(dx)) else slideTo(0f)
                     return true
                 }
@@ -346,7 +346,7 @@ internal class LockablePdfView(
     private fun slideTo(target: Float, onEnd: () -> Unit = {}) {
         slideAnimator?.cancel()
         slideAnimator = ValueAnimator.ofFloat(slideX, target).apply {
-            duration = SLIDE_MS
+            duration = PageTurn.SLIDE_MS
             interpolator = DecelerateInterpolator()
             var cancelled = false
             addUpdateListener { slideX = it.animatedValue as Float }
@@ -372,9 +372,5 @@ internal class LockablePdfView(
 
     private companion object {
         const val MAX_RELATIVE_ZOOM = 6f
-        const val FLICK_DP_PER_S = 300f
-        const val TURN_FRACTION = 0.2f
-        const val END_RESISTANCE = 0.25f
-        const val SLIDE_MS = 160L
     }
 }

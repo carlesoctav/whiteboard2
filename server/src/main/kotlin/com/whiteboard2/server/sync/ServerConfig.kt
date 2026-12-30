@@ -20,6 +20,7 @@ data class ServerConfig(
     val vaultsDir: File get() = File(dataDir, "vaults")
     val blobsDir: File get() = File(dataDir, "blobs")
     val cacheDir: File get() = File(dataDir, "cache")
+    val coursesDir: File get() = File(dataDir, "courses")
 
     companion object {
         const val DEFAULT_BIND_HOST = "127.0.0.1"

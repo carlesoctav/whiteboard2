@@ -3,8 +3,13 @@ package com.whiteboard2.app.sync
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.whiteboard2.app.course.CourseFiles
+import com.whiteboard2.app.course.courseArrivalMessage
+import com.whiteboard2.app.course.isCourseKind
 import com.whiteboard2.app.data.AndroidWhiteboardStore
 import com.whiteboard2.app.data.sha256Hex
+import com.whiteboard2.course.COURSE_CONTENT_TYPE
+import com.whiteboard2.course.KIND_COURSE_CHAPTER
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.sync.wire.BlobCompleteRequest
 import com.whiteboard2.sync.wire.BlobDeclareRequest
@@ -126,6 +131,9 @@ class SyncHttpException(
     message: String,
 ) : IOException(message)
 
+/** The server answered, but the blob is gone or damaged. Trying again gives the same answer. */
+private class BadBlobException(message: String) : IOException(message)
+
 /**
  * Private SharedPreferences store for Internet Sync credentials (`wb2_internet_sync`).
  * Never stored inside `whiteboard.db`.
@@ -209,6 +217,7 @@ class InternetWriterSyncClient(
     context: Context,
     private val store: AndroidWhiteboardStore,
     private val deviceName: String,
+    private val courseFiles: CourseFiles,
     private val onManifestUpdated: (NotebookManifest) -> Unit = {},
     private val onToast: (String) -> Unit = {},
     private val httpClient: OkHttpClient = defaultHttpClient(),
@@ -720,10 +729,11 @@ class InternetWriterSyncClient(
         if (bytes.size > 12 && String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP") "image/webp" else "image/png"
 
     private fun uploadAllExistingBlobsAsync(creds: InternetSyncCredentials) {
-        for (sha in store.listAllSourceSha256s()) {
-            val file = File(pdfsDir, "$sha.pdf")
+        for ((sha, kind) in store.listAllSourceBlobs()) {
+            val file = if (isCourseKind(kind)) courseFiles.file(sha) else File(pdfsDir, "$sha.pdf")
+            val contentType = if (isCourseKind(kind)) COURSE_CONTENT_TYPE else "application/pdf"
             if (file.isFile) {
-                runCatching { uploadBlobFile(creds, sha, "application/pdf", file) }
+                runCatching { uploadBlobFile(creds, sha, contentType, file) }
             }
         }
         for (img in store.listAllPageImageBlobs()) {
@@ -953,8 +963,14 @@ class InternetWriterSyncClient(
 
                 var maxSeq = creds.lastSourceSeq
                 var lastManifest: NotebookManifest? = null
+                var failure: Throwable? = null
                 for (op in resp.ops) {
-                    lastManifest = applyHubSourceOp(creds, op)
+                    try {
+                        lastManifest = applyHubSourceOp(creds, op) ?: lastManifest
+                    } catch (t: Throwable) {
+                        failure = t // Tried again on the next pull. What came before it is kept.
+                        break
+                    }
                     if (op.sourceSeq > maxSeq) maxSeq = op.sourceSeq
                     applied += 1
                 }
@@ -963,13 +979,15 @@ class InternetWriterSyncClient(
                 if (lastManifest != null) {
                     onManifestUpdated(lastManifest)
                 }
+                if (failure != null) throw failure
                 if (!resp.hasMore) break
             }
             applied
         }
     }
 
-    private fun applyHubSourceOp(creds: InternetSyncCredentials, op: SourceOpEnvelope): NotebookManifest {
+    /** Null when the op was skipped. */
+    private fun applyHubSourceOp(creds: InternetSyncCredentials, op: SourceOpEnvelope): NotebookManifest? {
         return when (op.opType) {
             SourceOpType.CREATE_NOTEBOOK -> {
                 store.mergeHubNotebook(
@@ -979,8 +997,10 @@ class InternetWriterSyncClient(
                     origin = op.origin,
                 )
             }
-            SourceOpType.ATTACH_SOURCE -> {
-                downloadPdfBlobIfMissing(creds, op.sha256)
+            SourceOpType.ATTACH_SOURCE -> if (isCourseKind(op.kind)) {
+                attachCourseBlob(creds, op)
+            } else {
+                downloadBlobIfMissing(creds, op.sha256, File(pdfsDir, "${op.sha256}.pdf"))
                 store.mergeHubSource(
                     notebookId = op.notebookId,
                     sha256 = op.sha256,
@@ -995,12 +1015,45 @@ class InternetWriterSyncClient(
         }
     }
 
-    private fun downloadPdfBlobIfMissing(creds: InternetSyncCredentials, sha256: String) {
-        pdfsDir.mkdirs()
-        val destFile = File(pdfsDir, "$sha256.pdf")
+    /**
+     * Adds a chapter or check. One that is gone or can't be read is skipped with a message, so it
+     * never holds back later ops. The version that was here before then stays.
+     */
+    private fun attachCourseBlob(creds: InternetSyncCredentials, op: SourceOpEnvelope): NotebookManifest? {
+        val usable = try {
+            downloadBlobIfMissing(creds, op.sha256, courseFiles.file(op.sha256))
+            courseFiles.isReadable(op.sha256, op.kind)
+        } catch (_: BadBlobException) {
+            false
+        }
+        if (!usable) {
+            val what = if (op.kind == KIND_COURSE_CHAPTER) "chapter" else "check result"
+            onToast("Couldn't read a new $what. Ask Claude to send it again.")
+            return null
+        }
+        val before = store.loadManifest().notebooks.firstOrNull { it.id == op.notebookId }
+        val manifest = store.mergeHubSource(
+            notebookId = op.notebookId,
+            sha256 = op.sha256,
+            name = op.filename,
+            kind = op.kind,
+            pageCount = op.pageCount,
+            origin = op.origin,
+            externalSourceId = op.externalSourceId,
+            externalUrl = op.externalUrl,
+        )
+        if (before != null) {
+            courseArrivalMessage(courseFiles, before.sources, op.kind, op.sha256, op.externalSourceId)?.let(onToast)
+        }
+        return manifest
+    }
+
+    private fun downloadBlobIfMissing(creds: InternetSyncCredentials, sha256: String, destFile: File) {
+        val dir = destFile.parentFile!!
+        dir.mkdirs()
         if (destFile.isFile && sha256File(destFile) == sha256) return
 
-        val tmpFile = File(pdfsDir, "$sha256.${System.nanoTime()}.tmp")
+        val tmpFile = File(dir, "$sha256.${System.nanoTime()}.tmp")
         val initialRequest = Request.Builder()
             .url("${creds.serverOrigin}${SyncPaths.blobDownload(sha256)}")
             .header("Authorization", "Bearer ${creds.deviceToken}")
@@ -1017,9 +1070,7 @@ class InternetWriterSyncClient(
                             ?: throw IOException("Invalid blob redirect Location: $location")
                     }
                     else -> {
-                        if (!response.isSuccessful) {
-                            throw IOException("Failed to download PDF blob $sha256 (${response.code})")
-                        }
+                        if (!response.isSuccessful) throw blobError(sha256, response.code)
                         writeVerifiedBlob(response.body!!.byteStream(), tmpFile, sha256)
                         null
                     }
@@ -1031,9 +1082,7 @@ class InternetWriterSyncClient(
                     .get()
                     .build()
                 httpClient.newCall(redirectRequest).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IOException("Failed to download redirected PDF blob $sha256 (${response.code})")
-                    }
+                    if (!response.isSuccessful) throw blobError(sha256, response.code)
                     writeVerifiedBlob(response.body!!.byteStream(), tmpFile, sha256)
                 }
             }
@@ -1045,6 +1094,11 @@ class InternetWriterSyncClient(
             tmpFile.delete()
             throw t
         }
+    }
+
+    private fun blobError(sha256: String, code: Int): IOException {
+        val message = "Failed to download blob $sha256 ($code)"
+        return if (code == 404 || code == 410) BadBlobException(message) else IOException(message)
     }
 
     private fun writeVerifiedBlob(input: InputStream, tmpFile: File, expectedSha256: String) {
@@ -1062,7 +1116,7 @@ class InternetWriterSyncClient(
         }
         val actualSha = digest.digest().toHexString()
         if (actualSha != expectedSha256) {
-            throw IOException("PDF blob hash mismatch for $expectedSha256 (got $actualSha)")
+            throw BadBlobException("Blob hash mismatch for $expectedSha256 (got $actualSha)")
         }
     }
 

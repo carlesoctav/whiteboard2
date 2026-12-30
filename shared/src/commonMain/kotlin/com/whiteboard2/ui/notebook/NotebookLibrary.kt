@@ -77,8 +77,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.whiteboard2.course.KIND_COURSE_CHAPTER
+import com.whiteboard2.course.KIND_COURSE_CHECK
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.NOTEBOOK_ACCENT_COLORS
+import com.whiteboard2.model.NoteTag
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.SectionMeta
@@ -138,6 +141,8 @@ fun NotebookLibrary(
     onSelectSource: (NotebookSource) -> Unit = {},
     onPickPath: ((currentPath: String, onPicked: (String) -> Unit) -> Unit)? = null,
     readOnly: Boolean = false,
+    chapters: Map<String, List<LibraryChapter>> = emptyMap(),
+    onOpenChapter: ((notebookId: String, chapterRef: String) -> Unit)? = null,
 ) {
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
     // Null means "nothing picked yet": the wide layout then shows the open notebook.
@@ -213,6 +218,8 @@ fun NotebookLibrary(
                     }
                     NotebookDetail(
                         notebook = notebook,
+                        chapters = chapters[notebook.id].orEmpty(),
+                        onOpenChapter = onOpenChapter?.let { open -> { open(notebook.id, it) } },
                         openSectionId = if (notebook.id == activeNotebookId) activeSectionId else null,
                         readOnly = readOnly,
                         notebookActions = actions,
@@ -480,14 +487,24 @@ private fun NotebookCover(notebook: Notebook, size: Dp) {
 }
 
 @Composable
-private fun OpenLabel() {
-    Surface(
-        color = MaterialTheme.colorScheme.primaryContainer,
-        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        shape = CircleShape,
-    ) {
+private fun OpenLabel() = SmallLabel(
+    text = "Open",
+    color = MaterialTheme.colorScheme.primaryContainer,
+    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+)
+
+@Composable
+private fun TagLabel(text: String) = SmallLabel(
+    text = text,
+    color = MaterialTheme.colorScheme.secondaryContainer,
+    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+)
+
+@Composable
+private fun SmallLabel(text: String, color: Color, contentColor: Color) {
+    Surface(color = color, contentColor = contentColor, shape = CircleShape) {
         Text(
-            text = "Open",
+            text = text,
             style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
@@ -497,6 +514,8 @@ private fun OpenLabel() {
 @Composable
 private fun NotebookDetail(
     notebook: Notebook,
+    chapters: List<LibraryChapter>,
+    onOpenChapter: ((String) -> Unit)?,
     openSectionId: String?,
     readOnly: Boolean,
     notebookActions: List<MenuAction>,
@@ -546,11 +565,11 @@ private fun NotebookDetail(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                gridHeader("Notes")
-                items(items = notebook.sections, key = { "section-${it.id}" }) { section ->
+                val noteCard: @Composable (SectionMeta) -> Unit = { section ->
                     val isOpen = section.id == openSectionId
                     LibraryCard(
                         icon = Icons.Rounded.Description,
+                        tag = noteTagLabel(section.tag),
                         title = section.name,
                         subtitle = countLabel(section.pageCount, "page") + if (isOpen) " · Open now" else "",
                         highlighted = isOpen,
@@ -578,13 +597,46 @@ private fun NotebookDetail(
                         onClick = { onOpenSection(section.id) },
                     )
                 }
+
+                val courseCards = chapterCards(notebook, chapters)
+                if (courseCards.isNotEmpty()) {
+                    gridHeader("Chapters")
+                    items(
+                        items = courseCards,
+                        key = {
+                            when (it) {
+                                is ChapterCard.Note -> "section-${it.section.id}"
+                                is ChapterCard.Unopened -> "chapter-${it.chapter.ref}"
+                            }
+                        },
+                    ) { card ->
+                        when (card) {
+                            is ChapterCard.Note -> noteCard(card.section)
+                            is ChapterCard.Unopened -> LibraryCard(
+                                icon = Icons.AutoMirrored.Rounded.MenuBook,
+                                tag = noteTagLabel(NoteTag.CHAPTER),
+                                title = card.chapter.title,
+                                subtitle = "Not opened yet",
+                                menuLabel = "",
+                                actions = emptyList(),
+                                onClick = onOpenChapter?.let { open -> { open(card.chapter.ref) } },
+                            )
+                        }
+                    }
+                }
+
+                gridHeader("Notes")
+                items(
+                    items = notebook.sections.filter { it.tag.isBlank() },
+                    key = { "section-${it.id}" },
+                ) { noteCard(it) }
                 if (!readOnly) {
                     item(key = "add-section") { AddCard("New note", onClick = onNewSection) }
                 }
 
-                if (notebook.sources.isNotEmpty() || onAddSource != null) {
+                if (notebook.fileSources().isNotEmpty() || onAddSource != null) {
                     gridHeader("Sources")
-                    items(items = notebook.sources, key = { "pdf-${it.sha256}" }) { source ->
+                    items(items = notebook.fileSources(), key = { "pdf-${it.sha256}" }) { source ->
                         LibraryCard(
                             icon = if (source.kind == "pdf") Icons.Rounded.PictureAsPdf else Icons.Rounded.Description,
                             title = source.name.removeSuffix(".pdf"),
@@ -638,6 +690,7 @@ private fun LibraryCard(
     actions: List<MenuAction>,
     onClick: (() -> Unit)?,
     highlighted: Boolean = false,
+    tag: String? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val color = when {
@@ -653,7 +706,13 @@ private fun LibraryCard(
         CardLayout(
             title = title,
             subtitle = subtitle,
-            leading = { Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp)) },
+            leading = {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
+                if (tag != null) {
+                    Spacer(Modifier.width(10.dp))
+                    TagLabel(tag)
+                }
+            },
             trailing = { OverflowMenu(menuLabel, actions) },
             modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
         )
@@ -920,6 +979,9 @@ private fun WorkDirField(
         }
     }
 }
+
+/** Sources to show as files. Course chapters show as notes, and check results in their chapter. */
+private fun Notebook.fileSources() = sources.filter { it.kind != KIND_COURSE_CHAPTER && it.kind != KIND_COURSE_CHECK }
 
 private fun isNotebookLm(notebook: Notebook) =
     notebook.origin == "notebooklm" || notebook.externalNotebookId.isNotBlank()

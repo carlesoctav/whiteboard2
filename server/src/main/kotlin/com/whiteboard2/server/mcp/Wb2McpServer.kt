@@ -3,6 +3,7 @@ package com.whiteboard2.server.mcp
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.Source
+import com.whiteboard2.server.course.CourseStore
 import com.whiteboard2.server.oauth.McpAuthenticator
 import com.whiteboard2.server.oauth.McpPrincipal
 import com.whiteboard2.server.render.Wb2Renderer
@@ -131,7 +132,7 @@ fun Server.registerWb2McpTools(
 
         val match: Pair<Notebook, Source> = if (sourceOpt != null) {
             candidateNotebooks.asSequence()
-                .flatMap { nb -> nb.sources.asSequence().map { nb to it } }
+                .flatMap { nb -> nb.pdfSources.asSequence().map { nb to it } }
                 .firstOrNull { (_, src) ->
                     src.sha256.equals(sourceOpt, ignoreCase = true) ||
                         src.name.equals(sourceOpt, ignoreCase = true) ||
@@ -202,7 +203,7 @@ fun Server.registerWb2McpTools(
                     put("other_sources", buildJsonArray {
                         manifest.notebooks
                             .sortedByDescending { it.id == manifest.activeNotebookId }
-                            .flatMap { nb -> nb.sources.map { nb to it } }
+                            .flatMap { nb -> nb.pdfSources.map { nb to it } }
                             .filter { (nb, src) -> !(nb.id == activeNb?.id && src.sha256 == activeSrc?.sha256) }
                             .forEach { (nb, src) -> add(sourceSummaryJson(meta, nb, src)) }
                     })
@@ -255,6 +256,7 @@ fun Server.registerWb2McpTools(
                                             put("id", sec.id)
                                             put("name", sec.name)
                                             put("page_count", sec.pageCount)
+                                            if (sec.tag.isNotBlank()) put("tag", sec.tag)
                                             put("is_active", sec.id == manifest.activeSectionId)
                                             put("updated_at", sec.updatedAt)
                                         })
@@ -263,7 +265,7 @@ fun Server.registerWb2McpTools(
                             }
                             if (includeSources) {
                                 put("sources", buildJsonArray {
-                                    for (src in nb.sources) {
+                                    for (src in nb.pdfSources) {
                                         add(sourceSummaryJson(meta, nb, src))
                                     }
                                 })
@@ -323,6 +325,7 @@ fun Server.registerWb2McpTools(
                                 put("id", sec.id)
                                 put("name", sec.name)
                                 put("page_count", doc.pages.size)
+                                if (sec.tag.isNotBlank()) put("tag", sec.tag)
                                 put("active_page", if (doc.pages.isEmpty()) 0 else doc.activePage + 1)
                                 put("is_active", sec.id == manifest.activeSectionId)
                                 put("updated_at", sec.updatedAt)
@@ -333,6 +336,10 @@ fun Server.registerWb2McpTools(
                                             put("page_number", idx + 1)
                                             put("stroke_count", p.strokes.size)
                                             put("image_count", p.images.size)
+                                            if (p.problemId.isNotBlank()) {
+                                                put("problem_id", p.problemId)
+                                                put("scratch", p.scratch)
+                                            }
                                         })
                                     }
                                 })
@@ -340,7 +347,7 @@ fun Server.registerWb2McpTools(
                         }
                     })
                     put("sources", buildJsonArray {
-                        for (src in nb.sources) {
+                        for (src in nb.pdfSources) {
                             add(sourceSummaryJson(meta, nb, src, includeDownloadUrl = true))
                         }
                     })
@@ -562,7 +569,7 @@ fun Server.registerWb2McpTools(
                 put("mirror", meta.toJson())
                 put("sources", buildJsonArray {
                     for (nb in notebooks) {
-                        for (src in nb.sources) {
+                        for (src in nb.pdfSources) {
                             add(sourceSummaryJson(meta, nb, src, includeDownloadUrl = true))
                         }
                     }
@@ -861,6 +868,7 @@ class Wb2McpServer(
     private val sourceInspector: SourceInspector,
     private val authenticator: McpAuthenticator,
     httpClient: HttpClient = createMcpFetchClient(),
+    private val courseStore: CourseStore? = null,
 ) : AutoCloseable {
     private val fetchClient: HttpClient = httpClient.config { followRedirects = false }
 
@@ -916,6 +924,9 @@ class Wb2McpServer(
                 authenticator.signMediaUrl(file, contentType, filename)
             },
         )
+        if (courseStore != null) {
+            registerCourseTools(principal.vaultId, mirrorAccess, renderer, courseStore)
+        }
     }
 
     override fun close() {
@@ -931,7 +942,7 @@ private fun MirrorMeta.toJson(): JsonObject = buildJsonObject {
     put("writerOnline", writerOnline)
 }
 
-private suspend inline fun toolCall(block: () -> CallToolResult): CallToolResult =
+internal suspend inline fun toolCall(block: () -> CallToolResult): CallToolResult =
     try {
         block()
     } catch (e: IllegalArgumentException) {
@@ -940,19 +951,19 @@ private suspend inline fun toolCall(block: () -> CallToolResult): CallToolResult
         CallToolResult(content = listOf(TextContent("Error: ${e.message}")), isError = true)
     }
 
-private fun JsonObject?.optString(key: String): String? =
+internal fun JsonObject?.optString(key: String): String? =
     this?.get(key)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
-private fun JsonObject?.reqString(key: String): String =
+internal fun JsonObject?.reqString(key: String): String =
     optString(key) ?: throw IllegalArgumentException("Missing required parameter '$key'")
 
-private fun JsonObject?.optInt(key: String): Int? =
+internal fun JsonObject?.optInt(key: String): Int? =
     this?.get(key)?.jsonPrimitive?.intOrNull
 
 private fun JsonObject?.optDouble(key: String): Double? =
     this?.get(key)?.jsonPrimitive?.doubleOrNull
 
-private fun JsonObject?.optBool(key: String): Boolean? =
+internal fun JsonObject?.optBool(key: String): Boolean? =
     this?.get(key)?.jsonPrimitive?.booleanOrNull
 
 private fun normalizeColorHex(hex: String): String {

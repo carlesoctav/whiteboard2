@@ -18,6 +18,10 @@ import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbStroke
+import com.whiteboard2.server.sync.CLEAR_COURSE_ACTIVE_SOURCE_SQL
+import com.whiteboard2.server.sync.OTHER_COURSE_SOURCE_SQL
+import com.whiteboard2.server.sync.REPLACE_COURSE_SOURCE_SQL
+import com.whiteboard2.server.sync.isCourseKind
 import com.whiteboard2.sync.wire.InternetSyncJson
 import com.whiteboard2.sync.wire.SourceOpEnvelope
 import com.whiteboard2.sync.wire.SourceOpType
@@ -96,6 +100,10 @@ class WorkspaceDb(
 
     private fun now() = System.currentTimeMillis()
 
+    /** A read-only database isn't migrated, so an old one may lack the course columns. */
+    private fun hasColumn(table: String, column: String): Boolean =
+        query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", table, column) { true }.isNotEmpty()
+
     @Synchronized
     fun meta(key: String): String? =
         query("SELECT value FROM app_meta WHERE key = ?", key) { it.getString(1) }.firstOrNull()
@@ -115,15 +123,26 @@ class WorkspaceDb(
 
     @Synchronized
     fun manifest(): NotebookManifest {
+        val courseCols = if (hasColumn("sections", "course_ref")) "s.tag, s.course_ref" else "'', ''"
         val sections = query(
             """
             SELECT s.id, s.notebook_id, s.name, s.updated_at,
-                   (SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id AND p.deleted_at = 0)
+                   (SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id AND p.deleted_at = 0),
+                   $courseCols
             FROM sections s WHERE s.source = ? AND s.deleted_at = 0 ORDER BY s.sort_order, s.updated_at
             """,
             source,
-        ) { SectionMeta(it.getString(1), it.getString(2), it.getString(3), it.getInt(5), it.getLong(4)) }
-            .groupBy { it.notebookId }
+        ) {
+            SectionMeta(
+                id = it.getString(1),
+                notebookId = it.getString(2),
+                name = it.getString(3),
+                pageCount = it.getInt(5),
+                updatedAt = it.getLong(4),
+                tag = it.getString(6),
+                courseRef = it.getString(7),
+            )
+        }.groupBy { it.notebookId }
 
         val sourcesByNotebook = query(
             """
@@ -227,8 +246,9 @@ class WorkspaceDb(
             )
         }.groupBy({ it.first }, { it.second })
 
+        val courseCols = if (hasColumn("pages", "scratch")) "problem_id, scratch" else "'', 0"
         val pages = query(
-            "SELECT id, background FROM pages WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY page_index",
+            "SELECT id, background, $courseCols FROM pages WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY page_index",
             source, sectionId,
         ) {
             val pageId = it.getString(1)
@@ -237,6 +257,8 @@ class WorkspaceDb(
                 background = WhiteboardSchema.paperTemplateFromDb(it.getString(2)),
                 strokes = strokesByPage[pageId].orEmpty(),
                 images = imagesByPage[pageId].orEmpty(),
+                problemId = it.getString(3),
+                scratch = it.getInt(4),
             )
         }
         return WbDocument(
@@ -340,6 +362,7 @@ class WorkspaceDb(
             source,
             notebookId,
         )
+        exec(CLEAR_COURSE_ACTIVE_SOURCE_SQL, source, notebookId)
     }
 
     @Synchronized
@@ -528,10 +551,21 @@ class WorkspaceDb(
             is WbOpPayload.UpsertNotebook -> {
                 exec(
                     """
-                    INSERT OR REPLACE INTO notebooks(
+                    INSERT INTO notebooks(
                         source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at,
                         origin, external_notebook_id, external_synced_at, deleted_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    ON CONFLICT(source, id) DO UPDATE SET
+                        name = excluded.name,
+                        color = excluded.color,
+                        work_dir = excluded.work_dir,
+                        active_source_sha256 = excluded.active_source_sha256,
+                        sort_order = excluded.sort_order,
+                        updated_at = excluded.updated_at,
+                        origin = excluded.origin,
+                        external_notebook_id = excluded.external_notebook_id,
+                        external_synced_at = excluded.external_synced_at,
+                        deleted_at = 0
                     """,
                     source,
                     op.id,
@@ -545,6 +579,7 @@ class WorkspaceDb(
                     op.externalNotebookId,
                     op.externalSyncedAt,
                 )
+                exec(CLEAR_COURSE_ACTIVE_SOURCE_SQL, source, op.id)
             }
 
             is WbOpPayload.DeleteNotebook -> {
@@ -555,11 +590,23 @@ class WorkspaceDb(
             }
 
             is WbOpPayload.UpsertSection -> {
+                // Not INSERT OR REPLACE: that deletes the old row first, and its pages with it.
                 exec(
                     """
-                    INSERT OR REPLACE INTO sections(
-                        source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    INSERT INTO sections(
+                        source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at,
+                        tag, course_ref, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    ON CONFLICT(source, id) DO UPDATE SET
+                        notebook_id = excluded.notebook_id,
+                        name = excluded.name,
+                        active_page = excluded.active_page,
+                        portrait_sheet_height = excluded.portrait_sheet_height,
+                        sort_order = excluded.sort_order,
+                        updated_at = excluded.updated_at,
+                        tag = excluded.tag,
+                        course_ref = excluded.course_ref,
+                        deleted_at = 0
                     """,
                     source,
                     op.id,
@@ -569,6 +616,8 @@ class WorkspaceDb(
                     op.portraitSheetHeight.toDouble(),
                     op.sortOrder,
                     op.updatedAt,
+                    op.tag,
+                    op.courseRef,
                 )
             }
 
@@ -582,14 +631,17 @@ class WorkspaceDb(
             is WbOpPayload.UpsertPage -> {
                 exec(
                     """
-                    INSERT OR REPLACE INTO pages(source, section_id, page_index, id, background, deleted_at)
-                    VALUES (?, ?, ?, ?, ?, 0)
+                    INSERT OR REPLACE INTO pages(
+                        source, section_id, page_index, id, background, problem_id, scratch, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
                     """,
                     source,
                     op.sectionId,
                     op.pageIndex,
                     op.pageId,
                     WhiteboardSchema.paperTemplateToDb(op.background),
+                    op.problemId,
+                    op.scratch,
                 )
             }
 
@@ -699,6 +751,13 @@ class WorkspaceDb(
 
             is WbOpPayload.UpsertSource -> {
                 val src = op.source
+                // The hub owns course sources, so a different live blob here is newer than the writer's.
+                if (isCourseKind(src.kind) && query(
+                        OTHER_COURSE_SOURCE_SQL, source, op.notebookId, src.externalSourceId, src.sha256,
+                    ) { true }.isNotEmpty()
+                ) {
+                    return
+                }
                 exec(
                     """
                     INSERT OR REPLACE INTO sources(
@@ -733,6 +792,7 @@ class WorkspaceDb(
                     "UPDATE notebooks SET active_source_sha256 = ?, updated_at = ? WHERE source = ? AND id = ?",
                     op.sha256, op.updatedAt, source, op.notebookId,
                 )
+                exec(CLEAR_COURSE_ACTIVE_SOURCE_SQL, source, op.notebookId)
             }
 
             is WbOpPayload.UpdateSourceProgress -> {
@@ -819,6 +879,13 @@ class WorkspaceDb(
                             op.externalSourceId,
                             op.externalUrl,
                         )
+                        val isCourse = isCourseKind(op.kind)
+                        if (isCourse) {
+                            exec(
+                                REPLACE_COURSE_SOURCE_SQL,
+                                op.createdAt.coerceAtLeast(1L), source, op.notebookId, op.externalSourceId, op.sha256,
+                            )
+                        }
                         exec(
                             """
                             UPDATE notebooks
@@ -826,7 +893,7 @@ class WorkspaceDb(
                                 updated_at = ?
                             WHERE source = ? AND id = ?
                             """,
-                            op.sha256, op.createdAt, source, op.notebookId,
+                            if (isCourse) "" else op.sha256, op.createdAt, source, op.notebookId,
                         )
                     }
                 }

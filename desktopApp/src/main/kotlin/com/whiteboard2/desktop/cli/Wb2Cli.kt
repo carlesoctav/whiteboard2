@@ -53,6 +53,7 @@ Usage:
   wb2 sync revoke <device-id>
   wb2 sync promote <device-id> [--force]
   wb2 sync reset
+  wb2 course <command>        (wb2 course --help)
   wb2 skill [--install]
 """.trimIndent()
 
@@ -69,6 +70,7 @@ fun main(args: Array<String>) {
         "render" -> runRender(args.drop(1))
         "mcp" -> runStdioMcp()
         "sync" -> runSync(args.drop(1))
+        "course" -> exitProcess(runCourse(args.drop(1)))
         "skill" -> runSkill(args.drop(1))
         else -> die("Unknown command: ${args[0]}\n\n$USAGE")
     }
@@ -200,7 +202,7 @@ private fun runContext(args: List<String>) {
         }
         val otherSources = manifest.notebooks
             .sortedByDescending { it.id == manifest.activeNotebookId }
-            .flatMap { nb -> nb.sources.map { src -> nb to src } }
+            .flatMap { nb -> nb.pdfSources.map { src -> nb to src } }
             .filter { (nb, src) -> !(nb.id == activeNb?.id && src.sha256 == activeSource?.sha256) }
         if (otherSources.isNotEmpty()) {
             println("other sources:")
@@ -431,19 +433,25 @@ private fun runSkill(args: List<String>) {
             else -> die("Unknown option: $a\n\n$USAGE")
         }
     }
-    val content = DesktopWhiteboardStore::class.java
-        .getResourceAsStream("/whiteboard2/SKILL.md")!!
-        .bufferedReader()
-        .use { it.readText() }
     if (install) {
-        val target = File(System.getProperty("user.home"), ".agents/skills/whiteboard2/SKILL.md")
-        target.parentFile.mkdirs()
-        target.writeText(content)
-        println(target.absolutePath)
+        installSkills(File(System.getProperty("user.home"))).forEach { println(it.absolutePath) }
     } else {
-        print(content)
+        print(skillText("whiteboard2"))
     }
 }
+
+/** Writes the bundled skills under `<home>/.agents/skills` and returns the files. */
+internal fun installSkills(home: File): List<File> = listOf("whiteboard2", "whiteboard2-course").map { name ->
+    File(home, ".agents/skills/$name/SKILL.md").apply {
+        parentFile.mkdirs()
+        writeText(skillText(name))
+    }
+}
+
+private fun skillText(name: String): String = DesktopWhiteboardStore::class.java
+    .getResourceAsStream("/$name/SKILL.md")!!
+    .bufferedReader()
+    .use { it.readText() }
 
 private fun runRender(args: List<String>) {
     var sourceOpt: String? = null

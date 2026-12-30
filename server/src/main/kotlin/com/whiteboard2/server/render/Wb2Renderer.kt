@@ -122,10 +122,13 @@ class JdbcWhiteboardReadStore(
     override fun readManifest(vaultId: String): NotebookManifest {
         if (mirrorAccess.mirrorDbFile(vaultId) == null) return NotebookManifest()
         return mirrorAccess.openReadOnlyConnection(vaultId).use { conn ->
+            // The desktop reads its mirror without migrating it, so an old one may lack the course columns.
+            val courseCols = if (conn.hasColumn("sections", "course_ref")) "s.tag, s.course_ref" else "'', ''"
             val sections = conn.query(
                 """
                 SELECT s.id, s.notebook_id, s.name, s.updated_at,
-                       (SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id AND p.deleted_at = 0)
+                       (SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id AND p.deleted_at = 0),
+                       $courseCols
                 FROM sections s
                 WHERE s.deleted_at = 0
                 ORDER BY s.sort_order, s.updated_at
@@ -137,6 +140,8 @@ class JdbcWhiteboardReadStore(
                     name = it.getString(3),
                     pageCount = it.getInt(5),
                     updatedAt = it.getLong(4),
+                    tag = it.getString(6),
+                    courseRef = it.getString(7),
                 )
             }.groupBy { it.notebookId }
 
@@ -285,9 +290,10 @@ class JdbcWhiteboardReadStore(
                 )
             }.groupBy({ it.first }, { it.second })
 
+            val courseCols = if (conn.hasColumn("pages", "scratch")) "problem_id, scratch" else "'', 0"
             val pages = conn.query(
                 """
-                SELECT id, background
+                SELECT id, background, $courseCols
                 FROM pages
                 WHERE section_id = ? AND deleted_at = 0
                 ORDER BY page_index ASC
@@ -300,6 +306,8 @@ class JdbcWhiteboardReadStore(
                     background = WhiteboardSchema.paperTemplateFromDb(it.getString(2)),
                     strokes = strokesByPage[pageId].orEmpty(),
                     images = imagesByPage[pageId].orEmpty(),
+                    problemId = it.getString(3),
+                    scratch = it.getInt(4),
                 )
             }
 
@@ -769,6 +777,9 @@ private fun <T> Connection.query(sql: String, vararg args: Any?, map: (ResultSet
         args.forEachIndexed { idx, arg -> ps.setObject(idx + 1, arg) }
         ps.executeQuery().use { rs -> buildList { while (rs.next()) add(map(rs)) } }
     }
+
+private fun Connection.hasColumn(table: String, column: String): Boolean =
+    query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", table, column) { true }.isNotEmpty()
 
 private fun Connection.meta(key: String): String? =
     query("SELECT value FROM app_meta WHERE key = ?", key) { it.getString(1) }.firstOrNull()

@@ -98,6 +98,9 @@ data class InkPage(
     val id: String = "page-1",
     val background: PaperTemplate = PaperTemplate.DOTS,
     val images: List<InkImage> = emptyList(),
+    /** The course problem this page answers, and which attempt it is. Blank and 0 for an ordinary page. */
+    val problemId: String = "",
+    val scratch: Int = 0,
 )
 
 @Serializable

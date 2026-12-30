@@ -3,6 +3,14 @@ package com.whiteboard2.app.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import com.whiteboard2.app.course.ScratchPage
+import com.whiteboard2.app.course.ScratchTag
+import com.whiteboard2.app.course.courseSectionId
+import com.whiteboard2.app.course.isCourseKind
+import com.whiteboard2.course.KIND_COURSE_CHAPTER
+import com.whiteboard2.course.KIND_COURSE_CHECK
+import com.whiteboard2.course.KIND_PDF
+import com.whiteboard2.course.checkSourceId
 import com.whiteboard2.db.WhiteboardSchema
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.DEFAULT_PAPER_TEMPLATE
@@ -55,6 +63,13 @@ class AndroidWhiteboardStore(context: Context) {
 
     @Volatile
     var onOutboxAppended: ((opType: String) -> Unit)? = null
+
+    /**
+     * Pages were added, removed or changed, on the calling thread. [strokesAddedAt] is the page index
+     * when the only change is new strokes on that page.
+     */
+    @Volatile
+    var onPagesChanged: ((sectionId: String, strokesAddedAt: Int?) -> Unit)? = null
 
     fun close() = synchronized(dbLock) { dbHelper.close() }
 
@@ -147,14 +162,15 @@ class AndroidWhiteboardStore(context: Context) {
         Unit
     }
 
-    fun listAllSourceSha256s(): List<String> = synchronized(dbLock) {
+    /** Every attached blob and its kind, which decides where its file is and how it is uploaded. */
+    fun listAllSourceBlobs(): List<Pair<String, String>> = synchronized(dbLock) {
         val db = readyDb()
         db.rawQuery(
-            "SELECT DISTINCT sha256 FROM sources WHERE source = ? AND deleted_at = 0 AND sha256 != ''",
+            "SELECT DISTINCT sha256, kind FROM sources WHERE source = ? AND deleted_at = 0 AND sha256 != ''",
             arrayOf(LOCAL),
         ).use { c ->
             buildList {
-                while (c.moveToNext()) add(c.getString(0))
+                while (c.moveToNext()) add(c.getString(0) to c.getString(1))
             }
         }
     }
@@ -386,7 +402,8 @@ class AndroidWhiteboardStore(context: Context) {
 
     /**
      * Non-destructive merge for hub-managed `ATTACH_SOURCE` source op.
-     * Never modifies strokes/pages and does NOT enqueue back to outbox.
+     * Never modifies strokes/pages and does NOT enqueue back to outbox. A course blob replaces the
+     * older one with the same [externalSourceId] and never becomes the active source.
      */
     fun mergeHubSource(
         notebookId: String,
@@ -444,6 +461,7 @@ class AndroidWhiteboardStore(context: Context) {
                     ContentValues().apply {
                         put("deleted_at", 0)
                         put("kind", kind)
+                        if (isCourseKind(kind)) put("name", name)
                         if (externalSourceId.isNotBlank()) put("external_source_id", externalSourceId)
                         if (externalUrl.isNotBlank()) put("external_url", externalUrl)
                     },
@@ -451,7 +469,16 @@ class AndroidWhiteboardStore(context: Context) {
                     arrayOf(LOCAL, notebookId, sha256),
                 )
             }
-            if (nbActiveSource.isBlank()) {
+            if (isCourseKind(kind) && externalSourceId.isNotBlank()) {
+                db.update(
+                    "sources",
+                    ContentValues().apply { put("deleted_at", now) },
+                    "source = ? AND notebook_id = ? AND external_source_id = ? AND sha256 != ? AND deleted_at = 0 " +
+                        "AND kind IN (?, ?)",
+                    arrayOf(LOCAL, notebookId, externalSourceId, sha256, KIND_COURSE_CHAPTER, KIND_COURSE_CHECK),
+                )
+            }
+            if (nbActiveSource.isBlank() && !isCourseKind(kind)) {
                 db.update(
                     "notebooks",
                     ContentValues().apply {
@@ -562,8 +589,8 @@ class AndroidWhiteboardStore(context: Context) {
             }
             val nextActive = if (currentActive == sha256) {
                 db.rawQuery(
-                    "SELECT sha256 FROM sources WHERE source = ? AND notebook_id = ? AND deleted_at = 0 ORDER BY sort_order ASC, sha256 ASC LIMIT 1",
-                    arrayOf(LOCAL, notebookId),
+                    "SELECT sha256 FROM sources WHERE source = ? AND notebook_id = ? AND deleted_at = 0 AND kind = ? ORDER BY sort_order ASC, sha256 ASC LIMIT 1",
+                    arrayOf(LOCAL, notebookId, KIND_PDF),
                 ).use { c ->
                     if (c.moveToFirst()) c.getString(0) else ""
                 }
@@ -676,13 +703,15 @@ class AndroidWhiteboardStore(context: Context) {
         notebookId: String,
         name: String,
         id: String = newId("sec"),
+        tag: String = "",
+        courseRef: String = "",
     ): NotebookManifest = withOutboxNotify { pending ->
         val db = readyDb()
         val now = System.currentTimeMillis()
         db.transaction {
             val cleanName = name.trim()
             val sortOrder = nextSort(db, "sections", notebookId)
-            insertSection(db, id, notebookId, cleanName, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, sortOrder, now)
+            insertSection(db, id, notebookId, cleanName, 0, DEFAULT_PORTRAIT_SHEET_HEIGHT, sortOrder, now, tag, courseRef)
             insertPage(db, id, 0, "page-1", DEFAULT_PAPER_TEMPLATE)
             touchNotebook(db, notebookId, now)
             setActiveMeta(db, notebookId, id)
@@ -697,12 +726,49 @@ class AndroidWhiteboardStore(context: Context) {
                     portraitSheetHeight = DEFAULT_PORTRAIT_SHEET_HEIGHT,
                     sortOrder = sortOrder,
                     updatedAt = now,
+                    tag = tag,
+                    courseRef = courseRef,
                 ),
                 now,
             )
             maybeEnqueue(db, pending, WbOpPayload.UpsertPage(id, 0, "page-1", DEFAULT_PAPER_TEMPLATE), now)
             maybeEnqueue(db, pending, WbOpPayload.SetActiveState(notebookId, id), now)
             readManifest(db)
+        }
+    }
+
+    /**
+     * Makes the course note for [courseRef] and [tag] the open one, creating it the first time. The
+     * id depends only on the arguments, so opening a chapter twice never makes two notes.
+     */
+    fun openCourseSection(notebookId: String, courseRef: String, tag: String, name: String): NotebookManifest =
+        courseSectionId(notebookId, courseRef, tag).let { id ->
+            val exists = synchronized(dbLock) {
+                count(readyDb(), "SELECT COUNT(*) FROM sections WHERE source = ? AND id = ? AND deleted_at = 0", LOCAL, id) > 0
+            }
+            if (exists) setActiveSection(notebookId, id) else createSection(notebookId, name, id, tag, courseRef)
+        }
+
+    /** The last version of a chapter that was removed from the course, or null. Its file is still here. */
+    fun removedChapterSha(notebookId: String, courseRef: String): String? = synchronized(dbLock) {
+        readyDb().rawQuery(
+            "SELECT sha256 FROM sources WHERE source = ? AND notebook_id = ? AND external_source_id = ? AND kind = ? " +
+                "AND deleted_at > 0 ORDER BY deleted_at DESC LIMIT 1",
+            arrayOf(LOCAL, notebookId, courseRef, KIND_COURSE_CHAPTER),
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }
+
+    /** The pages of a course note: which problem and scratch each one is, and whether it has ink. */
+    fun scratchPages(sectionId: String): List<ScratchPage> = synchronized(dbLock) {
+        readyDb().rawQuery(
+            "SELECT p.problem_id, p.scratch, EXISTS(SELECT 1 FROM strokes s WHERE s.source = p.source " +
+                "AND s.section_id = p.section_id AND s.page_id = p.id AND s.deleted_at = 0) " +
+                "FROM pages p WHERE p.source = ? AND p.section_id = ? AND p.deleted_at = 0 ORDER BY p.page_index ASC",
+            arrayOf(LOCAL, sectionId),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) add(ScratchPage(size, ScratchTag(c.getString(0), c.getInt(1)), c.getInt(2) != 0))
+            }
         }
     }
 
@@ -734,6 +800,7 @@ class AndroidWhiteboardStore(context: Context) {
             db.delete("page_images", "source = ? AND section_id = ?", arrayOf(LOCAL, sectionId))
             db.delete("sections", "source = ? AND id = ? AND notebook_id = ?", arrayOf(LOCAL, sectionId, notebookId))
             maybeEnqueue(db, pending, WbOpPayload.DeleteSection(sectionId, now), now)
+            deleteChecksOf(db, pending, notebookId, sectionId, now)
             val remaining = count(
                 db,
                 "SELECT COUNT(*) FROM sections WHERE source = ? AND notebook_id = ? AND deleted_at = 0",
@@ -756,6 +823,25 @@ class AndroidWhiteboardStore(context: Context) {
                 now,
             )
             manifest
+        }
+    }
+
+    /** A course note has the same id when it is opened again, so its old check results must go with it. */
+    private fun deleteChecksOf(
+        db: SQLiteDatabase,
+        pending: MutableList<String>,
+        notebookId: String,
+        sectionId: String,
+        now: Long,
+    ) {
+        val prefix = checkSourceId(sectionId, "")
+        val shas = db.rawQuery(
+            "SELECT sha256 FROM sources WHERE source = ? AND notebook_id = ? AND kind = ? AND substr(external_source_id, 1, ?) = ?",
+            arrayOf(LOCAL, notebookId, KIND_COURSE_CHECK, prefix.length.toString(), prefix),
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+        for (sha in shas) {
+            db.delete("sources", "source = ? AND notebook_id = ? AND sha256 = ?", arrayOf(LOCAL, notebookId, sha))
+            maybeEnqueue(db, pending, WbOpPayload.DeleteSource(notebookId, sha, now), now)
         }
     }
 
@@ -791,11 +877,21 @@ class AndroidWhiteboardStore(context: Context) {
         }
 
         val pageRows = db.rawQuery(
-            "SELECT id, background FROM pages WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY page_index ASC",
+            "SELECT id, background, problem_id, scratch FROM pages " +
+                "WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY page_index ASC",
             arrayOf(LOCAL, sectionId),
         ).use { c ->
             buildList {
-                while (c.moveToNext()) add(c.getString(0) to WhiteboardSchema.paperTemplateFromDb(c.getString(1)))
+                while (c.moveToNext()) {
+                    add(
+                        WbPage(
+                            id = c.getString(0),
+                            background = WhiteboardSchema.paperTemplateFromDb(c.getString(1)),
+                            problemId = c.getString(2),
+                            scratch = c.getInt(3),
+                        ),
+                    )
+                }
             }
         }
 
@@ -840,13 +936,8 @@ class AndroidWhiteboardStore(context: Context) {
             }
         }
 
-        val pages = pageRows.map { (id, bg) ->
-            WbPage(
-                id = id,
-                background = bg,
-                strokes = strokesByPage[id].orEmpty(),
-                images = imagesByPage[id].orEmpty(),
-            )
+        val pages = pageRows.map { page ->
+            page.copy(strokes = strokesByPage[page.id].orEmpty(), images = imagesByPage[page.id].orEmpty())
         }
         WbDocument(
             activePage = activePage.coerceIn(0, pages.lastIndex),
@@ -890,7 +981,7 @@ class AndroidWhiteboardStore(context: Context) {
                     maybeEnqueue(db, pending, WbOpPayload.AddStrokes(sectionId, pageId, strokes, startZ), now)
                 }
             }
-        }
+        }.also { onPagesChanged?.invoke(sectionId, pageIndex) }
 
     @OptIn(ExperimentalEncodingApi::class)
     fun insertPageImage(sectionId: String, pageIndex: Int, image: WbImage): String = withOutboxNotify { pending ->
@@ -1009,10 +1100,15 @@ class AndroidWhiteboardStore(context: Context) {
                 maybeEnqueue(db, pending, WbOpPayload.EraseStrokes(sectionId, pageId, ids, now), now)
             }
         }
-    }
+    }.also { onPagesChanged?.invoke(sectionId, null) }
 
-    fun addPage(sectionId: String, pageId: String, background: WbPaperTemplate, selectNewPage: Boolean) =
-        withOutboxNotify { pending ->
+    fun addPage(
+        sectionId: String,
+        pageId: String,
+        background: WbPaperTemplate,
+        selectNewPage: Boolean,
+        tag: ScratchTag = ScratchTag(),
+    ) = withOutboxNotify { pending ->
             val db = readyDb()
             val now = System.currentTimeMillis()
             db.transaction {
@@ -1034,7 +1130,7 @@ class AndroidWhiteboardStore(context: Context) {
                 ).use { c ->
                     if (c.moveToFirst()) WhiteboardSchema.paperTemplateFromDb(c.getString(0)) else background
                 }
-                insertPage(db, sectionId, nextIdx, pageId, sectionBackground)
+                insertPage(db, sectionId, nextIdx, pageId, sectionBackground, tag)
                 db.update(
                     "sections",
                     ContentValues().apply {
@@ -1044,12 +1140,17 @@ class AndroidWhiteboardStore(context: Context) {
                     "source = ? AND id = ?",
                     arrayOf(LOCAL, sectionId),
                 )
-                maybeEnqueue(db, pending, WbOpPayload.UpsertPage(sectionId, nextIdx, pageId, sectionBackground), now)
+                maybeEnqueue(
+                    db,
+                    pending,
+                    WbOpPayload.UpsertPage(sectionId, nextIdx, pageId, sectionBackground, tag.problemId, tag.scratch),
+                    now,
+                )
                 if (selectNewPage) {
                     maybeEnqueue(db, pending, WbOpPayload.SetActiveState(sectionId = sectionId, activePage = nextIdx), now)
                 }
             }
-        }
+        }.also { onPagesChanged?.invoke(sectionId, null) }
 
     fun deletePage(sectionId: String, pageIndex: Int) = withOutboxNotify { pending ->
         val db = readyDb()
@@ -1090,7 +1191,7 @@ class AndroidWhiteboardStore(context: Context) {
             maybeEnqueue(db, pending, WbOpPayload.DeletePage(sectionId, pageIndex, now), now)
             maybeEnqueue(db, pending, WbOpPayload.SetActiveState(sectionId = sectionId, activePage = nextActive), now)
         }
-    }
+    }.also { onPagesChanged?.invoke(sectionId, null) }
 
     fun clearPage(sectionId: String, pageIndex: Int) = withOutboxNotify { pending ->
         val db = readyDb()
@@ -1101,7 +1202,7 @@ class AndroidWhiteboardStore(context: Context) {
             touchSection(db, sectionId, now)
             maybeEnqueue(db, pending, WbOpPayload.ClearPage(sectionId, pageId, now), now)
         }
-    }
+    }.also { onPagesChanged?.invoke(sectionId, null) }
 
     fun setPageBackground(sectionId: String, pageIndex: Int, background: WbPaperTemplate) =
         withOutboxNotify { pending ->
@@ -1117,14 +1218,22 @@ class AndroidWhiteboardStore(context: Context) {
                 touchSection(db, sectionId, now)
                 if (recordOutboxOps) {
                     db.rawQuery(
-                        "SELECT page_index, id FROM pages WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY page_index ASC",
+                        "SELECT page_index, id, problem_id, scratch FROM pages " +
+                            "WHERE source = ? AND section_id = ? AND deleted_at = 0 ORDER BY page_index ASC",
                         arrayOf(LOCAL, sectionId),
                     ).use { c ->
                         while (c.moveToNext()) {
                             maybeEnqueue(
                                 db,
                                 pending,
-                                WbOpPayload.UpsertPage(sectionId, c.getInt(0), c.getString(1), background),
+                                WbOpPayload.UpsertPage(
+                                    sectionId = sectionId,
+                                    pageIndex = c.getInt(0),
+                                    pageId = c.getString(1),
+                                    background = background,
+                                    problemId = c.getString(2),
+                                    scratch = c.getInt(3),
+                                ),
                                 now,
                             )
                         }
@@ -1234,7 +1343,7 @@ class AndroidWhiteboardStore(context: Context) {
     private fun enqueueSectionRow(db: SQLiteDatabase, pending: MutableList<String>, sectionId: String, now: Long) {
         if (!recordOutboxOps) return
         db.rawQuery(
-            "SELECT id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at " +
+            "SELECT id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at, tag, course_ref " +
                 "FROM sections WHERE source = ? AND id = ?",
             arrayOf(LOCAL, sectionId),
         ).use { c ->
@@ -1250,6 +1359,8 @@ class AndroidWhiteboardStore(context: Context) {
                     portraitSheetHeight = c.getFloat(4),
                     sortOrder = c.getInt(5),
                     updatedAt = c.getLong(6),
+                    tag = c.getString(7),
+                    courseRef = c.getString(8),
                 ),
                 now,
             )
@@ -1330,7 +1441,8 @@ class AndroidWhiteboardStore(context: Context) {
         val sectionsByNotebook = HashMap<String, MutableList<SectionMeta>>()
         db.rawQuery(
             "SELECT s.id, s.notebook_id, s.name, s.updated_at, " +
-                "(SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id AND p.deleted_at = 0) " +
+                "(SELECT COUNT(*) FROM pages p WHERE p.source = s.source AND p.section_id = s.id AND p.deleted_at = 0), " +
+                "s.tag, s.course_ref " +
                 "FROM sections s WHERE s.source = ? AND s.deleted_at = 0 ORDER BY s.sort_order ASC, s.id ASC",
             arrayOf(LOCAL),
         ).use { c ->
@@ -1341,6 +1453,8 @@ class AndroidWhiteboardStore(context: Context) {
                     name = c.getString(2),
                     pageCount = c.getInt(4),
                     updatedAt = c.getLong(3),
+                    tag = c.getString(5),
+                    courseRef = c.getString(6),
                 )
                 sectionsByNotebook.getOrPut(section.notebookId) { mutableListOf() }.add(section)
             }
@@ -1444,11 +1558,15 @@ class AndroidWhiteboardStore(context: Context) {
         sheetHeight: Float,
         sortOrder: Int,
         updatedAt: Long,
+        tag: String = "",
+        courseRef: String = "",
     ) {
         val values = ContentValues().apply {
             put("source", LOCAL)
             put("id", id)
             put("notebook_id", notebookId)
+            put("tag", tag)
+            put("course_ref", courseRef)
             put("name", name)
             put("active_page", activePage)
             put("portrait_sheet_height", sheetHeight)
@@ -1459,8 +1577,17 @@ class AndroidWhiteboardStore(context: Context) {
         db.insertWithOnConflict("sections", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    private fun insertPage(db: SQLiteDatabase, sectionId: String, pageIndex: Int, pageId: String, background: WbPaperTemplate) {
+    private fun insertPage(
+        db: SQLiteDatabase,
+        sectionId: String,
+        pageIndex: Int,
+        pageId: String,
+        background: WbPaperTemplate,
+        tag: ScratchTag = ScratchTag(),
+    ) {
         val values = ContentValues().apply {
+            put("problem_id", tag.problemId)
+            put("scratch", tag.scratch)
             put("source", LOCAL)
             put("section_id", sectionId)
             put("page_index", pageIndex)

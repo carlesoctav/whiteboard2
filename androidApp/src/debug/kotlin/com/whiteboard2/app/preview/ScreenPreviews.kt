@@ -21,6 +21,7 @@ import com.whiteboard2.app.ui.pdf.PdfStackPopover
 import com.whiteboard2.app.ui.pdf.PdfTocRow
 import com.whiteboard2.app.ui.pdf.PdfTopBar
 import com.whiteboard2.app.ui.pdf.TocNode
+import com.whiteboard2.model.NoteTag
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.SectionMeta
 import com.whiteboard2.model.Source
@@ -29,6 +30,7 @@ import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.canvas.InkStylePanel
 import com.whiteboard2.ui.canvas.ToolbarMenuContent
 import com.whiteboard2.ui.notebook.DeleteNotebookDialog
+import com.whiteboard2.ui.notebook.LibraryChapter
 import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.WhiteboardTheme
 
@@ -49,7 +51,7 @@ private val sampleNotebooks = listOf(
         sections = sections(
             "la", "Week 1: Vectors" to 8, "Week 2: Matrices" to 14, "Week 3: Eigenvalues and eigenvectors" to 5,
             "Exam prep" to 1,
-        ),
+        ) + SectionMeta("la-ch", "la", "Vector spaces", 6, tag = NoteTag.CHAPTER, courseRef = "course/la/spaces"),
         sources = samplePdfs,
     ),
     Notebook("ml", "Machine Learning", "#34D399", sections = sections("ml", "Quick Notes" to 3)),
@@ -76,6 +78,10 @@ private fun LibrarySample(dark: Boolean, activeId: String = "la") = WhiteboardTh
         onAddSource = {},
         onOpenSource = { _, _ -> },
         onRemoveSource = { _, _ -> },
+        chapters = mapOf(
+            "la" to listOf(LibraryChapter("course/la/spaces", "Vector spaces"), LibraryChapter("course/la/maps", "Linear maps")),
+        ),
+        onOpenChapter = { _, _ -> },
     )
 }
 

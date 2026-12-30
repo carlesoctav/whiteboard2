@@ -25,7 +25,7 @@ fun buildWhiteboardShareContext(notebook: Notebook): String? {
             ""
         }
         add("Active Source: ${activeSource.name} (p. ${activeSource.lastPage + 1} / ${activeSource.pageCount}$recent)")
-        val otherSources = notebook.sources.filter { it.sha256 != activeSource.sha256 }
+        val otherSources = notebook.pdfSources.filter { it.sha256 != activeSource.sha256 }
         if (otherSources.isNotEmpty()) {
             val summary = otherSources.joinToString(", ") {
                 "${it.name} (p. ${it.lastPage + 1} / ${it.pageCount})"

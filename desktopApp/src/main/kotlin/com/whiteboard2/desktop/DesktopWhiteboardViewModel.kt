@@ -841,7 +841,7 @@ class DesktopWhiteboardViewModel {
         val notebooks = m.notebooks.sortedByDescending { it.id == m.activeNotebookId }
         for (nb in notebooks) {
             val activeSha = nb.activeSource?.sha256
-            val orderedSources = nb.sources.sortedByDescending { it.sha256 == activeSha }
+            val orderedSources = nb.pdfSources.sortedByDescending { it.sha256 == activeSha }
             for (src in orderedSources) {
                 val sha = src.sha256
                 if (sha.isBlank()) continue

@@ -1,6 +1,7 @@
 package com.whiteboard2.desktop.sync
 
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
+import com.whiteboard2.server.sync.isCourseKind
 import com.whiteboard2.sync.wire.BlobCompleteRequest
 import com.whiteboard2.sync.wire.BlobDeclareRequest
 import com.whiteboard2.sync.wire.BlobDeclareResponse
@@ -530,6 +531,7 @@ class InternetSyncClient(
         externalSourceId: String = "",
         externalUrl: String = "",
     ): Pair<SourceOpEnvelope, Path> {
+        require(!isCourseKind(kind)) { "Course content is attached by the server, not by the desktop" }
         val cfg = requireConfig()
         val localFile = uploadBlob(sha256, "application/pdf", bytes)
         val body = InternetSyncJson.encodeToString(
@@ -619,7 +621,7 @@ class InternetSyncClient(
                 val mirror = s.ensureMirrorDatabase(cfg.vaultId, writerLabel(cfg))
                 mirror.applySourceOps(resp.ops)
                 for (op in resp.ops) {
-                    if (op.opType == SourceOpType.ATTACH_SOURCE && op.sha256.isNotBlank()) {
+                    if (op.opType == SourceOpType.ATTACH_SOURCE && op.sha256.isNotBlank() && !isCourseKind(op.kind)) {
                         ensureSourceBlob(cfg, op.sha256, timeoutSeconds)
                     }
                 }
@@ -639,7 +641,7 @@ class InternetSyncClient(
         if (mirror != null) {
             val manifest = mirror.manifest()
             for (nb in manifest.notebooks) {
-                for (src in nb.sources) {
+                for (src in nb.pdfSources) {
                     if (src.sha256.isNotBlank()) {
                         ensureSourceBlob(cfg, src.sha256, timeoutSeconds)
                     }

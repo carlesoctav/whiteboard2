@@ -48,6 +48,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -68,6 +71,9 @@ import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
 import com.whiteboard2.app.toInk
 import com.whiteboard2.app.toWb
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
+import com.whiteboard2.app.ui.course.CourseLayer
+import com.whiteboard2.app.ui.course.CoursePanelState
+import com.whiteboard2.app.ui.course.toolbarEndInset
 import com.whiteboard2.app.ui.export.PageSelectionModal
 import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
 import com.whiteboard2.app.ui.pdf.importPdfFromUri
@@ -108,6 +114,13 @@ fun AndroidWhiteboardScreen(
     val discoveredHosts by viewModel.discoveredHosts.collectAsStateWithLifecycle()
     val docLoadEvent by viewModel.documentLoadEvent.collectAsStateWithLifecycle()
     val extendedColors = LocalWhiteboardColors.current
+    val courseNote by viewModel.course.note.collectAsStateWithLifecycle()
+    val libraryChapters by viewModel.course.libraryChapters.collectAsStateWithLifecycle()
+    val coursePanel = remember { CoursePanelState() }
+    val containerSize = LocalWindowInfo.current.containerSize
+    val screenSize = with(LocalDensity.current) { containerSize.toSize().toDpSize() }
+    val coursePanelSize = coursePanel.size(courseNote, screenSize)
+    LaunchedEffect(uiState.activeSectionId) { coursePanel.onNoteShown(uiState.activeSectionId) }
 
     val penConfigStore = remember(context) { PenConfigStore(context) }
     var penBindings by remember { mutableStateOf(penConfigStore.load()) }
@@ -199,6 +212,7 @@ fun AndroidWhiteboardScreen(
     LaunchedEffect(Unit) {
         viewModel.pdfTransferToasts.collect { msg ->
             showPageToast(msg, durationMs = 4000L)
+            delay(1_500) // Time to read it before the next one replaces it.
         }
     }
 
@@ -401,6 +415,7 @@ fun AndroidWhiteboardScreen(
     val currentShowDeleteConfirm by rememberUpdatedState(showDeletePageConfirm)
     val currentShowPdfReader by rememberUpdatedState(showPdfReader)
     val currentShowQrScanner by rememberUpdatedState(showQrScanner)
+    val currentCourseCoversCanvas by rememberUpdatedState(coursePanelSize == screenSize)
 
     DisposableEffect(Unit) {
         onRegisterPenKeyHandler { event ->
@@ -437,6 +452,7 @@ fun AndroidWhiteboardScreen(
                 !currentShowPenConfig &&
                 !currentShowDeleteConfirm &&
                 !currentShowPdfReader &&
+                !currentCourseCoversCanvas &&
                 !currentShowQrScanner
             if (!onCanvas) {
                 return@onRegisterPenKeyHandler false
@@ -552,7 +568,16 @@ fun AndroidWhiteboardScreen(
                         isToolbarVisible = true
                         showQuickUtils = true
                     }
-                    onSwipeUpRequested = { showPdfReader = true }
+                    // In a course note the course is the reader. Any other note has its PDFs.
+                    onSwipeUpRequested = {
+                        val course = viewModel.course.note.value
+                        if (course != null) {
+                            commitPendingStrokes()
+                            coursePanel.swipeUp(course, activeScratchTag().problemId)
+                        } else if (!viewModel.isCourseNoteOpen()) {
+                            showPdfReader = true
+                        }
+                    }
                     onSwipeDownRequested = null
                     onStylusButtonTriggered = { action ->
                         executePenButtonAction(action)
@@ -583,8 +608,8 @@ fun AndroidWhiteboardScreen(
                     onUndoRedoDelta = { pageIdx, added, removedIds ->
                         viewModel.sendUndoRedoDelta(pageIdx, added, removedIds)
                     }
-                    onPageAdded = { pageId, bg ->
-                        viewModel.sendPageAdded(pageId, bg)
+                    onPageAdded = { pageId, bg, tag ->
+                        viewModel.sendPageAdded(pageId, bg, tag)
                     }
                     onPageDeleted = { pageIdx ->
                         viewModel.sendPageDeleted(pageIdx)
@@ -754,6 +779,7 @@ fun AndroidWhiteboardScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
+                .padding(end = toolbarEndInset(coursePanelSize, screenSize))
                 .padding(top = 8.dp, start = 12.dp, end = 12.dp)
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
@@ -858,6 +884,18 @@ fun AndroidWhiteboardScreen(
             }
         }
 
+        courseNote?.let { note ->
+            CourseLayer(
+                note = note,
+                state = coursePanel,
+                screen = screenSize,
+                activePageIndex = activePageIndex,
+                canvas = canvasViewRef,
+                viewModel = viewModel,
+                enabled = !anyOverlayOpen,
+            )
+        }
+
         // Unified Notebooks & Sections Drawer Sheet
         if (uiState.showNotebooksDrawer) {
             Box(modifier = Modifier.fillMaxSize()) {
@@ -886,6 +924,8 @@ fun AndroidWhiteboardScreen(
                     },
                     onRemoveSource = viewModel::removeNotebookSource,
                     isImportingSource = isImportingPdf,
+                    chapters = libraryChapters,
+                    onOpenChapter = viewModel::openChapter,
                     onDismiss = viewModel::dismissNotebooksDrawer,
                 )
                 if (BuildConfig.ENABLE_NOTEBOOKLM) {
@@ -1058,7 +1098,7 @@ fun AndroidWhiteboardScreen(
                 PdfReaderOverlay(
                     notebookId = activeNotebook.id,
                     notebookName = activeNotebook.name,
-                    pdfs = activeNotebook.sources,
+                    pdfs = activeNotebook.pdfSources,
                     activePdf = activeNotebook.activeSource,
                     onAddPdf = { name, sha256, count ->
                         viewModel.addNotebookSource(activeNotebook.id, name, sha256, count)

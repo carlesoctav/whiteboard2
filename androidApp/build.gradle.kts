@@ -72,6 +72,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.okhttp)
   implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+  implementation("androidx.webkit:webkit:1.18.0")
   implementation("androidx.pdf:pdf-viewer:1.0.0-beta01")
   implementation("androidx.pdf:pdf-document-service:1.0.0-beta01")
 

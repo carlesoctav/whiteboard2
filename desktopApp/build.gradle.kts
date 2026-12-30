@@ -21,6 +21,8 @@ dependencies {
     implementation(libs.ktor.client.core)
     implementation(libs.mcp.kotlin.sdk)
 
+    testImplementation(project(":sync-core"))
+    testImplementation(libs.ktor.server.cio)
     testImplementation(kotlin("test-junit5"))
 }
 

@@ -32,6 +32,8 @@ import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInput
 import androidx.input.motionprediction.MotionEventPredictor
+import com.whiteboard2.app.course.ScratchPage
+import com.whiteboard2.app.course.ScratchTag
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
@@ -421,7 +423,7 @@ class InkCanvasView @JvmOverloads constructor(
     var onStrokeCommitted: ((pageIndex: Int, stroke: InkStroke) -> Unit)? = null
     var onStrokesErased: ((pageIndex: Int, strokeIds: List<String>) -> Unit)? = null
     var onUndoRedoDelta: ((pageIndex: Int, added: List<InkStroke>, removedIds: List<String>) -> Unit)? = null
-    var onPageAdded: ((pageId: String, background: PaperTemplate) -> Unit)? = null
+    var onPageAdded: ((pageId: String, background: PaperTemplate, tag: ScratchTag) -> Unit)? = null
     var onPageDeleted: ((pageIndex: Int) -> Unit)? = null
     var onPageSelectedByUser: ((pageIndex: Int) -> Unit)? = null
     var onPageCleared: ((pageIndex: Int) -> Unit)? = null
@@ -480,6 +482,8 @@ class InkCanvasView @JvmOverloads constructor(
         var background: PaperTemplate,
         val strokes: MutableList<CanvasStroke>,
         val images: MutableList<InkImage> = mutableListOf(),
+        val problemId: String = "",
+        val scratch: Int = 0,
     )
 
     private class PendingWetStroke(
@@ -1211,6 +1215,8 @@ class InkCanvasView @JvmOverloads constructor(
                         background = page.background,
                         strokes = loadedStrokes,
                         images = loadedImages,
+                        problemId = page.problemId,
+                        scratch = page.scratch,
                     ),
                 )
             }
@@ -1266,6 +1272,8 @@ class InkCanvasView @JvmOverloads constructor(
                     id = page.id,
                     background = page.background,
                     images = page.images.toList(),
+                    problemId = page.problemId,
+                    scratch = page.scratch,
                 )
             },
             canvasWidth = PORTRAIT_SHEET_WIDTH,
@@ -1541,14 +1549,30 @@ class InkCanvasView @JvmOverloads constructor(
         return nextTemplate
     }
 
-    fun addPage(toast: String? = null): Int = addPageInternal(toast = toast, clearSel = true)
+    /** Adds a page at the end and shows it. By default a page added from a scratch continues that scratch. */
+    fun addPage(toast: String? = null, tag: ScratchTag = activeScratchTag()): Int =
+        addPageInternal(toast = toast, clearSel = true, tag = tag)
 
-    private fun addPageInternal(toast: String? = null, clearSel: Boolean): Int {
+    /** What the visible page answers. */
+    fun activeScratchTag(): ScratchTag = currentPage().let { ScratchTag(it.problemId, it.scratch) }
+
+    /** What every page answers, in page order, and whether it is still empty. */
+    fun scratchPages(): List<ScratchPage> = pages.mapIndexed { index, page ->
+        ScratchPage(index, ScratchTag(page.problemId, page.scratch), hasInk = page.strokes.isNotEmpty())
+    }
+
+    private fun addPageInternal(
+        toast: String? = null,
+        clearSel: Boolean,
+        tag: ScratchTag = activeScratchTag(),
+    ): Int {
         val nextIndex = pages.size
         val newPage = MutablePage(
             id = "page-${UUID.randomUUID().toString().take(8)}",
             background = currentPage().background,
             strokes = mutableListOf(),
+            problemId = tag.problemId,
+            scratch = tag.scratch,
         )
         pages.add(newPage)
         activePageIndex = nextIndex
@@ -1558,7 +1582,7 @@ class InkCanvasView @JvmOverloads constructor(
         val (canUndo, canRedo) = undoRedoPair()
         onPageChanged?.invoke(activePageIndex, pages.size, toast)
         onUndoRedoStateChanged?.invoke(canUndo, canRedo)
-        onPageAdded?.invoke(newPage.id, newPage.background)
+        onPageAdded?.invoke(newPage.id, newPage.background, tag)
         onPageSelectedByUser?.invoke(activePageIndex)
         onDocumentMutated?.invoke()
         return activePageIndex

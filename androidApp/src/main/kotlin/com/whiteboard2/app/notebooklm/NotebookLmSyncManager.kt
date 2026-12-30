@@ -70,7 +70,7 @@ class NotebookLmSyncManager(
                 notebook = manifest.notebooks.first { it.id == notebookId }
             }
 
-            val pendingSources = notebook.sources.filter { it.externalSourceId.isBlank() }
+            val pendingSources = notebook.pdfSources.filter { it.externalSourceId.isBlank() }
             _progress.update {
                 it.copy(
                     uploadedCount = 0,
