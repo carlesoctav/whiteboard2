@@ -210,6 +210,13 @@ fun Route.installSyncRoutes(service: SyncService, options: SyncRouteOptions = Sy
             if (session.writerEpoch != auth.vault.writerEpoch) {
                 throw SyncException(409, "STALE_WRITER_EPOCH", currentEpoch = auth.vault.writerEpoch)
             }
+            if (session.status == "published") {
+                if (session.sha256 != req.sha256) {
+                    throw SyncException(400, "HASH_MISMATCH", "Session sha256 mismatch")
+                }
+                call.respondWire(BootstrapStatusResponse.serializer(), session.toWireStatus())
+                return@handleSyncOp
+            }
             val assembled = service.assembleBootstrapSession(
                 sessionId = sessionId,
                 totalChunks = session.totalChunks,
@@ -219,11 +226,12 @@ fun Route.installSyncRoutes(service: SyncService, options: SyncRouteOptions = Sy
             service.projector.publishBaseline(auth.vault.vaultId, session.writerEpoch, assembled, session.baseSeq)
             val published = service.store.markBootstrapPublished(sessionId, req.sha256, req.headSeq)
             service.cleanupBootstrapStage(sessionId)
+            val currentHeadSeq = service.store.getVault(auth.vault.vaultId).headSeq
             service.eventBus.emit(
                 SyncEvent.Head(
                     vaultId = auth.vault.vaultId,
                     writerEpoch = published.writerEpoch,
-                    headSeq = published.headSeq,
+                    headSeq = currentHeadSeq,
                     writerDeviceId = auth.device.deviceId,
                 ),
             )

@@ -14,7 +14,7 @@ description: |
 - `wb context`, `wb ls` and `wb render` read the copy on this computer. They work offline.
 - All other commands run on the user's 2Sigma server. `wb help` lists them.
 
-A notebook has PDFs and notes. A note has a type: note, quiz, review or missing semester. It can have problems and explanations, and each problem has its own pages for the user's work.
+A notebook has PDFs and notes. A note has a type: note, quiz, review or missing-semester. It can have problems and explanations, and each problem has its own pages for the user's work.
 
 ## Look at the handwriting
 
@@ -22,7 +22,7 @@ A notebook has PDFs and notes. A note has a type: note, quiz, review or missing 
 wb context [--source android|local]
 wb ls [--source android|local]
 wb render [--source android|local] [--notebook <name|id>] [--note <name|id>] [--problem <title|id>] \
-          [--page <N|start-end|a,b-c>] [--theme dark|light] [-o <path.png>]
+          [--page <N|start-end|a,b-c|all>] [--theme dark|light] [-o <path.png>]
 ```
 
 - `android` is the tablet's copy, and the default when there is one. `local` is the desktop's own notebooks.

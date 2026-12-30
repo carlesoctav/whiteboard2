@@ -62,7 +62,9 @@ private fun ToolContext.sourceOf(view: ToolContext.View, notebook: Notebook, arg
         val pdf = notebook.sources.firstOrNull { it.sha256 == newSha } ?: notebook.activeSource
         requireNotNull(pdf) { "The notebook '${notebook.name}' has no PDF, so source_page points to nothing. Add the PDF first." }
         val pages = pdf.pageCount
-        require(newPage >= 1 && (pages == 0 || newPage <= pages)) { "source_page must be between 1 and $pages for '${pdf.name}'" }
+        require(newPage >= 1 && (pages == 0 || newPage <= pages)) {
+            if (pages > 0) "source_page must be between 1 and $pages for '${pdf.name}'" else "source_page must be at least 1 for '${pdf.name}'"
+        }
         // Without a name it is the PDF that is open now. Another may be open when the student gets here.
         return pdf.sha256 to newPage
     }
@@ -80,7 +82,10 @@ private fun place(read: WbReader, item: Item, position: Int?): List<WbOpPayload>
     val now = item.updatedAt
     val order = others.toMutableList().apply { add((position - 1).coerceAtMost(size), item) }
     return order.withIndex().filter { (i, it) -> it.id == item.id || it.position != i }
-        .map { (i, it) -> WbOpPayload.UpsertItem(it.copy(position = i, updatedAt = now, marks = emptyList())) }
+        .map { (i, it) ->
+            val updatedAt = if (it.id == item.id) now else maxOf(now, it.updatedAt + 1)
+            WbOpPayload.UpsertItem(it.copy(position = i, updatedAt = updatedAt, marks = emptyList()))
+        }
 }
 
 private fun JsonObjectBuilder.putCheck(checks: Map<String, CheckedTypst>) {
@@ -378,7 +383,8 @@ private fun Server.registerDelete(context: ToolContext, send: SendChange, type: 
                 check(problemNow(read, found)?.writtenPages.let { it == null || it == 0 }) {
                     "The student has written on '${found.item.title}', so it can't be deleted."
                 }
-                listOf(WbOpPayload.DeleteItem(found.item.id, System.currentTimeMillis()))
+                val deletedAt = maxOf(System.currentTimeMillis(), read.item(found.item.id)?.updatedAt ?: 0L)
+                listOf(WbOpPayload.DeleteItem(found.item.id, deletedAt))
             }
             result {
                 put("deleted", true)

@@ -92,7 +92,7 @@ fun ItemsLayer(
                 onOpenSource = onOpenSource,
                 onClose = onClose,
             )
-            ItemsPage(items, index, isDark, onShowItem, { onOpenProblem(item) }) { target ->
+            ItemsPage(items, index, isDark, onShowItem, { if (item.type == ItemType.PROBLEM) onOpenProblem(item) }) { target ->
                 when (target) {
                     PullTarget.SOURCE -> onOpenSource(item)
                     PullTarget.PAGE -> onClose()
@@ -122,6 +122,7 @@ private fun ItemsPage(
 
     val pullDistance = with(LocalDensity.current) { PULL_DISTANCE.toPx() }
     var pull by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(webView) { pull = 0f }
     val listener = object : ItemsWebView.Listener {
         override fun canTurn(direction: Int) = index + direction in items.indices
         override fun onTurn(direction: Int) {
@@ -139,8 +140,11 @@ private fun ItemsPage(
     val background = MaterialTheme.colorScheme.surface.toArgb()
 
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
-        val column = columnFor(maxWidth.value, LocalDensity.current.fontScale)
-        val webItems = remember(items, index, column, isDark) { itemsToDraw(items, index).map { webItem(it, column, isDark) } }
+        val fontScale = LocalDensity.current.fontScale
+        val column = if (maxWidth > 0.dp) columnFor(maxWidth.value, fontScale) else null
+        val webItems = remember(items, index, column, isDark) {
+            column?.let { c -> itemsToDraw(items, index).map { webItem(it, c, isDark) } }.orEmpty()
+        }
         if (webView != null) {
             key(webView) {
                 AndroidView(
@@ -151,10 +155,13 @@ private fun ItemsPage(
                     update = {
                         it.setBackgroundColor(background)
                         it.listener = listener
-                        it.show(webItems, column, isDark, colors)
+                        if (column != null && webItems.isNotEmpty()) it.show(webItems, column, isDark, colors, fontScale)
                     },
                     // The web view outlives this screen, and must not hold on to it.
-                    onRelease = { it.listener = null },
+                    onRelease = {
+                        it.listener = null
+                        pull = 0f
+                    },
                     // Follows the finger less and less, like the contents of the PDF reader.
                     modifier = Modifier.fillMaxSize().graphicsLayer {
                         translationY = pullDistance * pull / (abs(pull) + pullDistance)
@@ -212,7 +219,7 @@ private fun ItemPosition(
         },
     ) {
         if (items.size < 2) return@Canvas
-        val length = (size.width / items.size).coerceAtLeast(24.dp.toPx())
+        val length = (size.width / items.size).coerceAtLeast(24.dp.toPx()).coerceAtMost(size.width)
         drawRect(track)
         drawRect(thumb, topLeft = Offset((size.width - length) * index / (items.size - 1), 0f), size = Size(length, size.height))
     }

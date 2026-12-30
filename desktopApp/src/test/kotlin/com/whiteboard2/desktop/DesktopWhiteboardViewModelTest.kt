@@ -60,6 +60,8 @@ class DesktopWhiteboardViewModelTest {
         vm.onRemoteMessage(add("p1", "a"))
         vm.onRemoteMessage(SyncMessage.AddPage("p1", "p1/second", WbPaperTemplate.DOTS))
         vm.onRemoteMessage(add("p1", "b", page = 1))
+        vm.onRemoteMessage(SyncMessage.SetBackground("p1", 0, WbPaperTemplate.GRID))
+        assertEquals(listOf(WbPaperTemplate.GRID, WbPaperTemplate.GRID), vm.document.pages.map { it.background })
         assertEquals(listOf(listOf("a"), listOf("b")), vm.shown())
         vm.setActivePage(1)
         vm.onRemoteMessage(add("quiz", "c"))

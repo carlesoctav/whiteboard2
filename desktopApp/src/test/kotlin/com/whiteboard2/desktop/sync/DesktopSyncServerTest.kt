@@ -128,4 +128,39 @@ class DesktopSyncServerTest {
         assertEquals(CloseFrame.REFUSE to "Update 2Sigma on this computer.", tablet.closed.get(5, TimeUnit.SECONDS))
         assertEquals("Update 2Sigma on this computer.", assertIs<SyncConnectionState.Disconnected>(lastState()).error)
     }
+
+    @Test
+    fun `sendToTablet works immediately inside onDatabase callback`() {
+        val ready = CountDownLatch(1)
+        lateinit var localServer: DesktopSyncServer
+        localServer = DesktopSyncServer(
+            onDatabase = { _, _, _ ->
+                localServer.sendToTablet(SyncMessage.RequestSource("nb1", "sha-missing"))
+            },
+            onSyncMessage = {},
+            onState = { ready.countDown() },
+            port = 0,
+        )
+        localServer.start()
+        try {
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            val client = object : WebSocketClient(URI("ws://127.0.0.1:${localServer.port}")) {
+                val received = LinkedBlockingQueue<SyncMessage>()
+                override fun onOpen(handshake: ServerHandshake) = Unit
+                override fun onMessage(message: String) {
+                    received += ProtocolJson.decodeFromString(SyncMessage.serializer(), message)
+                }
+                override fun onClose(code: Int, reason: String, remote: Boolean) = Unit
+                override fun onError(ex: Exception) = Unit
+            }
+            assertTrue(client.connectBlocking(5, TimeUnit.SECONDS))
+            client.send(ProtocolJson.encodeToString(SyncMessage.serializer(), SyncMessage.Hello("tab", "Pad", WHITEBOARD_PROTOCOL_VERSION)))
+            assertIs<SyncMessage.Hello>(client.received.poll(5, TimeUnit.SECONDS))
+            client.send("ok".encodeToByteArray())
+            assertEquals(SyncMessage.RequestSource("nb1", "sha-missing"), client.received.poll(5, TimeUnit.SECONDS))
+            client.closeBlocking()
+        } finally {
+            localServer.stop(500)
+        }
+    }
 }

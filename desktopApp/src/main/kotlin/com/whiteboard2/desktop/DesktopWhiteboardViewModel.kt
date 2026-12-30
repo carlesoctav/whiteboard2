@@ -717,11 +717,22 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
             p.copy(images = p.images.filter { it.id != imageId })
         }
 
-    /** All pages of a note have the same paper. */
+    /** All pages of a note or problem have the same paper. */
     private fun applySetBackground(source: NotebookSource, docId: String, bg: WbPaperTemplate) {
         val db = db(source)
         val pages = db.document(docId)?.pages ?: return
-        db.apply(*pages.mapIndexed { i, page -> WbOpPayload.UpsertPage(page.id, i, noteId = docId, background = bg) }.toTypedArray(), touch(docId))
+        val isProblem = db.isProblem(docId)
+        db.apply(
+            *pages.mapIndexed { i, page ->
+                WbOpPayload.UpsertPage(
+                    page.id, i,
+                    noteId = docId.takeIf { !isProblem },
+                    problemId = docId.takeIf { isProblem },
+                    background = bg,
+                )
+            }.toTypedArray(),
+            touch(docId),
+        )
         if (viewing(source, docId)) document = document.copy(pages = document.pages.map { it.copy(background = bg) })
     }
 

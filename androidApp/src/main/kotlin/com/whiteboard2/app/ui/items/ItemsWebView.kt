@@ -19,6 +19,7 @@ import com.whiteboard2.app.ui.PageTurn
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import kotlin.math.roundToInt
 
 /** An origin of its own, which doesn't exist: every request to it is answered from assets/typst. */
 private const val HOST = "2sigma-items.invalid"
@@ -35,9 +36,10 @@ private const val FRAME_MS = 16L
 private val PageJson = Json { encodeDefaults = true }
 
 /** The packaged file that answers a request, and its type. Null when the request is refused. */
-internal fun assetFor(scheme: String?, host: String?, path: String?): Pair<String, String>? {
-    if (scheme != "https" || host != HOST || path == null || ".." in path) return null
-    val type = when (path.substringAfterLast('.')) {
+internal fun assetFor(scheme: String?, host: String?, path: String?, port: Int = -1): Pair<String, String>? {
+    if (scheme != "https" || host != HOST || port != -1 || path == null) return null
+    if (!path.startsWith("/") || ".." in path || '\\' in path || "//" in path) return null
+    val type = when (path.substringAfterLast('.', missingDelimiterValue = "")) {
         "html" -> "text/html"
         "js", "mjs" -> "text/javascript"
         "css" -> "text/css"
@@ -48,6 +50,25 @@ internal fun assetFor(scheme: String?, host: String?, path: String?): Pair<Strin
     }
     return "typst$path" to type
 }
+
+internal fun isOpenLink(scheme: String?, host: String?, path: String?, port: Int, render: Int): Boolean =
+    scheme == "https" && host == HOST && port == -1 && path == "$OPEN_PATH$render"
+
+internal fun pageScript(page: WebPage): String {
+    val json = PageJson.encodeToString(WebPage.serializer(), page)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    return "showItems($json)"
+}
+
+internal fun blockedResponse(): WebResourceResponse = WebResourceResponse(
+    "text/plain",
+    "utf-8",
+    403,
+    "Blocked",
+    mapOf("Content-Security-Policy" to CONTENT_POLICY, "X-Content-Type-Options" to "nosniff"),
+    ByteArrayInputStream(ByteArray(0)),
+)
 
 /**
  * Shows items, whose Typst is compiled inside this view, see assets/typst/page.js. The texts are
@@ -80,7 +101,13 @@ internal class ItemsWebView(
 
     var listener: Listener? = null
 
-    private data class Shown(val items: List<WebItem>, val column: Column, val dark: Boolean, val colors: Map<String, String>)
+    private data class Shown(
+        val items: List<WebItem>,
+        val column: Column,
+        val dark: Boolean,
+        val colors: Map<String, String>,
+        val textZoom: Int,
+    )
 
     private var shown: Shown? = null
     private var render = 0
@@ -92,6 +119,7 @@ internal class ItemsWebView(
         with(settings) {
             javaScriptEnabled = true
             javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
             domStorageEnabled = true // For the cache of finished pictures.
             allowFileAccess = false
             allowContentAccess = false
@@ -112,14 +140,22 @@ internal class ItemsWebView(
     }
 
     /** [items] as from [itemsToDraw]. */
-    fun show(items: List<WebItem>, column: Column, dark: Boolean, colors: Map<String, String>) {
-        val next = Shown(items, column, dark, colors)
+    fun show(
+        items: List<WebItem>,
+        column: Column,
+        dark: Boolean,
+        colors: Map<String, String>,
+        fontScale: Float = resources.configuration.fontScale,
+    ) {
+        if (items.isEmpty()) return
+        val textZoom = (100 * fontScale.coerceAtLeast(0.1f)).roundToInt()
+        val next = Shown(items, column, dark, colors, textZoom)
         if (shown == next) return
         shown = next
         render += 1
-        settings.textZoom = (100 * resources.configuration.fontScale).toInt()
+        settings.textZoom = textZoom
         val page = webPage(render, items, column, dark, colors)
-        pending = "showItems(${PageJson.encodeToString(WebPage.serializer(), page)})"
+        pending = pageScript(page)
         runPending()
     }
 
@@ -127,7 +163,14 @@ internal class ItemsWebView(
         val script = pending ?: return
         if (!ready || width == 0) return
         pending = null
-        evaluateJavascript(script) { if (turning != 0) slideInWhenDrawn() }
+        evaluateJavascript(script) {
+            if (turning != 0 && shown?.items?.firstOrNull()?.id != turningFromId) slideInWhenDrawn()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        runPending()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -135,15 +178,22 @@ internal class ItemsWebView(
         runPending()
     }
 
+    private val checkDrawn = Runnable { slideInWhenDrawn() }
+
     private fun slideInWhenDrawn() {
+        if (turning == 0 || !isAttachedToWindow) return
+        val targetRender = render
         evaluateJavascript("isDrawn()") { answer ->
             when {
-                turning == 0 -> Unit // It took too long.
-                answer != "true" -> postDelayed(::slideInWhenDrawn, FRAME_MS)
+                turning == 0 || !isAttachedToWindow -> Unit // It took too long or closed.
+                render != targetRender -> Unit // A newer show() will schedule its own check.
+                answer != "true" -> postDelayed(checkDrawn, FRAME_MS)
                 else -> postVisualStateCallback(
-                    render.toLong(),
+                    targetRender.toLong(),
                     object : VisualStateCallback() {
-                        override fun onComplete(requestId: Long) = slideIn()
+                        override fun onComplete(requestId: Long) {
+                            if (requestId == render.toLong()) slideIn()
+                        }
                     },
                 )
             }
@@ -159,6 +209,7 @@ internal class ItemsWebView(
 
     /** The direction of a turn that has slid out and whose new item isn't drawn yet, else 0. */
     private var turning = 0
+    private var turningFromId: String? = null
 
     @SuppressLint("ClickableViewAccessibility") // Taps are handled by the web page.
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -168,6 +219,7 @@ internal class ItemsWebView(
                 parent?.requestDisallowInterceptTouchEvent(true)
                 drag.down(event.rawX, event.rawY, atTop = !canScrollVertically(-1), atEnd = !canScrollVertically(1))
                 if (slidingOut || turning != 0) drag.ignore() else finishSlide()
+                velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain()
                 trackVelocity(event)
             }
@@ -192,7 +244,7 @@ internal class ItemsWebView(
                 when (drag.kind) {
                     ItemDrag.Kind.TURN -> {
                         val direction = directionOf(drag.dx)
-                        if (PageTurn.turns(drag.dx, velocity, width, density) && canTurn(direction)) turn(direction) else slideTo(0f)
+                        if (width > 0 && PageTurn.turns(drag.dx, velocity, width, density) && canTurn(direction)) turn(direction) else slideTo(0f)
                     }
                     ItemDrag.Kind.PULL_UP, ItemDrag.Kind.PULL_DOWN -> listener?.onPullReleased(drag.pull)
                     else -> Unit
@@ -235,6 +287,7 @@ internal class ItemsWebView(
 
     private fun turn(direction: Int) {
         slidingOut = true
+        turningFromId = shown?.items?.firstOrNull()?.id
         slideTo((-width * direction).toFloat()) {
             slidingOut = false
             turning = direction
@@ -248,9 +301,11 @@ internal class ItemsWebView(
 
     private fun slideIn() {
         removeCallbacks(slideInAnyway)
+        removeCallbacks(checkDrawn)
         val direction = turning
         if (direction == 0) return
         turning = 0
+        turningFromId = null
         translationX = (width * direction).toFloat()
         slideTo(0f)
     }
@@ -271,7 +326,9 @@ internal class ItemsWebView(
     /** A turn that was cut short because the reader closed must not leave the item out of view. */
     override fun onDetachedFromWindow() {
         removeCallbacks(slideInAnyway)
+        removeCallbacks(checkDrawn)
         turning = 0
+        turningFromId = null
         slidingOut = false
         finishSlide()
         endTouch()
@@ -280,12 +337,14 @@ internal class ItemsWebView(
 
     private inner class Client : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-            if (request.isForMainFrame && request.hasGesture() && isOpenLink(request.url)) listener?.onStatementTapped()
+            if (request.isForMainFrame && request.hasGesture() && !slidingOut && turning == 0 && isOpenLink(request.url)) {
+                listener?.onStatementTapped()
+            }
             return true
         }
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
-            asset(request.url) ?: WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            (if (request.method == "GET") asset(request.url) else null) ?: blockedResponse()
 
         override fun onPageFinished(view: WebView, url: String) {
             ready = true
@@ -299,16 +358,16 @@ internal class ItemsWebView(
         }
     }
 
-    private fun isOpenLink(uri: Uri) = uri.host == HOST && uri.path == "$OPEN_PATH$render"
+    private fun isOpenLink(uri: Uri) = isOpenLink(uri.scheme, uri.host, uri.path, uri.port, render)
 
     private fun asset(uri: Uri): WebResourceResponse? {
-        val (file, type) = assetFor(uri.scheme, uri.host, uri.path) ?: return null
+        val (file, type) = assetFor(uri.scheme, uri.host, uri.path, uri.port) ?: return null
         val content = try {
             context.assets.open(file)
         } catch (_: IOException) {
             return null
         }
-        val headers = mapOf("Content-Security-Policy" to CONTENT_POLICY)
+        val headers = mapOf("Content-Security-Policy" to CONTENT_POLICY, "X-Content-Type-Options" to "nosniff")
         // An encoding would end up in the type, and WebAssembly only accepts the bare one.
         return WebResourceResponse(type, if (type.startsWith("text/")) "utf-8" else null, 200, "OK", headers, content)
     }

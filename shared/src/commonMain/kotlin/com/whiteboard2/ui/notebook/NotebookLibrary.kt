@@ -36,6 +36,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
@@ -78,6 +79,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -253,6 +255,7 @@ fun NotebookLibrary(
                         } else {
                             { dialog = LibraryDialog.RemoveSource(notebook, it) }
                         },
+                        shape = if (twoPane) MaterialTheme.shapes.extraLarge else RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
                         modifier = modifier,
                     )
                 }
@@ -541,6 +544,7 @@ private fun NotebookDetail(
     onAddSource: (() -> Unit)?,
     onOpenSource: ((Source) -> Unit)?,
     onRemoveSource: ((Source) -> Unit)?,
+    shape: Shape = MaterialTheme.shapes.extraLarge,
     modifier: Modifier = Modifier,
 ) {
     val problems = notebook.problems
@@ -555,12 +559,12 @@ private fun NotebookDetail(
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = MaterialTheme.shapes.extraLarge,
+        shape = shape,
         modifier = modifier,
     ) {
         Column(Modifier.padding(top = 20.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -584,7 +588,7 @@ private fun NotebookDetail(
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = 200.dp),
-                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 24.dp),
+                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 24.dp),
                 horizontalArrangement = Arrangement.spacedBy(CardGap),
                 modifier = Modifier.fillMaxSize(),
             ) {

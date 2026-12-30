@@ -872,12 +872,23 @@ class InkCanvasView @JvmOverloads constructor(
             val pageIdx = pageIndexById(activeStroke.pageId)
             if (pageIdx >= 0) onWetStrokeEnd?.invoke(ref(pageIdx), activeStroke.id)
         }
-        val unfinished = pendingWetStrokes.settle().values + listOfNotNull(activeStroke)
+        val settled = pendingWetStrokes.settle()
+        val unfinished = settled.values + listOfNotNull(activeStroke)
         commitWetStrokes(unfinished.mapNotNull { meta -> strokeFromRecordedInputs(meta)?.let { meta to it } })
+        if (settled.isNotEmpty()) {
+            val finishedKeys = inProgressStrokesView.getFinishedStrokes().keys
+            val removable = settled.keys.filterTo(HashSet()) { it in finishedKeys }
+            if (removable.isNotEmpty()) {
+                inProgressStrokesView.removeFinishedStrokes(removable)
+                removable.forEach { pendingWetStrokes.onHandoff(it) }
+            }
+        }
         if (activeId != null) onWritingStateChanged?.invoke(false)
     }
 
     private fun strokeFromRecordedInputs(meta: PendingWetStroke): Stroke? {
+        val rawUnitCm = meta.viewScale * 2.54f / resources.displayMetrics.xdpi
+        val unitCm = if (rawUnitCm.isFinite() && rawUnitCm > 0f) rawUnitCm else StrokeInput.NO_STROKE_UNIT_LENGTH
         val inputs = buildRecordedInputBatch(
             points = meta.inputs,
             toolType = when (meta.toolType) {
@@ -885,7 +896,7 @@ class InkCanvasView @JvmOverloads constructor(
                 MotionEvent.TOOL_TYPE_MOUSE -> InputToolType.MOUSE
                 else -> InputToolType.TOUCH
             },
-            strokeUnitLengthCm = meta.viewScale * 2.54f / resources.displayMetrics.xdpi,
+            strokeUnitLengthCm = unitCm,
         ) ?: return null
         val brush = createInkBrush(
             tool = meta.tool,
@@ -978,6 +989,7 @@ class InkCanvasView @JvmOverloads constructor(
         val staleFinished = inProgressStrokesView.getFinishedStrokes()
         if (staleFinished.isNotEmpty()) {
             inProgressStrokesView.removeFinishedStrokes(staleFinished.keys)
+            staleFinished.keys.forEach { pendingWetStrokes.onHandoff(it) }
         }
         pendingWetStrokes.clear()
         if (finishedListenerRegistered) {
@@ -1121,6 +1133,7 @@ class InkCanvasView @JvmOverloads constructor(
         val staleFinished = inProgressStrokesView.getFinishedStrokes()
         if (staleFinished.isNotEmpty()) {
             inProgressStrokesView.removeFinishedStrokes(staleFinished.keys)
+            staleFinished.keys.forEach { pendingWetStrokes.onHandoff(it) }
         }
         activeInProgressStrokeId?.let { pendingWetStrokes.cancel(it) }
         pendingWetStrokes.settle()
@@ -1421,6 +1434,7 @@ class InkCanvasView @JvmOverloads constructor(
     fun canRedo(): Boolean = undoRedoPair().second
 
     fun undo(): Boolean {
+        commitPendingStrokes()
         if (stepImageHistory(isUndo = true)) return true
         val page = currentPage()
         val pageIdx = activePageIndex
@@ -1466,6 +1480,7 @@ class InkCanvasView @JvmOverloads constructor(
     }
 
     fun redo(): Boolean {
+        commitPendingStrokes()
         if (stepImageHistory(isUndo = false)) return true
         val page = currentPage()
         val pageIdx = activePageIndex
@@ -1550,6 +1565,7 @@ class InkCanvasView @JvmOverloads constructor(
 
     private fun addPageInternal(toast: String? = null, clearSel: Boolean): Int {
         if (!hasDocument) return activePageIndex
+        commitPendingStrokes()
         val nextIndex = pages.size
         val newPage = MutablePage(
             id = newPageId(),
@@ -1573,6 +1589,7 @@ class InkCanvasView @JvmOverloads constructor(
     fun selectPage(index: Int, toast: String? = null): Int {
         val clamped = index.coerceIn(0, pages.lastIndex)
         if (clamped != activePageIndex) {
+            commitPendingStrokes()
             activePageIndex = clamped
             clearImageSelection()
             dryInkView.invalidate()
@@ -3069,6 +3086,7 @@ class InkCanvasView @JvmOverloads constructor(
             val removable = finishedIdsToDrop.filterTo(HashSet()) { it in finishedKeys }
             if (removable.isNotEmpty()) {
                 inProgressStrokesView.removeFinishedStrokes(removable)
+                removable.forEach { pendingWetStrokes.onHandoff(it) }
             }
         }
         return canceledActive

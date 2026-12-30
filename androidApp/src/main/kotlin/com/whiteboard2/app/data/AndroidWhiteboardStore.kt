@@ -85,8 +85,16 @@ class AndroidWhiteboardStore(private val db: LocalDatabase) {
         db.file.readBytes()
     }
 
-    /** Writes a copy of `whiteboard.db` to [destFile] without the outbox, which is only for this tablet. */
-    fun exportCleanSnapshotFile(destFile: File): File = synchronized(dbLock) {
+    /**
+     * Writes a copy of `whiteboard.db` to [destFile] without the outbox, which is only for this tablet.
+     * When [startRecordingOutbox] is true, clears the outbox and turns on [recordOutboxOps] under
+     * [dbLock] right alongside the snapshot so there is zero overlap and zero gap between baseline and tail.
+     */
+    fun exportCleanSnapshotFile(destFile: File, startRecordingOutbox: Boolean = false): File = synchronized(dbLock) {
+        if (startRecordingOutbox) {
+            db.exec("DELETE FROM sync_outbox")
+            recordOutboxOps = true
+        }
         db.checkpoint()
         destFile.parentFile?.mkdirs()
         db.file.copyTo(destFile, overwrite = true)
@@ -430,8 +438,10 @@ class AndroidWhiteboardStore(private val db: LocalDatabase) {
                     noteRow(WbOpApplier.hubNoteId(op.notebookId))?.let(::record)
                 }
                 SourceOpType.ATTACH_SOURCE -> notebook(op.notebookId)?.let { nb ->
-                    nb.sources.firstOrNull { it.sha256 == op.sha256 }?.let { record(WbOpPayload.UpsertSource(nb.id, it)) }
-                    record(WbOpPayload.SetActiveSource(nb.id, nb.activeSourceSha256, op.createdAt))
+                    nb.sources.firstOrNull { it.sha256 == op.sha256 }?.let {
+                        record(WbOpPayload.UpsertSource(nb.id, it))
+                        record(WbOpPayload.SetActiveSource(nb.id, nb.activeSourceSha256, op.createdAt))
+                    }
                 }
                 SourceOpType.CHANGE -> {
                     record(op.change!!)

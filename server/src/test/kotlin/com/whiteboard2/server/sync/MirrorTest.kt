@@ -302,6 +302,178 @@ class MirrorTest {
         assertEquals("Second", vault.read { it.item("p") }!!.body)
     }
 
+    @Test
+    fun `historical hub ops pulled from zero and echoed back stay idempotent without duplicates or resurrection`() {
+        // Seed hub ops before a new tablet claims setup and keeps lastSourceSeq = 0.
+        val pdfSha = "b".repeat(64)
+        service.projector.appendCreateNotebookSourceOp(vault.vaultId, "nb-ai", "Topology", "#34D399")
+        service.projector.appendAttachSourceOp(vault.vaultId, "nb-ai", pdfSha, "munkres.pdf", 500)
+        val quiz = WbOpPayload.UpsertNote("note-q1", "nb-ai", "Quiz 1", NoteType.QUIZ, updatedAt = 10)
+        val p1v1 = problem("p1", "note-q1", "Original", at = 20)
+        val p1v2 = p1v1.copy(body = "Edited", updatedAt = 30)
+        val exp = Item("e1", "note-q1", ItemType.EXPLANATION, "Note E1", "Recall open sets.", createdAt = 40, updatedAt = 40)
+        val mark = Mark("m1", "p1", Verdict.CORRECT, "Nice proof.", 50)
+        service.projector.change(vault.vaultId, "nb-ai") {
+            listOf(
+                quiz,
+                WbOpPayload.UpsertItem(p1v1),
+                WbOpPayload.UpsertItem(p1v2),
+                WbOpPayload.UpsertItem(exp),
+                WbOpPayload.DeleteItem("e1", 60),
+                WbOpPayload.AddMark(mark),
+                WbOpPayload.UnlockSolution("p1", 70),
+            )
+        }
+
+        // New tablet publishes its own baseline (without the hub's notebook/items), then pulls from sourceSeq = 0.
+        val baseline = tablet(
+            WbOpPayload.UpsertNotebook("nb-default", "Quick Notes", updatedAt = 1),
+            WbOpPayload.UpsertNote("sec-quick-notes", "nb-default", "Notes", updatedAt = 1),
+        )
+        publish(baseline)
+
+        val pulled = service.store.pullSourceOps(vault.vaultId, 0, 100).ops.map {
+            InternetSyncJson.decodeFromString(SourceOpEnvelope.serializer(), it.payloadJson)
+        }
+        assertEquals(9, pulled.size)
+
+        // Simulate AndroidWhiteboardStore.applyHub echoing every historical source op back as writer tail ops.
+        // Push the UpsertItem(exp) before DeleteItem(exp) in a separate batch to prove a hub-deleted item is never resurrected.
+        vault.push(
+            WbOpPayload.UpsertNotebook("nb-ai", "Topology", "#34D399", origin = "mcp", updatedAt = 10),
+            WbOpPayload.UpsertNote(WbOpApplier.hubNoteId("nb-ai"), "nb-ai", "Notes", updatedAt = 10),
+            WbOpPayload.UpsertSource("nb-ai", com.whiteboard2.model.Source(pdfSha, "munkres.pdf", "pdf", 500, origin = "mcp")),
+            WbOpPayload.SetActiveSource("nb-ai", pdfSha, 10),
+            quiz,
+            WbOpPayload.UpsertItem(p1v1),
+            WbOpPayload.UpsertItem(p1v2),
+            WbOpPayload.UpsertItem(exp),
+        )
+        // Even before DeleteItem is echoed, e1 must remain deleted in the mirror.
+        assertNull(vault.read { it.item("e1") })
+
+        vault.push(
+            WbOpPayload.DeleteItem("e1", 60),
+            WbOpPayload.AddMark(mark),
+            WbOpPayload.UnlockSolution("p1", 70),
+        )
+
+        // Verify exact row counts (no duplicates) and preserved state.
+        service.mirrorAccess.openReadOnlyConnection(vault.vaultId).use { conn ->
+            val db = JdbcSqlDb(conn)
+            fun count(table: String) = db.query("SELECT COUNT(*) FROM $table") { it.int(0) }.single()
+            assertEquals(2, count("notebooks"))
+            assertEquals(3, count("notes"))
+            assertEquals(1, count("sources"))
+            assertEquals(2, count("items"))
+            assertEquals(1, count("problems"))
+            assertEquals(1, count("marks"))
+            assertEquals(4, count("pages")) // 3 notes + 1 problem
+        }
+        val itemP1 = vault.read { it.item("p1") }!!
+        assertEquals("Edited", itemP1.body)
+        assertEquals(70L, itemP1.solutionUnlockedAt)
+        assertEquals(listOf("m1"), itemP1.marks.map { it.id })
+        assertNull(vault.read { it.item("e1") })
+    }
+
+    @Test
+    fun `ops present in both baseline snapshot and outbox tail stay idempotent`() {
+        val page0 = firstPageId("n")
+        val s0 = lineStroke("s0")
+        val s1 = lineStroke("s1")
+        val s2 = lineStroke("s2")
+
+        // Tablet turns on recordOutboxOps before exporting baseline: these ops land in both baseline and tail.
+        val baseline = tablet(
+            WbOpPayload.UpsertNotebook("nb", "Analysis", updatedAt = 1),
+            WbOpPayload.UpsertNote("n", "nb", "Chapter 1", updatedAt = 1),
+            WbOpPayload.UpsertPage("p1", 1, noteId = "n"),
+            WbOpPayload.UpsertPage("p2", 2, noteId = "n"),
+            WbOpPayload.AddStrokes(page0, listOf(s0), startZOrder = 0),
+            WbOpPayload.AddStrokes("p2", listOf(s1), startZOrder = 0),
+            WbOpPayload.DeletePage("p1", 10),
+        )
+        publish(baseline)
+
+        // Tail replays the overlapping ops plus a new stroke drawn during upload, and a RestorePage repeated twice.
+        vault.push(
+            WbOpPayload.AddStrokes(page0, listOf(s0), startZOrder = 0),
+            WbOpPayload.AddStrokes("p2", listOf(s1), startZOrder = 0),
+            WbOpPayload.DeletePage("p1", 10),
+            WbOpPayload.AddStrokes("p2", listOf(s2), startZOrder = 1),
+        )
+        assertEquals(listOf(page0, "p2"), vault.read { r -> r.document("n")!!.pages.map { it.id } })
+        assertEquals(listOf(listOf("s0"), listOf("s1", "s2")), strokes("n"))
+        service.mirrorAccess.openReadOnlyConnection(vault.vaultId).use { conn ->
+            val db = JdbcSqlDb(conn)
+            val liveIndexes = db.query("SELECT id, page_index FROM pages WHERE note_id = 'n' AND deleted_at = 0 ORDER BY page_index") {
+                it.string(0) to it.int(1)
+            }
+            assertEquals(listOf(page0 to 0, "p2" to 1), liveIndexes)
+            assertEquals(3, db.query("SELECT COUNT(*) FROM strokes") { it.int(0) }.single())
+        }
+
+        // Restoring p1 twice (e.g. baseline + overlapping tail) leaves contiguous indexes 0, 1, 2.
+        vault.push(WbOpPayload.RestorePage("p1"), WbOpPayload.RestorePage("p1"))
+        service.mirrorAccess.openReadOnlyConnection(vault.vaultId).use { conn ->
+            val db = JdbcSqlDb(conn)
+            val liveIndexes = db.query("SELECT id, page_index FROM pages WHERE note_id = 'n' AND deleted_at = 0 ORDER BY page_index") {
+                it.string(0) to it.int(1)
+            }
+            assertEquals(listOf(page0 to 0, "p1" to 1, "p2" to 2), liveIndexes)
+        }
+    }
+
+    @Test
+    fun `baseline with deleted pages followed by live note pages and deleted plus live problem pages`() {
+        val noteFirst = firstPageId("n")
+        val probFirst = firstPageId("p")
+        val baseline = tablet(
+            WbOpPayload.UpsertNotebook("nb", "Analysis", updatedAt = 1),
+            WbOpPayload.UpsertNote("n", "nb", "Chapter 1", updatedAt = 100),
+            WbOpPayload.AddStrokes(noteFirst, listOf(lineStroke("n-del-ink"))),
+            WbOpPayload.UpsertPage("n-live-a", 1, noteId = "n"),
+            WbOpPayload.AddStrokes("n-live-a", listOf(lineStroke("n-a-ink"))),
+            WbOpPayload.UpsertPage("n-live-b", 2, noteId = "n"),
+            WbOpPayload.AddStrokes("n-live-b", listOf(lineStroke("n-b-ink"))),
+            WbOpPayload.DeletePage(noteFirst, 110),
+            WbOpPayload.UpsertItem(problem("p", "n", at = 120)),
+            WbOpPayload.AddStrokes(probFirst, listOf(lineStroke("p-del-ink"))),
+            WbOpPayload.UpsertPage("p-live-a", 1, problemId = "p"),
+            WbOpPayload.AddStrokes("p-live-a", listOf(lineStroke("p-a-ink"))),
+            WbOpPayload.UpsertPage("p-live-b", 2, problemId = "p"),
+            WbOpPayload.DeletePage(probFirst, 130),
+            WbOpPayload.SetActiveState(docId = "p", workedAt = 140),
+        )
+        publish(baseline)
+
+        val manifest = vault.read { it.manifest() }
+        val noteMeta = manifest.notebooks.single().notes.single()
+        assertEquals(2, noteMeta.pageCount, "deleted pages and problem pages must not count toward note pageCount")
+        val probMeta = noteMeta.items.single()
+        assertEquals(1, probMeta.writtenPages, "deleted problem page must not count toward writtenPages")
+
+        assertEquals(listOf("n-live-a", "n-live-b"), vault.read { r -> r.document("n")!!.pages.map { it.id } })
+        assertEquals(listOf(listOf("n-a-ink"), listOf("n-b-ink")), strokes("n"))
+        assertEquals(noteFirst to 1, vault.read { it.deletedPages("n") }.single().let { it.id to it.strokeCount })
+
+        assertEquals(listOf("p-live-a", "p-live-b"), vault.read { r -> r.document("p")!!.pages.map { it.id } })
+        assertEquals(listOf(listOf("p-a-ink"), emptyList()), strokes("p"))
+        assertEquals(probFirst to 1, vault.read { it.deletedPages("p") }.single().let { it.id to it.strokeCount })
+
+        val recentIds = vault.read { it.recentPages(10) }.map { it.pageId }.toSet()
+        assertTrue(noteFirst !in recentIds && probFirst !in recentIds)
+        assertTrue("n-live-a" in recentIds && "p-live-a" in recentIds)
+
+        // Restoring both deleted pages puts them back at index 0 with ink intact and shifts live pages cleanly.
+        vault.push(WbOpPayload.RestorePage(noteFirst), WbOpPayload.RestorePage(probFirst))
+        assertEquals(listOf(noteFirst, "n-live-a", "n-live-b"), vault.read { r -> r.document("n")!!.pages.map { it.id } })
+        assertEquals(listOf(listOf("n-del-ink"), listOf("n-a-ink"), listOf("n-b-ink")), strokes("n"))
+        assertEquals(listOf(probFirst, "p-live-a", "p-live-b"), vault.read { r -> r.document("p")!!.pages.map { it.id } })
+        assertEquals(listOf(listOf("p-del-ink"), listOf("p-a-ink"), emptyList()), strokes("p"))
+    }
+
     /** Set WB_REAL_MIRROR to a copy of a mirror to try the move on real notes. */
     @Test
     fun `moves a real mirror`() {

@@ -463,9 +463,13 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
     }
 
     fun dismissNotebooksDrawer() = _uiState.update { it.copy(showNotebooksDrawer = false) }
-    fun openMirrorModal() = _uiState.update { it.copy(showMirrorModal = true, showInternetSyncModal = false) }
+    fun openMirrorModal() {
+        canvas?.commitPendingStrokes()
+        _uiState.update { it.copy(showMirrorModal = true, showInternetSyncModal = false) }
+    }
     fun dismissMirrorModal() = _uiState.update { it.copy(showMirrorModal = false) }
     fun openInternetSyncModal() {
+        canvas?.commitPendingStrokes()
         _uiState.update { it.copy(showInternetSyncModal = true, showMirrorModal = false) }
         if (internetSyncClient.state.value.credentials.isPaired) {
             refreshInternetDevices()
@@ -501,7 +505,15 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
     fun openProblem(notebookId: String, noteId: String, problemId: String) {
         dismissNotebooksDrawer()
         launchChange {
-            if (switcher.wanted?.noteId != noteId) openNote(notebookId, noteId)
+            if (switcher.wanted?.noteId != noteId) {
+                val manifest = readNotes { store.setActiveNote(notebookId, noteId) }
+                _uiState.update { it.copy(notebooks = manifest.notebooks) }
+                syncClient.send(SyncMessage.SelectNote(manifest.activeNotebookId, manifest.activeNoteId))
+                if (manifest.activeNoteId != noteId) {
+                    openDoc(DocKey(manifest.activeNotebookId, manifest.activeNoteId))
+                    return@launchChange
+                }
+            }
             openDoc(DocKey(notebookId, noteId, problemId))
         }
     }
@@ -549,7 +561,7 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
      */
     fun openNotebookSource(notebookId: String, sourceSha256: String, onReady: () -> Unit) = launchChange {
         if (notebookId != _uiState.value.activeNotebookId) {
-            val notebook = _uiState.value.notebooks.first { it.id == notebookId }
+            val notebook = _uiState.value.notebooks.firstOrNull { it.id == notebookId } ?: return@launchChange
             openNote(notebookId, notebook.notes.firstOrNull()?.id.orEmpty())
         }
         changeSources(notebookId) { store.selectNotebookSource(notebookId, sourceSha256) }
@@ -629,6 +641,17 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
                 showSnackbar("This problem isn't there any more.")
                 openDoc(key.copy(problemId = null))
             } else {
+                val current = switcher.wanted
+                if (current != null) {
+                    _uiState.update {
+                        it.copy(
+                            activeNotebookId = current.notebookId,
+                            activeNoteId = current.noteId,
+                            activeProblemId = current.problemId,
+                        )
+                    }
+                    loadItems()
+                }
                 showSnackbar("Couldn't open this note.")
             }
             return
@@ -654,6 +677,7 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
     fun dismissDeletedPages() = _uiState.update { it.copy(deletedPages = null) }
 
     fun restorePage(pageId: String) = launchChange {
+        canvas?.commitPendingStrokes()
         val restored = readNotes { store.restorePage(pageId) } ?: return@launchChange
         if (shownDocId == restored.docId) {
             canvas?.insertPage(restored.index, restored.page.toInk())
@@ -871,7 +895,7 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
             is SyncMessage.RenameNotebook -> inboundNotebooks { store.renameNotebook(message.notebookId, message.name) }
             is SyncMessage.DeleteNotebook -> inboundNotebooks { store.deleteNotebook(message.notebookId) }
             is SyncMessage.CreateNote -> inboundNotebooks {
-                store.createNote(message.notebookId, message.name, id = message.id)
+                store.createNote(message.notebookId, message.name, type = message.type, id = message.id)
             }
             is SyncMessage.RenameNote -> inboundNotebooks { store.renameNote(message.noteId, message.name) }
             is SyncMessage.DeleteNote -> inboundNotebooks { store.deleteNote(message.noteId) }

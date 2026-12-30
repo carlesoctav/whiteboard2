@@ -7,8 +7,14 @@ import com.whiteboard2.app.data.line
 import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.firstPageId
+import com.whiteboard2.sync.wire.BootstrapDeclareResponse
+import com.whiteboard2.sync.wire.BootstrapStatusResponse
+import com.whiteboard2.sync.wire.DeviceListResponse
 import com.whiteboard2.sync.wire.DeviceRole
+import com.whiteboard2.sync.wire.EpochTransitionResponse
 import com.whiteboard2.sync.wire.InternetSyncJson
+import com.whiteboard2.sync.wire.InvitationCodec
+import com.whiteboard2.sync.wire.SetupClaimResponse
 import com.whiteboard2.sync.wire.SourceOpEnvelope
 import com.whiteboard2.sync.wire.SourceOpType
 import com.whiteboard2.sync.wire.SyncPaths
@@ -25,6 +31,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 
 /** The tablet's sync against a small server. */
 class HubSyncTest {
@@ -33,7 +40,10 @@ class HubSyncTest {
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     private val messages = CopyOnWriteArrayList<String>()
     private val pushed = CopyOnWriteArrayList<String>()
+    private val requestOrder = CopyOnWriteArrayList<String>()
+    private val onBootstrapChunk = AtomicReference<(() -> Unit)?>(null)
     private var protocol = 2
+    private var claimSourceSeq = 0L
     private var hubOps = listOf<Pair<Long, String>>()
     private lateinit var store: AndroidWhiteboardStore
     private lateinit var prefs: InMemorySharedPreferences
@@ -50,9 +60,81 @@ class HubSyncTest {
         answer("/") { _, _ -> 500 to "{}" }
         answer(SyncPaths.FEATURES) { _, _ -> 200 to """{"protocol_version":$protocol}""" }
         answer(SyncPaths.TAIL) { request, _ ->
+            requestOrder += "tail"
             pushed += request
-            200 to InternetSyncJson.encodeToString(TailAppendResponse.serializer(), TailAppendResponse(writerEpoch = 1L, headSeq = 5L, accepted = emptyList()))
+            200 to InternetSyncJson.encodeToString(TailAppendResponse.serializer(), TailAppendResponse(writerEpoch = 2L, headSeq = 5L, accepted = emptyList()))
         }
+        answer(SyncPaths.BOOTSTRAP_CLAIM) { _, _ ->
+            requestOrder += "claim"
+            200 to InternetSyncJson.encodeToString(
+                SetupClaimResponse.serializer(),
+                SetupClaimResponse(
+                    tenantId = "t1",
+                    vaultId = "aa".repeat(32),
+                    deviceId = "d-claim",
+                    deviceToken = "tok-claim",
+                    role = DeviceRole.WRITER,
+                    writerEpoch = 1L,
+                    headSeq = 0L,
+                    sourceSeq = claimSourceSeq,
+                ),
+            )
+        }
+        answer(SyncPaths.PROMOTE) { _, _ ->
+            requestOrder += "promote"
+            200 to InternetSyncJson.encodeToString(
+                EpochTransitionResponse.serializer(),
+                EpochTransitionResponse(
+                    vaultId = "aa".repeat(32),
+                    activeWriterDeviceId = "d",
+                    writerEpoch = 2L,
+                    headSeq = 4L,
+                ),
+            )
+        }
+        answer(SyncPaths.BOOTSTRAP_DECLARE) { _, _ ->
+            requestOrder += "bootstrap_declare"
+            200 to InternetSyncJson.encodeToString(
+                BootstrapDeclareResponse.serializer(),
+                BootstrapDeclareResponse(
+                    sessionId = "sess-1",
+                    writerEpoch = 2L,
+                    chunkSize = 4 * 1024 * 1024,
+                    totalChunks = 1,
+                    uploadedChunks = emptyList(),
+                    expiresAt = Long.MAX_VALUE,
+                ),
+            )
+        }
+        answer("/sync/v1/bootstrap/sess-1/chunks/0") { _, _ ->
+            requestOrder += "bootstrap_chunk"
+            onBootstrapChunk.get()?.invoke()
+            200 to InternetSyncJson.encodeToString(
+                BootstrapStatusResponse.serializer(),
+                BootstrapStatusResponse("sess-1", 2L, "uploading", 1L, 1, listOf(0), "00".repeat(32)),
+            )
+        }
+        answer("/sync/v1/bootstrap/sess-1/publish") { _, _ ->
+            requestOrder += "bootstrap_publish"
+            200 to InternetSyncJson.encodeToString(
+                BootstrapStatusResponse.serializer(),
+                BootstrapStatusResponse("sess-1", 2L, "published", 1L, 1, listOf(0), "00".repeat(32)),
+            )
+        }
+        answer(SyncPaths.DEVICES) { _, _ ->
+            200 to InternetSyncJson.encodeToString(
+                DeviceListResponse.serializer(),
+                DeviceListResponse(
+                    vaultId = "aa".repeat(32),
+                    activeWriterDeviceId = "d",
+                    writerEpoch = 2L,
+                    headSeq = 5L,
+                    sourceSeq = 0L,
+                    devices = emptyList(),
+                ),
+            )
+        }
+        answer(SyncPaths.EVENTS) { _, _ -> 501 to "{}" }
         answer(SyncPaths.SOURCES_PULL) { _, query ->
             val after = query.substringAfter("after=").substringBefore("&").toLong()
             val ops = hubOps.filter { it.first > after }
@@ -137,5 +219,40 @@ class HubSyncTest {
         assertEquals("the op stays, and what comes after it waits", 1L, lastSourceSeq())
         assertEquals(listOf("p1"), store.items("note").map { it.id })
         assertTrue(messages.isEmpty())
+    }
+
+    @Test
+    fun claimSetupKeepsLastSourceSeqAtZeroSoEarlierHubOpsArePulled() = runBlocking {
+        claimSourceSeq = 3L
+        hubOps = listOf(item(1, "early-1"), item(2, "early-2"), item(3, "early-3"))
+        val token = InvitationCodec.encodeSetupHex(
+            server = "http://127.0.0.1:${server.address.port}",
+            setupIdHex = "11".repeat(32),
+            setupSecretHex = "22".repeat(32),
+        )
+        client.claimSetup(token, "tablet")
+        // Explicitly pull (startLoops also runs asynchronously; sourceMutex serializes both).
+        client.pullHubSources()
+        assertEquals(listOf("early-1", "early-2", "early-3"), store.items("note").map { it.id }.sorted())
+        assertEquals(3L, lastSourceSeq())
+    }
+
+    @Test
+    fun promoteDeviceCapturesStrokesDrawnDuringBaselineUploadAndPushesAfterPublish() = runBlocking {
+        store.recordOutboxOps = false
+        var recordingDuringUpload = false
+        onBootstrapChunk.set {
+            recordingDuringUpload = store.recordOutboxOps
+            store.addStrokes(firstPageId("note"), listOf(line("drawn-during-upload")))
+        }
+
+        client.promoteSelf(force = true)
+
+        assertTrue("recordOutboxOps must be enabled before baseline upload", recordingDuringUpload)
+        assertTrue("stroke drawn during upload must be pushed in tail", pushed.any { "drawn-during-upload" in it })
+        val publishIdx = requestOrder.indexOf("bootstrap_publish")
+        val tailIdx = requestOrder.indexOf("tail")
+        assertTrue("publish must happen before tail ($requestOrder)", publishIdx in 0 until tailIdx)
+        assertEquals(0, store.countOutbox())
     }
 }

@@ -147,6 +147,7 @@
 
   /** Whether the shown item waits for a text of another item. */
   function isInTheWay(key) {
+    if (!near.length) return false;
     const shown = new Set(textsOf(near[0]).map((text) => text.key));
     return !shown.has(key) && wanted.some((text) => shown.has(text.key));
   }
@@ -198,31 +199,46 @@
   }
 
   function sizeOf(svg) {
-    const head = svg.slice(0, svg.indexOf(">"));
+    const start = svg.indexOf("<svg");
+    const end = start >= 0 ? svg.indexOf(">", start) : -1;
+    const head = start >= 0 && end > start ? svg.slice(start, end) : "";
     const number = (name) => Number(head.match(new RegExp(`\\s${name}="([\\d.]+)`))?.[1] ?? 0);
     return { width: number("width"), height: number("height") };
   }
 
+  function usedKeys() {
+    const used = new Set(near.flatMap((item) => [item.statement, item.solution, ...item.marks.map((mark) => mark.feedback)])
+      .filter(Boolean).map((text) => text.key));
+    for (const box of root.querySelectorAll(".typst")) {
+      if (box.shownKey) used.add(box.shownKey);
+    }
+    return used;
+  }
+
   async function work() {
     if (working) return;
-    while (wanted.length) {
-      working = wanted.shift();
-      if (results.has(working.key)) continue;
-      await findCrash;
-      const result = failures.get(working.key) ?? await compile(working);
-      if (!result) {
-        if (near.flatMap(textsOf).some(({ key }) => key === working.key)) wanted.push(working);
-        continue;
+    try {
+      while (wanted.length) {
+        working = wanted.shift();
+        if (results.has(working.key)) continue;
+        await findCrash;
+        const result = failures.get(working.key) ?? await compile(working);
+        if (!result) {
+          if (near.flatMap(textsOf).some(({ key }) => key === working.key)) wanted.push(working);
+          continue;
+        }
+        if (!usedKeys().has(working.key)) continue;
+        if (result.svg) {
+          const url = URL.createObjectURL(new Blob([result.svg], { type: "image/svg+xml" }));
+          results.set(working.key, { url, width: result.width, height: result.height });
+        } else {
+          results.set(working.key, result);
+        }
+        for (const box of root.querySelectorAll(".typst")) if (box.wants?.key === working.key) fill(box);
       }
-      if (result.svg) {
-        const url = URL.createObjectURL(new Blob([result.svg], { type: "image/svg+xml" }));
-        results.set(working.key, { url, width: result.width, height: result.height });
-      } else {
-        results.set(working.key, result);
-      }
-      for (const box of root.querySelectorAll(".typst")) if (box.wants?.key === working.key) fill(box);
+    } finally {
+      working = null;
     }
-    working = null;
   }
 
   function want(texts) {
@@ -258,7 +274,7 @@
     svg.setAttribute("aria-hidden", "true");
     const path = document.createElementNS(ns, "path");
     for (const [name, value] of Object.entries({
-      d: ICONS[tone], fill: "none", stroke: "currentColor", "stroke-width": "2.4", "stroke-linecap": "round", "stroke-linejoin": "round",
+      d: ICONS[tone] ?? "", fill: "none", stroke: "currentColor", "stroke-width": "2.4", "stroke-linecap": "round", "stroke-linejoin": "round",
     })) path.setAttribute(name, value);
     svg.append(path);
     return svg;
@@ -289,9 +305,13 @@
   }
 
   function fill(box) {
-    const { url, width, height, message: text, details } = results.get(box.wants.key);
+    const entry = results.get(box.wants.key);
+    if (!entry) return;
+    const { url, width, height, message: text, details } = entry;
     if (!url) {
+      box.shownKey = null;
       box.replaceChildren(message(text, details));
+      forgetUnused();
       return;
     }
     const image = new Image();
@@ -303,18 +323,22 @@
     // Swapped when it can be painted, so nothing flashes.
     const key = box.wants.key;
     image.decode().catch(() => {}).then(() => {
-      if (box.wants.key === key) box.replaceChildren(image);
+      if (box.wants.key === key) {
+        box.shownKey = key;
+        box.replaceChildren(image);
+        forgetUnused();
+      }
     });
   }
 
   const sheets = new Map(); // id -> { node, json, boxes, open }
 
   /** Draws [item], keeping the pictures from its last drawing until there are new ones. */
-  function draw(item) {
+  function draw(item, initiallyOpen = false) {
     let sheet = sheets.get(item.id);
     const json = JSON.stringify(item);
     if (!sheet) {
-      sheet = { node: el("section", "sheet"), boxes: new Map(), open: false };
+      sheet = { node: el("section", "sheet"), boxes: new Map(), open: initiallyOpen };
       sheets.set(item.id, sheet);
       root.append(sheet.node);
     }
@@ -376,6 +400,7 @@
 
   window.showItems = (page) => {
     render = page.render;
+    const scaleChanged = scale !== page.scale;
     scale = page.scale;
     linesBefore = page.linesBefore;
     const style = document.documentElement.style;
@@ -387,15 +412,33 @@
     const ids = new Set(near.map((item) => item.id));
     const themeChanged = dark !== page.dark; // An old picture would be dark on dark.
     dark = page.dark;
+    const wasOpen = new Set();
     for (const [id, sheet] of sheets) {
       if (ids.has(id) && !themeChanged) continue;
+      if (ids.has(id) && sheet.open) wasOpen.add(id);
       sheet.node.remove();
       sheets.delete(id);
     }
+    if (!near.length) {
+      shownId = null;
+      want([]);
+      forgetUnused();
+      return;
+    }
     for (const item of near) {
-      const { node, link } = draw(item);
+      const { node, link } = draw(item, wasOpen.has(item.id));
       node.classList.toggle("shown", item === near[0]);
       if (link) link.href = "open/" + render;
+    }
+    if (scaleChanged) {
+      for (const box of root.querySelectorAll(".typst")) {
+        const res = box.shownKey && results.get(box.shownKey);
+        const img = box.firstElementChild;
+        if (res?.url && img instanceof HTMLImageElement) {
+          img.width = Math.round(res.width * scale);
+          img.height = Math.round(res.height * scale);
+        }
+      }
     }
     if (shownId !== near[0].id) window.scrollTo(0, 0);
     shownId = near[0].id;
@@ -404,8 +447,7 @@
   };
 
   function forgetUnused() {
-    const used = new Set(near.flatMap((item) => [item.statement, item.solution, ...item.marks.map((mark) => mark.feedback)])
-      .filter(Boolean).map((text) => text.key));
+    const used = usedKeys();
     for (const [key, { url }] of results) {
       if (used.has(key)) continue;
       if (url) URL.revokeObjectURL(url);

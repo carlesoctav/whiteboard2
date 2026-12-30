@@ -373,22 +373,27 @@ class InternetWriterSyncClient(
                     role = resp.role,
                     writerEpoch = resp.writerEpoch,
                     lastAckSeq = resp.headSeq,
-                    lastSourceSeq = resp.sourceSeq,
+                    lastSourceSeq = 0L,
                 ),
             )
-            store.clearOutbox()
-            store.recordOutboxOps = creds.role == DeviceRole.WRITER
-            _state.update {
-                it.copy(
-                    credentials = creds,
-                    isDemotedConflict = false,
-                    conflictMessage = null,
-                    pendingOutboxCount = 0,
-                )
-            }
+            pushMutex.withLock {
+                _state.update {
+                    it.copy(
+                        credentials = creds,
+                        isDemotedConflict = false,
+                        conflictMessage = null,
+                        pendingOutboxCount = 0,
+                    )
+                }
 
-            // Upload baseline snapshot + existing PDFs & page_images
-            uploadBaselineSnapshot(creds)
+                if (creds.role != DeviceRole.WRITER) {
+                    store.recordOutboxOps = false
+                    store.clearOutbox()
+                }
+                // Atomically clear outbox + start recording at the exact baseline snapshot boundary
+                // while holding pushMutex so strokes drawn mid-upload push only after bootstrapPublish.
+                uploadBaselineSnapshot(creds, startRecordingOutbox = creds.role == DeviceRole.WRITER)
+            }
             scope.launch { uploadAllExistingBlobsAsync(creds) }
             startLoops()
             runCatching { listDevices() }
@@ -712,10 +717,10 @@ class InternetWriterSyncClient(
     // Baseline Snapshot & Chunked Blob Uploads (4 MiB chunks)
     // ---------------------------------------------------------------------------------------
 
-    private fun uploadBaselineSnapshot(creds: InternetSyncCredentials) {
+    private fun uploadBaselineSnapshot(creds: InternetSyncCredentials, startRecordingOutbox: Boolean = false) {
         val snapshotFile = File(cacheDir, "wb2_baseline_${System.nanoTime()}.sqlite")
         try {
-            store.exportCleanSnapshotFile(snapshotFile)
+            store.exportCleanSnapshotFile(snapshotFile, startRecordingOutbox = startRecordingOutbox)
             val totalBytes = snapshotFile.length()
             val sha256 = sha256File(snapshotFile)
             val totalChunks = ((totalBytes + chunkSizeBytes - 1L) / chunkSizeBytes).toInt().coerceAtLeast(1)
@@ -1234,9 +1239,11 @@ class InternetWriterSyncClient(
                     )
                 }
                 if (isSelfNewWriter) {
-                    store.clearOutbox()
-                    uploadBaselineSnapshot(updated)
-                    store.recordOutboxOps = true
+                    pushMutex.withLock {
+                        uploadBaselineSnapshot(updated, startRecordingOutbox = true)
+                    }
+                    runCatching { flushOutboxNow() }
+                    refreshPendingCount()
                     scope.launch { uploadAllExistingBlobsAsync(updated) }
                     onToast("This device is now the writer")
                 } else {

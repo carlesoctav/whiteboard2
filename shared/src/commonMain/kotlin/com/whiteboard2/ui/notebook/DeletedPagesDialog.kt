@@ -40,7 +40,8 @@ fun DeletedPagesDialog(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(name, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-                    SupportingText("${pageContents(page)}, deleted ${timeAgo(now - page.deletedAt)}")
+                    val whenDeleted = if (page.deletedAt > 0L) ", deleted ${timeAgo(now - page.deletedAt)}" else ""
+                    SupportingText("${pageContents(page)}$whenDeleted")
                 }
                 FilledTonalButton(
                     onClick = { onRestore(page.id) },

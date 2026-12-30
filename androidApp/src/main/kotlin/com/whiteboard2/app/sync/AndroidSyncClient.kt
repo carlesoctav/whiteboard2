@@ -82,6 +82,7 @@ class AndroidSyncClient(
 
     private val lock = Any()
     private var activeSocket: WebSocket? = null
+    private var handshakeComplete = false
     private var pingJob: Job? = null
     private var reconnectJob: Job? = null
     private var flushPointsJob: Job? = null
@@ -153,14 +154,14 @@ class AndroidSyncClient(
     }
 
     fun send(message: SyncMessage): Boolean {
-        val socket = synchronized(lock) { activeSocket } ?: return false
+        val socket = synchronized(lock) { if (handshakeComplete) activeSocket else null } ?: return false
         return socket.send(ProtocolJson.encodeToString(SyncMessage.serializer(), message))
     }
 
     suspend fun sendDatabaseSnapshot(): Boolean {
         if (!isConnected()) return false
         val bytes = withContext(Dispatchers.IO) { dbBytesProvider() }
-        val socket = synchronized(lock) { if (isConnected()) activeSocket else null } ?: return false
+        val socket = synchronized(lock) { if (handshakeComplete) activeSocket else null } ?: return false
         return socket.send(ByteString.of(*bytes))
     }
 
@@ -191,7 +192,7 @@ class AndroidSyncClient(
         val wire = points.map(SyncPoint::fromWbPoint)
         val toFlush: PendingPointBatch?
         synchronized(lock) {
-            if (activeSocket == null) return
+            if (!handshakeComplete || activeSocket == null) return
             val existing = pendingPoints
             if (existing != null && existing.docId == docId && existing.pageIndex == pageIndex && existing.strokeId == strokeId) {
                 existing.points.addAll(wire)
@@ -256,14 +257,6 @@ class AndroidSyncClient(
                             ),
                         ),
                     )
-                    webSocket.send(ByteString.of(*dbBytesProvider()))
-                    synchronized(lock) {
-                        if (activeSocket !== socketRef) return
-                        reconnectAttempt = 0
-                        _connectionState.value = SyncConnectionState.Connected(url = url)
-                        startPingLoopLocked(webSocket)
-                    }
-                    _connectedEvents.tryEmit(Unit)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -275,16 +268,16 @@ class AndroidSyncClient(
                         Log.w("AndroidSyncClient", "The desktop runs another version", e)
                         return
                     }
-                    handleInbound(message)
+                    handleInbound(socketRef, url, message)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
-                    handleDisconnect(socketRef, null)
+                    handleClose(socketRef, code, reason)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    handleDisconnect(socketRef, null)
+                    handleClose(socketRef, code, reason)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -316,12 +309,23 @@ class AndroidSyncClient(
         flushPointsJob?.cancel()
         flushPointsJob = null
         pendingPoints = null
+        handshakeComplete = false
         val old = activeSocket
         activeSocket = null
         old?.close(1000, "client_disconnect")
     }
 
-    private fun handleDisconnect(socket: WebSocket, error: String?) {
+    private fun handleClose(socket: WebSocket, code: Int, reason: String) {
+        val error = when {
+            code == 1000 -> reason.takeIf { it.isNotBlank() && it != "client_disconnect" }
+            reason.isNotBlank() -> reason
+            else -> "Disconnected (code $code)"
+        }
+        val refused = code == 1003 || code == 1008
+        handleDisconnect(socket, error, stopReconnect = refused)
+    }
+
+    private fun handleDisconnect(socket: WebSocket, error: String?, stopReconnect: Boolean = false) {
         synchronized(lock) {
             if (activeSocket !== socket) return
             pingJob?.cancel()
@@ -329,7 +333,9 @@ class AndroidSyncClient(
             flushPointsJob?.cancel()
             flushPointsJob = null
             pendingPoints = null
+            handshakeComplete = false
             activeSocket = null
+            if (stopReconnect) autoReconnect = false
             _connectionState.value = SyncConnectionState.Disconnected(error)
 
             val url = desiredUrl
@@ -349,19 +355,91 @@ class AndroidSyncClient(
         }
     }
 
-    private fun handleInbound(message: SyncMessage) {
+    private fun handleInbound(socket: WebSocket, url: String, message: SyncMessage) {
         when (message) {
+            is SyncMessage.Hello -> handleHello(socket, url, message)
             is SyncMessage.Pong -> {
                 val state = _connectionState.value as? SyncConnectionState.Connected ?: return
                 val rtt = (System.currentTimeMillis() - message.ts).coerceAtLeast(0L)
                 _connectionState.value = state.copy(latencyMs = rtt)
             }
-            is SyncMessage.Ping -> send(SyncMessage.Pong(ts = message.ts))
-            is SyncMessage.Hello -> {
-                val state = _connectionState.value as? SyncConnectionState.Connected ?: return
-                _connectionState.value = state.copy(peerName = message.deviceName)
+            is SyncMessage.Ping -> {
+                if (synchronized(lock) { activeSocket === socket && handshakeComplete }) {
+                    send(SyncMessage.Pong(ts = message.ts))
+                }
             }
-            else -> _inboundMessages.tryEmit(message)
+            else -> {
+                if (synchronized(lock) { activeSocket === socket && handshakeComplete }) {
+                    _inboundMessages.tryEmit(message)
+                }
+            }
         }
+    }
+
+    private fun handleHello(socket: WebSocket, url: String, hello: SyncMessage.Hello) {
+        val alreadyHandshaked = synchronized(lock) {
+            if (activeSocket !== socket) return
+            handshakeComplete
+        }
+        if (alreadyHandshaked) {
+            val state = _connectionState.value as? SyncConnectionState.Connected ?: return
+            _connectionState.value = state.copy(peerName = hello.deviceName)
+            return
+        }
+
+        val peerLabel = hello.deviceName.ifBlank { "The desktop" }
+        when {
+            hello.protocolVersion < WHITEBOARD_PROTOCOL_VERSION -> {
+                val msg = "\"$peerLabel\" has an older version of the app. Update it to 2Sigma, then connect again."
+                refuseSocket(socket, msg)
+                return
+            }
+            hello.protocolVersion > WHITEBOARD_PROTOCOL_VERSION -> {
+                val msg = "\"$peerLabel\" has a newer version of 2Sigma. Update 2Sigma on this tablet."
+                refuseSocket(socket, msg)
+                return
+            }
+        }
+
+        val dbBytes = try {
+            dbBytesProvider()
+        } catch (e: Exception) {
+            Log.e("AndroidSyncClient", "Couldn't read notes for desktop sync", e)
+            refuseSocket(socket, e.message ?: "Couldn't read notes")
+            return
+        }
+
+        val ready = synchronized(lock) {
+            if (activeSocket !== socket) return
+            socket.send(ByteString.of(*dbBytes))
+            handshakeComplete = true
+            reconnectAttempt = 0
+            _connectionState.value = SyncConnectionState.Connected(url = url, peerName = hello.deviceName)
+            startPingLoopLocked(socket)
+            true
+        }
+        if (ready) _connectedEvents.tryEmit(Unit)
+    }
+
+    private fun refuseSocket(socket: WebSocket, message: String) {
+        synchronized(lock) {
+            if (activeSocket !== socket) return
+            autoReconnect = false
+            handshakeComplete = false
+            pingJob?.cancel()
+            pingJob = null
+            flushPointsJob?.cancel()
+            flushPointsJob = null
+            pendingPoints = null
+            activeSocket = null
+            _connectionState.value = SyncConnectionState.Disconnected(message)
+        }
+        var reason = message
+        while (reason.encodeToByteArray().size > MAX_CLOSE_REASON_BYTES) reason = reason.dropLast(1)
+        socket.close(1003, reason)
+    }
+
+    private companion object {
+        const val MAX_CLOSE_REASON_BYTES = 123
     }
 }

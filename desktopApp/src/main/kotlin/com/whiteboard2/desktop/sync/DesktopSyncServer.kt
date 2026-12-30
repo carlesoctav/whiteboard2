@@ -64,10 +64,12 @@ class DesktopSyncServer(
     override fun onMessage(conn: WebSocket, message: ByteBuffer) {
         val peer = conn.getAttachment<Any>() as? Peer ?: return
         val bytes = ByteArray(message.remaining()).also { message.get(it) }
+        val previous = mirrored
+        mirrored = conn
         try {
             onDatabase(peer.deviceId, peer.deviceName, bytes)
-            mirrored = conn
         } catch (e: Exception) {
+            if (mirrored === conn) mirrored = previous
             refuse(conn, e.message ?: "The notes from \"${peer.deviceName}\" can't be read")
         }
     }

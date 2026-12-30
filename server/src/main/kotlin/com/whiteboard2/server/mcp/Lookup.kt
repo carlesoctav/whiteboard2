@@ -57,7 +57,10 @@ internal class Lookup(val manifest: NotebookManifest) {
         val all = (if (notebook != null) listOf(notebook(notebook)) else activeFirst).flatMap { nb -> nb.sources.map { nb to it } }
             .distinctBy { it.second.sha256 }
         val exact = all.filter { it.second.sha256.equals(query, ignoreCase = true) || it.second.name.equals(query, ignoreCase = true) }
-        val fits = exact.ifEmpty { all.filter { it.second.name.contains(query, ignoreCase = true) } }
+        val isHexPrefix = query.length >= 8 && query.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val fits = exact.ifEmpty {
+            all.filter { it.second.name.contains(query, ignoreCase = true) || (isHexPrefix && it.second.sha256.startsWith(query, ignoreCase = true)) }
+        }
         return one("source", query, fits, all) { "${it.second.sha256} (${it.second.name}, in ${it.first.name})" }
     }
 

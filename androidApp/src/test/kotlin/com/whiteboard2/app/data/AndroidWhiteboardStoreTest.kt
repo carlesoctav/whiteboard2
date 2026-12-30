@@ -204,6 +204,15 @@ class AndroidWhiteboardStoreTest {
         }
         assertEquals(0, copy.query("SELECT 1 FROM sqlite_master WHERE name = 'sync_outbox'") { 1 }.size)
         assertTrue(store.countOutbox() > 0)
+
+        // Starting outbox recording alongside export clears prior outbox atomically and records new ops.
+        store.recordOutboxOps = false
+        val atomicFile = store.exportCleanSnapshotFile(File(folder.root, "out/atomic.db"), startRecordingOutbox = true)
+        assertTrue(store.recordOutboxOps)
+        assertEquals(0, store.countOutbox())
+        store.addStrokes(firstPageId("note"), listOf(line("after-snapshot")))
+        assertEquals(1, store.peekOutbox().count { it.opType == "add_strokes" })
+        assertTrue(WbReader(JdbcDatabase(atomicFile)).document("note")!!.pages.first().strokes.none { it.id == "after-snapshot" })
     }
 
     @Test
@@ -216,5 +225,47 @@ class AndroidWhiteboardStoreTest {
         var manifest = afterDelete
         for (notebook in afterDelete.notebooks) manifest = store.deleteNotebook(notebook.id)
         assertEquals(manifest.notebooks.single().notes.single().id, manifest.activeNoteId)
+    }
+
+    @Test
+    fun createNotePreservesNoteType() {
+        store.createNote("nb", "Midterm", NoteType.QUIZ, "q1")
+        store.createNote("nb", "Week 1", NoteType.REVIEW, "r1")
+        store.createNote("nb", "Shell", NoteType.MISSING_SEMESTER, "m1")
+        val notes = store.loadManifest().notebooks.first { it.id == "nb" }.notes.associate { it.id to it.type }
+        assertEquals(NoteType.QUIZ, notes["q1"])
+        assertEquals(NoteType.REVIEW, notes["r1"])
+        assertEquals(NoteType.MISSING_SEMESTER, notes["m1"])
+    }
+
+    @Test
+    fun hubForeignKeyErrorsRollBackWithoutBlockingLaterOps() {
+        store.createNote("nb", "Temp", NoteType.NOTE, "temp-note")
+        store.deleteNote("temp-note")
+        store.createNotebook("Gone", id = "gone-nb", initialNoteId = "gone-note")
+        store.deleteNotebook("gone-nb")
+        store.clearOutbox()
+        val before = store.loadManifest()
+
+        val badOps = listOf(
+            // UpsertItem for a concurrently deleted note
+            change(WbOpPayload.UpsertItem(problem("p-orphan").copy(noteId = "temp-note")), 1),
+            // AddMark for a non-existent/deleted problem
+            change(WbOpPayload.AddMark(Mark("m-orphan", "no-such-problem", Verdict.CORRECT, "ok", 2)), 2),
+            // UpsertNote for a concurrently deleted notebook
+            change(WbOpPayload.UpsertNote("n-orphan", "gone-nb", "Orphan", updatedAt = 3), 3),
+            // ATTACH_SOURCE for a concurrently deleted notebook
+            SourceOpEnvelope(4, "hub4", SourceOpType.ATTACH_SOURCE, "gone-nb", sha256 = "ef".repeat(32), filename = "x.pdf", pageCount = 2, createdAt = 4),
+        )
+        for (op in badOps) {
+            assertThrows(BadHubOpException::class.java) { store.applyHub(op) }
+        }
+        assertEquals(before, store.loadManifest())
+        assertEquals(0, store.countOutbox())
+
+        // Subsequent valid hub op still applies cleanly.
+        store.applyHub(change(WbOpPayload.UpsertItem(problem("p-good")), 5))
+        assertEquals(listOf("p-good"), store.items("note").map { it.id })
+        assertEquals(1, store.peekOutbox().count { it.opType == "upsert_item" })
     }
 }

@@ -6,10 +6,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -17,10 +19,12 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.whiteboard2.db.DeletedPage
@@ -29,12 +33,15 @@ import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
+import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.Verdict
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.notebook.DeletedPagesDialog
 import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.WhiteboardTheme
+import java.io.File
+import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -104,7 +111,7 @@ class NotebookPageTest {
         onNodeWithText("1 of 4 solved").assertExists()
         onNode(hasText("A bounded set") and hasText("Abbott, Exercise 1.3.4") and hasText("Not started")).performClick()
         onNode(hasText("A sequence") and hasText("Open now · Started")).assertIsSelected()
-        val page = onNode(hasScrollToNodeAction() and hasAnyDescendant(hasText("Problems")), useUnmergedTree = true)
+        val page = onNode(hasScrollToNodeAction() and !hasAnyDescendant(hasText("Analysis")), useUnmergedTree = true)
         page.performScrollToNode(hasText("Density"))
         onNode(hasText("Density") and hasText("Try again")).assertIsDisplayed()
         page.performScrollToNode(hasText("Cuts"))
@@ -179,5 +186,212 @@ class NotebookPageTest {
         onNodeWithText("12 strokes and 1 picture", substring = true).assertExists()
         onNodeWithContentDescription("Restore Page 3").performClick()
         assertEquals(listOf("x"), events)
+    }
+
+    @Test
+    fun capturesVisualScreenshotsWhenRequested() {
+        val outDir = System.getenv("WB_SHOTS_DIR")?.takeIf { it.isNotBlank() }?.let(::File) ?: return
+        outDir.mkdirs()
+
+        val richNotebooks = listOf(
+            Notebook(
+                id = "a",
+                name = "Real Analysis",
+                color = "#6E56CF",
+                workDir = "~/study/analysis",
+                origin = "notebooklm",
+                notes = listOf(
+                    NoteMeta(
+                        id = "n", notebookId = "a", name = "Limits & Continuity", type = NoteType.NOTE, pageCount = 6,
+                        items = listOf(
+                            problem("p1", "Uniform continuity on compact intervals", "Abbott, Exercise 4.4.3"),
+                            problem("p2", "Cauchy sequences and completeness", "Abbott, Exercise 2.6.2", pages = 2),
+                            ItemMeta("e", "n", ItemType.EXPLANATION, "Epsilon-delta refresher"),
+                        ),
+                    ),
+                    NoteMeta(
+                        id = "q", notebookId = "a", name = "Quiz: Compact Sets", type = NoteType.QUIZ, pageCount = 2,
+                        items = listOf(
+                            problem("p3", "Heine-Borel covering argument", "Abbott, Theorem 3.3.4", pages = 1, verdict = Verdict.WRONG),
+                            problem("p4", "Nested compact sets intersection", "Abbott, Exercise 3.3.2", pages = 1, verdict = Verdict.CORRECT),
+                        ),
+                    ),
+                    NoteMeta(id = "r", notebookId = "a", name = "Midterm Review", type = NoteType.REVIEW, pageCount = 4),
+                    NoteMeta(id = "m", notebookId = "a", name = "Quantifier Negation", type = NoteType.MISSING_SEMESTER, pageCount = 1),
+                ),
+                sources = listOf(
+                    Source("sha1", "Abbott-Understanding-Analysis.pdf", pageCount = 312, lastPage = 84),
+                    Source("sha2", "Lecture-04-Topology.pdf", pageCount = 28, lastPage = 11, origin = "notebooklm"),
+                ),
+            ),
+            Notebook(
+                id = "b",
+                name = "Linear Algebra",
+                color = "#2E90FA",
+                notes = listOf(NoteMeta("b1", "b", "Spectral Theorem", NoteType.NOTE, pageCount = 9)),
+            ),
+        )
+
+        fun snap(
+            filename: String,
+            width: Int,
+            height: Int,
+            darkTheme: Boolean,
+            afterRender: ComposeUiTest.() -> Unit = {},
+            content: @Composable () -> Unit,
+        ) = runDesktopComposeUiTest(width = width, height = height) {
+            setContent { WhiteboardTheme(darkTheme = darkTheme) { content() } }
+            waitForIdle()
+            afterRender()
+            waitForIdle()
+            val image = onRoot().captureToImage().toAwtImage()
+            ImageIO.write(image, "png", File(outDir, filename))
+        }
+
+        @Composable
+        fun RichLibrary(
+            notebooks: List<Notebook> = richNotebooks,
+            openProblem: String? = "p2",
+            showSourceSwitcher: Boolean = true,
+        ) = NotebookLibrary(
+            notebooks = notebooks,
+            activeNotebookId = "a",
+            activeNoteId = "n",
+            activeProblemId = openProblem,
+            syncState = SyncConnectionState.Connected("ws://192.168.1.5:9876", "Galaxy Tab S9"),
+            onSelectNote = { _, _ -> },
+            onSelectProblem = { _, _ -> },
+            onCreateNotebook = { _, _, _ -> },
+            onSetNotebookPath = { _, _ -> },
+            onDeleteNotebook = {},
+            onCreateNote = { _, _, _ -> },
+            onDeleteNote = { _, _ -> },
+            onDismiss = {},
+            onRenameNotebook = { _, _ -> },
+            onRenameNote = { _, _, _ -> },
+            onShowDeletedPages = { _, _ -> },
+            onAddSource = {},
+            onOpenSource = { _, _ -> },
+            onRemoveSource = { _, _ -> },
+            showSourceSwitcher = showSourceSwitcher,
+            selectedSource = NotebookSource.ANDROID,
+            onPickPath = { _, _ -> },
+        )
+
+        snap("tablet-land-dark.png", 1280, 800, darkTheme = true) { RichLibrary() }
+        snap("tablet-land-light.png", 1280, 800, darkTheme = false) { RichLibrary() }
+        snap("tablet-port-light.png", 800, 1200, darkTheme = false) { RichLibrary() }
+        snap("phone-list-light.png", 412, 892, darkTheme = false) { RichLibrary(showSourceSwitcher = false) }
+        snap(
+            "phone-detail-dark.png",
+            412,
+            892,
+            darkTheme = true,
+            afterRender = { onNodeWithText("Real Analysis").performClick() },
+        ) { RichLibrary(showSourceSwitcher = false) }
+        snap(
+            "phone-problems-dark.png",
+            412,
+            892,
+            darkTheme = true,
+            afterRender = {
+                onNodeWithText("Real Analysis").performClick()
+                waitForIdle()
+                onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Nested compact sets intersection"))
+            },
+        ) { RichLibrary(showSourceSwitcher = false) }
+        snap(
+            "phone-newnote-light.png",
+            412,
+            892,
+            darkTheme = false,
+            afterRender = {
+                onNodeWithText("Real Analysis").performClick()
+                waitForIdle()
+                onNode(hasScrollToNodeAction()).performScrollToNode(hasText("New note"))
+                onNodeWithText("New note").performClick()
+            },
+        ) { RichLibrary(showSourceSwitcher = false) }
+        snap("tablet-open-quiz-dark.png", 1280, 800, darkTheme = true) {
+            NotebookLibrary(
+                notebooks = richNotebooks,
+                activeNotebookId = "a",
+                activeNoteId = "q",
+                activeProblemId = null,
+                syncState = SyncConnectionState.Connected("ws://192.168.1.5:9876", "Galaxy Tab S9"),
+                onSelectNote = { _, _ -> },
+                onSelectProblem = { _, _ -> },
+                onCreateNotebook = { _, _, _ -> },
+                onSetNotebookPath = { _, _ -> },
+                onDeleteNotebook = {},
+                onCreateNote = { _, _, _ -> },
+                onDeleteNote = { _, _ -> },
+                onDismiss = {},
+                onRenameNotebook = { _, _ -> },
+                onRenameNote = { _, _, _ -> },
+                onShowDeletedPages = { _, _ -> },
+                onAddSource = {},
+                onOpenSource = { _, _ -> },
+                onRemoveSource = { _, _ -> },
+                showSourceSwitcher = true,
+                selectedSource = NotebookSource.ANDROID,
+                onPickPath = { _, _ -> },
+            )
+        }
+
+        val manyNotebook = richNotebooks.first().copy(
+            notes = listOf(
+                NoteMeta(
+                    id = "n", notebookId = "a", name = "Limits & Continuity", type = NoteType.QUIZ, pageCount = 3,
+                    items = List(15) { i ->
+                        problem(
+                            "mp$i",
+                            "Problem ${i + 1}: Prove convergence of series a_n",
+                            "Abbott, Ex 2.${i + 1}",
+                            pages = if (i % 3 == 0) 0 else 1,
+                            verdict = when (i % 4) {
+                                0 -> Verdict.CORRECT
+                                1 -> Verdict.WRONG
+                                else -> null
+                            },
+                        )
+                    },
+                ),
+            ),
+        )
+        snap("many-problems-dark.png", 1280, 800, darkTheme = true) {
+            RichLibrary(notebooks = listOf(manyNotebook), openProblem = "mp2")
+        }
+
+        snap(
+            "new-note-dark.png",
+            900,
+            700,
+            darkTheme = true,
+            afterRender = { onNodeWithText("New note").performClick() },
+        ) { RichLibrary() }
+
+        val now = System.currentTimeMillis()
+        val deletedPages = listOf(
+            DeletedPage("d1", 2, now - 45_000L, strokeCount = 18, imageCount = 1),
+            DeletedPage("d2", 5, now - 3 * 3_600_000L, strokeCount = 4, imageCount = 0),
+            DeletedPage("d3", 0, now - 2 * 86_400_000L, strokeCount = 0, imageCount = 0),
+        )
+        snap("deleted-pages-light.png", 800, 600, darkTheme = false) {
+            DeletedPagesDialog(
+                title = "Limits & Continuity",
+                pages = deletedPages,
+                onRestore = {},
+                onDismiss = {},
+            )
+        }
+        snap("deleted-pages-dark.png", 800, 600, darkTheme = true) {
+            DeletedPagesDialog(
+                title = "Limits & Continuity",
+                pages = deletedPages,
+                onRestore = {},
+                onDismiss = {},
+            )
+        }
     }
 }

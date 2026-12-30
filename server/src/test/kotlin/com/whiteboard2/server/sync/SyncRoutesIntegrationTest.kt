@@ -782,6 +782,123 @@ class SyncRoutesIntegrationTest {
         }
     }
 
+    @Test
+    fun tailOpsPushedDuringBaselineUploadAndPublishRetryStayConsistent(@TempDir tempDir: File) = testApplication {
+        val cfg = ServerConfig(
+            bindHost = "127.0.0.1",
+            bindPort = 8080,
+            dataDir = tempDir,
+            publicOrigin = "https://wb.example.test",
+            mcpPat = "pat",
+            adminPassword = "secret",
+            hmacSecret = CryptoUtil.randomHex(32),
+        )
+        val service = SyncService.open(cfg)
+        application {
+            routing {
+                installSyncRoutes(service)
+            }
+        }
+
+        try {
+            val setup = service.store.createSetupToken(cfg.defaultVaultId)
+            val writer = InternetSyncJson.decodeFromString(
+                SetupClaimResponse.serializer(),
+                client.post(SyncPaths.BOOTSTRAP_CLAIM) {
+                    setBody(
+                        InternetSyncJson.encodeToString(
+                            SetupClaimRequest.serializer(),
+                            SetupClaimRequest(setup.setupId, setup.setupSecret, "Tab S9"),
+                        ),
+                    )
+                }.bodyAsText(),
+            )
+
+            // Baseline already contains stroke s1 (drawn right after recordOutboxOps turned on).
+            val page0 = firstPageId("sec-seed")
+            val s1 = WbStroke("s1", "#eceef2", 4f, WbTool.LINE, listOf(WbPoint(0f, 0f), WbPoint(50f, 50f)))
+            val s2 = WbStroke("s2", "#eceef2", 4f, WbTool.LINE, listOf(WbPoint(10f, 10f), WbPoint(60f, 60f)))
+            val baselineFile = File(tempDir, "baseline-overlap.db")
+            DriverManager.getConnection("jdbc:sqlite:${baselineFile.absolutePath}").use { conn ->
+                JdbcSqlDb(conn).transaction { db ->
+                    WhiteboardSchema.ensureUpToDate(db)
+                    val applier = WbOpApplier(db)
+                    applier.apply(WbOpPayload.UpsertNotebook("nb-seed", "Seed Notebook", updatedAt = 1000))
+                    applier.apply(WbOpPayload.UpsertNote("sec-seed", "nb-seed", "Quick Notes", updatedAt = 1000))
+                    applier.apply(WbOpPayload.AddStrokes(page0, listOf(s1), startZOrder = 0))
+                }
+            }
+            val bytes = baselineFile.readBytes()
+            val sha = CryptoUtil.sha256Hex(bytes)
+
+            val declared = InternetSyncJson.decodeFromString(
+                BootstrapDeclareResponse.serializer(),
+                client.post(SyncPaths.BOOTSTRAP_DECLARE) {
+                    header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}")
+                    setBody(
+                        InternetSyncJson.encodeToString(
+                            BootstrapDeclareRequest.serializer(),
+                            BootstrapDeclareRequest(writer.writerEpoch, bytes.size.toLong(), bytes.size, 1, sha, baseSeq = 0L),
+                        ),
+                    )
+                }.bodyAsText(),
+            )
+            assertEquals(
+                HttpStatusCode.OK,
+                client.put(SyncPaths.bootstrapChunk(declared.sessionId, 0)) {
+                    header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}")
+                    setBody(bytes)
+                }.status,
+            )
+
+            // Before bootstrap/publish completes, tablet outbox pushes overlapping s1 and newly drawn s2!
+            val op1Json = InternetSyncJson.encodeToString(WbOpPayload.serializer(), WbOpPayload.AddStrokes(page0, listOf(s1), startZOrder = 0))
+            val op2Json = InternetSyncJson.encodeToString(WbOpPayload.serializer(), WbOpPayload.AddStrokes(page0, listOf(s2), startZOrder = 1))
+            val tailResp = client.post(SyncPaths.TAIL) {
+                header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}")
+                setBody(
+                    InternetSyncJson.encodeToString(
+                        TailAppendRequest.serializer(),
+                        TailAppendRequest(
+                            writerEpoch = writer.writerEpoch,
+                            baseSeq = 0L,
+                            ops = listOf(
+                                TailAppendItem("op-s1", "add_strokes", op1Json),
+                                TailAppendItem("op-s2", "add_strokes", op2Json),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, tailResp.status)
+            assertEquals(2L, InternetSyncJson.decodeFromString(TailAppendResponse.serializer(), tailResp.bodyAsText()).headSeq)
+
+            // Now bootstrap/publish finishes with headSeq = 0; server must keep headSeq = 2 and replay s1 (idempotent) + s2.
+            val pubReq = InternetSyncJson.encodeToString(BootstrapPublishRequest.serializer(), BootstrapPublishRequest(sha, headSeq = 0L))
+            assertEquals(
+                HttpStatusCode.OK,
+                client.post(SyncPaths.bootstrapPublish(declared.sessionId)) {
+                    header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}")
+                    setBody(pubReq)
+                }.status,
+            )
+            // Retrying bootstrap/publish with the same sha256 is idempotent even after staging cleanup.
+            assertEquals(
+                HttpStatusCode.OK,
+                client.post(SyncPaths.bootstrapPublish(declared.sessionId)) {
+                    header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}")
+                    setBody(pubReq)
+                }.status,
+            )
+
+            assertEquals(2L, service.store.getVault(writer.vaultId).headSeq)
+            val doc = service.projector.readDocument(writer.vaultId, "sec-seed")
+            assertEquals(listOf("s1", "s2"), doc.pages.single().strokes.map { it.id })
+        } finally {
+            service.close()
+        }
+    }
+
     private fun createSeedWhiteboardDb(file: File): File {
         DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { conn ->
             JdbcSqlDb(conn).transaction { db ->

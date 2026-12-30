@@ -148,4 +148,66 @@ class DocSwitcherTest {
         assertEquals(note, switcher.wanted)
         assertEquals(note, switcher.shown)
     }
+
+    @Test
+    fun abaOpenDoesNotApplyStaleLoad() = runBlocking {
+        switcher.open(note)
+        take()
+        val firstSlow = CompletableDeferred<Unit>()
+        slow["p"] = firstSlow
+        val firstOpen = start { switcher.open(problem) }
+
+        // Switch to another note while the first load of p is still slow.
+        switcher.open(other)
+        assertTrue(take())
+        assertEquals(other, switcher.shown)
+
+        // New ink arrives on p, and p is opened again fast.
+        store.addStrokes(firstPageId("p"), listOf(line("fresh")))
+        slow.remove("p")
+        assertTrue(switcher.open(problem))
+
+        // The earlier slow load of p finishes now — it must not overwrite the fresh load.
+        firstSlow.complete(Unit)
+        firstOpen.join()
+        assertTrue(take())
+        assertEquals(listOf("fresh"), document!!.pages.flatMap { page -> page.strokes.map { it.id } })
+    }
+
+    @Test
+    fun reloadInvalidatesStaleInFlightOpen() = runBlocking {
+        switcher.open(note)
+        take()
+        val slowOpen = CompletableDeferred<Unit>()
+        slow["p"] = slowOpen
+        val opening = start { switcher.open(problem) }
+
+        // While open(problem) is slow, a remote change lands and triggers reload().
+        store.addStrokes(firstPageId("p"), listOf(line("remote")))
+        slow.remove("p")
+        switcher.reload()
+
+        slowOpen.complete(Unit)
+        opening.join()
+        assertTrue(take())
+        assertEquals(listOf("remote"), document!!.pages.flatMap { page -> page.strokes.map { it.id } })
+    }
+
+    @Test
+    fun openingAnotherDocClearsPreviousPendingNext() = runBlocking {
+        switcher.open(note)
+        take()
+        assertTrue(switcher.open(problem))
+        val pendingProblem = switcher.next.value!!
+
+        slow["other"] = CompletableDeferred()
+        val openingOther = start { switcher.open(other) }
+        assertNull(switcher.next.value)
+        assertFalse(switcher.take(pendingProblem) { error("stale pending doc must not be taken") })
+
+        slow.getValue("other").complete(Unit)
+        openingOther.join()
+        assertTrue(take())
+        assertEquals(other, switcher.shown)
+    }
 }

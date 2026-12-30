@@ -36,9 +36,44 @@ class ItemPageTest {
     @Test
     fun aLockedSolutionNeverReachesThePage() {
         assertFalse("SECRET" in json(problem))
-        assertTrue("SECRET" in json(problem.copy(solutionUnlockedAt = 5)))
+        assertFalse("SECRET" in json(problem.copy(solutionUnlockedAt = -1L)))
+        assertFalse("SECRET" in pageScript(webPage(1, listOf(draw(problem)), column, dark = false, colors = emptyMap())))
+        val unlocked = problem.copy(solutionUnlockedAt = 5)
+        assertTrue("SECRET" in json(unlocked))
+        assertNotEquals("unlocking changes WebItem so the view re-renders", draw(problem), draw(unlocked))
         assertNull(draw(problem.copy(solution = " ", solutionUnlockedAt = 5)).solution)
         assertFalse("SECRET" in json(problem.copy(type = ItemType.EXPLANATION, solutionUnlockedAt = 5)))
+    }
+
+    @Test
+    fun liveUpdatesChangeWebItemAndInvalidateOnlyChangedTexts() {
+        val initial = draw(problem)
+        val retitled = draw(problem.copy(title = "New title", reference = "New ref"))
+        assertNotEquals(initial, retitled)
+        assertEquals("statement key stays cached when only metadata changes", initial.statement.key, retitled.statement.key)
+
+        val reworded = draw(problem.copy(body = "Show that \$f(0) = 0\$."))
+        assertNotEquals(initial.statement.key, reworded.statement.key)
+
+        val marked = draw(problem.copy(marks = listOf(Mark("m1", "p1", Verdict.WRONG, "Check \$x=0\$.", createdAt = 1000L))))
+        assertNotEquals(initial, marked)
+        assertEquals(WebStatus("again", "Try again"), marked.status)
+        assertEquals(1, marked.marks.size)
+        assertNotNull(marked.marks[0].feedback)
+        assertNotEquals(marked.statement.key, marked.marks[0].feedback!!.key)
+    }
+
+    @Test
+    fun themeSwitchChangesKeysForEveryTypstText() {
+        val withAll = problem.copy(
+            solutionUnlockedAt = 10L,
+            marks = listOf(Mark("m1", "p1", Verdict.PARTIAL, "Almost there.", createdAt = 1000L)),
+        )
+        val light = draw(withAll, dark = false)
+        val dark = draw(withAll, dark = true)
+        assertNotEquals(light.statement.key, dark.statement.key)
+        assertNotEquals(light.solution!!.key, dark.solution!!.key)
+        assertNotEquals(light.marks[0].feedback!!.key, dark.marks[0].feedback!!.key)
     }
 
     @Test
@@ -84,6 +119,8 @@ class ItemPageTest {
         assertEquals(Column(800f, 533), column)
         assertEquals("a wide screen gets margins", Column(840f, 560), columnFor(1280f, 1f))
         assertEquals("larger text, so fewer points", Column(840f, 280), columnFor(1280f, 2f))
+        val degenerate = columnFor(0f, 0f)
+        assertTrue(degenerate.widthDp >= 1f && degenerate.widthPt >= 1 && degenerate.scale.isFinite() && degenerate.scale > 0f)
     }
 
     @Test
@@ -92,6 +129,7 @@ class ItemPageTest {
         assertEquals(listOf("p5", "p6", "p4"), itemsToDraw(items, 5).map { it.id })
         assertEquals(listOf("p0", "p1"), itemsToDraw(items, 0).map { it.id })
         assertEquals(listOf("p99", "p98"), itemsToDraw(items, 99).map { it.id })
+        assertEquals(listOf("p0"), itemsToDraw(listOf(problem.copy(id = "p0")), 0).map { it.id })
     }
 
     @Test
@@ -103,22 +141,74 @@ class ItemPageTest {
     fun onlyPackagedFilesAreServed() {
         val host = "2sigma-items.invalid"
         assertEquals("typst/page.html" to "text/html", assetFor("https", host, "/page.html"))
+        assertEquals("typst/worker.js" to "text/javascript", assetFor("https", host, "/worker.js"))
+        assertEquals("typst/compiler/typst_ts_web_compiler.mjs" to "text/javascript", assetFor("https", host, "/compiler/typst_ts_web_compiler.mjs"))
         assertEquals("application/wasm", assetFor("https", host, "/compiler/typst_ts_web_compiler_bg.wasm")?.second)
+        assertEquals("typst/renderer/typst_ts_renderer.mjs" to "text/javascript", assetFor("https", host, "/renderer/typst_ts_renderer.mjs"))
+        assertEquals("application/wasm", assetFor("https", host, "/renderer/typst_ts_renderer_bg.wasm")?.second)
         assertNull(assetFor("https", "packages.typst.org", "/page.html"))
+        assertNull(assetFor("https", "evil.example", "/worker.js"))
         assertNull(assetFor("http", host, "/page.html"))
+        assertNull(assetFor("https", host, "/page.html", port = 443))
         assertNull(assetFor("file", null, "/page.html"))
+        assertNull(assetFor("https", host, "page.html"))
         assertNull(assetFor("https", host, "/../secret.js"))
+        assertNull(assetFor("https", host, "/compiler\\typst.js"))
+        assertNull(assetFor("https", host, "//page.html"))
         assertNull(assetFor("https", host, "/open/3"))
         assertNull(assetFor("https", host, "/README.md"))
     }
 
     @Test
-    fun everyFileThePageNeedsIsPackaged() {
+    fun openLinksOnlyMatchCurrentRenderOnItemsOrigin() {
+        val host = "2sigma-items.invalid"
+        assertTrue(isOpenLink("https", host, "/open/3", -1, render = 3))
+        assertFalse(isOpenLink("https", host, "/open/2", -1, render = 3))
+        assertFalse(isOpenLink("http", host, "/open/3", -1, render = 3))
+        assertFalse(isOpenLink("https", host, "/open/3", 8443, render = 3))
+        assertFalse(isOpenLink("https", "evil.example", "/open/3", -1, render = 3))
+        assertFalse(isOpenLink("https", host, "/open/3/extra", -1, render = 3))
+        assertFalse(isOpenLink("javascript", null, null, -1, render = 3))
+    }
+
+    @Test
+    fun pageScriptEscapesLineSeparatorsAndWrapsShowItems() {
+        val tricky = problem.copy(title = "A\u2028B\u2029\"</script>")
+        val script = pageScript(webPage(1, listOf(draw(tricky)), column, dark = false, colors = emptyMap()))
+        assertTrue(script.startsWith("showItems("))
+        assertTrue(script.endsWith(")"))
+        assertFalse("\u2028" in script)
+        assertFalse("\u2029" in script)
+        assertTrue("\\u2028" in script)
+        assertTrue("\\u2029" in script)
+    }
+
+    @Test
+    fun everyFileThePageNeedsIsPackagedAndIsolated() {
         val assets = File("src/main/assets")
         val page = File(assets, "typst/page.js").readText()
+        val worker = File(assets, "typst/worker.js").readText()
+        val html = File(assets, "typst/page.html").readText()
         val fonts = Regex("\"([\\w-]+\\.[ot]tf)\"").findAll(page).map { it.groupValues[1] }.toSet()
         assertEquals(File(assets, "typst/fonts").list()!!.filter { it.endsWith("tf") }.toSet(), fonts)
-        assertTrue("the page has the policy of the worker", "content=\"$CONTENT_POLICY\"" in File(assets, "typst/page.html").readText())
-        assertNotNull(assetFor("https", "2sigma-items.invalid", "/worker.js"))
+        assertTrue("the page has the policy of the worker", "content=\"$CONTENT_POLICY\"" in html)
+        for (path in listOf(
+            "/page.html",
+            "/page.css",
+            "/page.js",
+            "/worker.js",
+            "/compiler/typst_ts_web_compiler.mjs",
+            "/compiler/typst_ts_web_compiler_bg.wasm",
+            "/renderer/typst_ts_renderer.mjs",
+            "/renderer/typst_ts_renderer_bg.wasm",
+        )) {
+            val mapped = assetFor("https", "2sigma-items.invalid", path)
+            assertNotNull(path, mapped)
+            assertTrue(path, File(assets, mapped!!.first).isFile)
+        }
+        for (forbidden in listOf("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")) {
+            assertFalse("page.js must not use $forbidden", forbidden in page)
+        }
+        assertTrue("worker excludes SVG JS flag", "BODY_DEFS_AND_CSS = 1 | 2 | 4;" in worker)
     }
 }

@@ -209,9 +209,13 @@ class Wb2Renderer(
                                 tenantId = selection.tenantId,
                             )
                             val tmp = File(pagesCacheDir, "$cacheKey.$fileExt.tmp-${System.nanoTime()}")
-                            ImageIO.write(img, fileExt, tmp)
-                            Files.move(tmp.toPath(), cacheFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                            evictLru(pagesCacheDir, maxCacheFiles)
+                            try {
+                                ImageIO.write(img, fileExt, tmp)
+                                Files.move(tmp.toPath(), cacheFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                                evictLru(pagesCacheDir, maxCacheFiles)
+                            } finally {
+                                tmp.delete()
+                            }
                         }
                     }
                 }
@@ -274,27 +278,31 @@ class Wb2Renderer(
                 withContext(Dispatchers.IO) {
                     if (!cacheFile.exists() || cacheFile.length() == 0L) {
                         val tmp = File(pagesCacheDir, "$cacheKey.pdf.tmp-${System.nanoTime()}")
-                        PDDocument().use { pdfDoc ->
-                            for ((_, page) in selected) {
-                                val img = renderPageToImage(
-                                    page = page,
-                                    canvasHeight = selection.doc.canvasHeight,
-                                    colors = colors,
-                                    scale = scale,
-                                    opaqueRgb = false,
-                                    tenantId = selection.tenantId,
-                                )
-                                val pdPage = PDPage(PDRectangle(PORTRAIT_SHEET_WIDTH, selection.doc.canvasHeight))
-                                pdfDoc.addPage(pdPage)
-                                val pdImg = LosslessFactory.createFromImage(pdfDoc, img)
-                                PDPageContentStream(pdfDoc, pdPage).use { cs ->
-                                    cs.drawImage(pdImg, 0f, 0f, PORTRAIT_SHEET_WIDTH, selection.doc.canvasHeight)
+                        try {
+                            PDDocument().use { pdfDoc ->
+                                for ((_, page) in selected) {
+                                    val img = renderPageToImage(
+                                        page = page,
+                                        canvasHeight = selection.doc.canvasHeight,
+                                        colors = colors,
+                                        scale = scale,
+                                        opaqueRgb = false,
+                                        tenantId = selection.tenantId,
+                                    )
+                                    val pdPage = PDPage(PDRectangle(PORTRAIT_SHEET_WIDTH, selection.doc.canvasHeight))
+                                    pdfDoc.addPage(pdPage)
+                                    val pdImg = LosslessFactory.createFromImage(pdfDoc, img)
+                                    PDPageContentStream(pdfDoc, pdPage).use { cs ->
+                                        cs.drawImage(pdImg, 0f, 0f, PORTRAIT_SHEET_WIDTH, selection.doc.canvasHeight)
+                                    }
                                 }
+                                pdfDoc.save(tmp)
                             }
-                            pdfDoc.save(tmp)
+                            Files.move(tmp.toPath(), cacheFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                            evictLru(pagesCacheDir, maxCacheFiles)
+                        } finally {
+                            tmp.delete()
                         }
-                        Files.move(tmp.toPath(), cacheFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                        evictLru(pagesCacheDir, maxCacheFiles)
                     }
                 }
             }

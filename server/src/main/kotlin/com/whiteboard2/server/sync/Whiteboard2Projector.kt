@@ -362,8 +362,10 @@ class Whiteboard2Projector(
             for (record in batch.ops) {
                 applyOrSkip(db, "op ${record.seq} (${record.opType})") {
                     val op = decodeWbOp(record.payloadJson)
-                    // The writer sends back what the hub added. By then the AI may have changed it again.
-                    val isOld = op is WbOpPayload.UpsertItem && (itemUpdatedAt(db, op.item.id) ?: 0L) > op.item.updatedAt
+                    // The writer sends back what the hub added. By then the AI may have changed or deleted it.
+                    val isOld = op is WbOpPayload.UpsertItem && itemState(db, op.item.id)?.let {
+                        it.updatedAt > op.item.updatedAt || (it.deletedAt > 0L && it.deletedAt >= op.item.updatedAt)
+                    } == true
                     if (!isOld) applier.apply(op)
                 }
                 seq = record.seq
@@ -396,7 +398,9 @@ class Whiteboard2Projector(
                 op.opType == SourceOpType.CREATE_NOTEBOOK -> op.notebookId
                 op.opType == SourceOpType.ATTACH_SOURCE -> (op.notebookId to op.sha256).also { if (it in sources) return false }
                 change is WbOpPayload.UpsertNote -> change.id.also { if (it in notes) return false }
-                change is WbOpPayload.UpsertItem -> return (itemUpdatedAt(db, change.item.id) ?: -1L) < change.item.updatedAt
+                change is WbOpPayload.UpsertItem -> return itemState(db, change.item.id).let {
+                    it == null || (it.updatedAt < change.item.updatedAt && (it.deletedAt == 0L || it.deletedAt < change.item.updatedAt))
+                }
                 else -> return true
             }
             return (deletedAt[key] ?: -1L) < op.createdAt
@@ -418,8 +422,12 @@ class Whiteboard2Projector(
         }
     }
 
-    private fun itemUpdatedAt(db: SqlDb, itemId: String): Long? =
-        db.query("SELECT updated_at FROM items WHERE source = ? AND id = ?", LOCAL, itemId) { it.long(0) }.firstOrNull()
+    private class ItemState(val updatedAt: Long, val deletedAt: Long)
+
+    private fun itemState(db: SqlDb, itemId: String): ItemState? =
+        db.query("SELECT updated_at, deleted_at FROM items WHERE source = ? AND id = ?", LOCAL, itemId) {
+            ItemState(it.long(0), it.long(1))
+        }.firstOrNull()
 
     /**
      * One op that can never be applied, such as a note for a notebook that was deleted, must not hold up

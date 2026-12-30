@@ -117,9 +117,13 @@ class SourceInspector(
                                 if (!cached.exists() || cached.length() == 0L) {
                                     val rendered = renderer.renderImageWithDPI(pageNum - 1, dpi.toFloat(), ImageType.RGB)
                                     val tmp = File(sourcePagesCacheDir, "${sha256}-p${pageNum}-dpi${dpi}.png.tmp-${System.nanoTime()}")
-                                    ImageIO.write(rendered, "png", tmp)
-                                    Files.move(tmp.toPath(), cached.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                                    evictLru(sourcePagesCacheDir, maxPageCacheFiles)
+                                    try {
+                                        ImageIO.write(rendered, "png", tmp)
+                                        Files.move(tmp.toPath(), cached.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                                        evictLru(sourcePagesCacheDir, maxPageCacheFiles)
+                                    } finally {
+                                        tmp.delete()
+                                    }
                                 }
                             }
                         }

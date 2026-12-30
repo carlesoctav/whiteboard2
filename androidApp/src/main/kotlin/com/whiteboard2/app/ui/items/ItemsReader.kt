@@ -6,6 +6,10 @@ import android.content.Context
 import android.content.res.Configuration
 import android.util.Log
 import android.view.ViewGroup
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -24,10 +28,24 @@ internal object ItemsReader {
         private set
     private val session = UUID.randomUUID().toString()
     private var watchesMemory = false
+    private var blockedServiceWorkers = false
 
     fun start(context: Context) {
         if (webView != null) return
         val app = context.applicationContext
+        if (!blockedServiceWorkers) {
+            try {
+                ServiceWorkerController.getInstance().apply {
+                    serviceWorkerWebSettings.blockNetworkLoads = true
+                    setServiceWorkerClient(object : ServiceWorkerClient() {
+                        override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse = blockedResponse()
+                    })
+                }
+                blockedServiceWorkers = true
+            } catch (e: RuntimeException) {
+                Log.w("ItemsReader", "No ServiceWorkerController", e)
+            }
+        }
         webView = try {
             ItemsWebView(app, session, onGone = ::release)
         } catch (e: RuntimeException) {
@@ -40,6 +58,7 @@ internal object ItemsReader {
 
     private fun release(old: ItemsWebView) {
         if (webView === old) webView = null
+        old.listener = null
         (old.parent as? ViewGroup)?.removeView(old)
         old.destroy()
     }

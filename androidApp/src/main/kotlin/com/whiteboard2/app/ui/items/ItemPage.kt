@@ -31,8 +31,9 @@ internal data class Column(val widthDp: Float, val widthPt: Int) {
 }
 
 internal fun columnFor(screenWidthDp: Float, fontScale: Float): Column {
-    val width = min(screenWidthDp, WIDEST_COLUMN_DP)
-    return Column(width, (width / (DP_PER_PT * fontScale)).roundToInt().coerceAtLeast(1))
+    val width = min(screenWidthDp, WIDEST_COLUMN_DP).coerceAtLeast(1f)
+    val safeFontScale = fontScale.coerceAtLeast(0.1f)
+    return Column(width, (width / (DP_PER_PT * safeFontScale)).roundToInt().coerceAtLeast(1))
 }
 
 /** What page.js draws. The shown item comes first, then its neighbours, which it prepares. */

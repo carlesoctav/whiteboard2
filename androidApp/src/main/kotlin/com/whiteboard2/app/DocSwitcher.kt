@@ -27,6 +27,7 @@ class DocSwitcher(
         private set
     var shown: DocKey? = null
         private set
+    private var generation: Long = 0L
 
     private val _next = MutableStateFlow<DocumentLoad?>(null)
 
@@ -36,6 +37,7 @@ class DocSwitcher(
     /** False when there is no such note or problem (any more). */
     suspend fun open(key: DocKey): Boolean {
         commitInk()
+        val gen = ++generation
         wanted = key
         // The canvas still has it, with ink that may be newer than what a load would find.
         if (shown?.docId == key.docId) {
@@ -43,8 +45,9 @@ class DocSwitcher(
             _next.value = null
             return true
         }
+        _next.value = null
         val document = load(key.docId)
-        if (wanted != key) return true // Something else was opened in the meantime.
+        if (generation != gen) return true // Something else was opened or reloaded in the meantime.
         if (document == null) {
             wanted = shown
             return false
@@ -60,9 +63,10 @@ class DocSwitcher(
     suspend fun reload() {
         val key = wanted ?: return
         if (shown?.docId == key.docId) return
+        val gen = ++generation
         commitInk()
         val document = load(key.docId) ?: return
-        if (wanted == key && shown?.docId != key.docId) _next.value = DocumentLoad(key, document)
+        if (generation == gen && shown?.docId != key.docId) _next.value = DocumentLoad(key, document)
     }
 
     /**

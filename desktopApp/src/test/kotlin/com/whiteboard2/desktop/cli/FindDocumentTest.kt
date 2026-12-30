@@ -49,4 +49,11 @@ class FindDocumentTest {
         assertEquals("Note not found: nope", assertFailsWith<CliException> { find(note = "nope") }.message)
         assertEquals("Notebook not found: nope", assertFailsWith<CliException> { find(notebook = "nope") }.message)
     }
+
+    @Test
+    fun `parsePageSpec accepts single pages, ranges, and all`() {
+        assertEquals(listOf(1, 2, 3, 4), parsePageSpec("all", 4))
+        assertEquals(listOf(1, 2, 3, 4), parsePageSpec("ALL", 4))
+        assertEquals(listOf(2, 4, 5, 6), parsePageSpec("2,4-6", 8))
+    }
 }

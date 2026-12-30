@@ -47,7 +47,7 @@ private val USAGE = """
 Usage:
   wb ls [--source android|local]
   wb context [--source android|local]
-  wb render [--source android|local] [--notebook <name|id>] [--note <name|id>] [--problem <title|id>] [--page <N|start-end|a,b-c>] [--theme dark|light] [-o <path.png>]
+  wb render [--source android|local] [--notebook <name|id>] [--note <name|id>] [--problem <title|id>] [--page <N|start-end|a,b-c|all>] [--theme dark|light] [-o <path.png>]
   wb mcp
   wb sync status
   wb sync join <WB2:...|wb2-setup:...> [--name <device-name>]
@@ -114,11 +114,11 @@ private fun runLs(args: List<String>) {
                 store.local?.let { add("local" to it) }
             }
             "android" -> listOf("android" to (store.device ?: die("No synced android device database found.")))
-            "local" -> listOf("local" to (store.local ?: die("No local whiteboard database found.")))
+            "local" -> listOf("local" to (store.local ?: die("No local 2Sigma database found.")))
             else -> die("Invalid --source: $sourceFilter (expected android or local)")
         }
 
-        if (sources.isEmpty()) die("No whiteboard databases found.")
+        if (sources.isEmpty()) die("No 2Sigma databases found.")
 
         for ((name, db) in sources) {
             val header = if (name == "android") {
@@ -173,10 +173,10 @@ private fun runContext(args: List<String>) {
             null -> when {
                 store.device != null -> "android" to store.device
                 store.local != null -> "local" to store.local
-                else -> die("No whiteboard databases found.")
+                else -> die("No 2Sigma databases found.")
             }
             "android" -> "android" to (store.device ?: die("No synced android device database found."))
-            "local" -> "local" to (store.local ?: die("No local whiteboard database found."))
+            "local" -> "local" to (store.local ?: die("No local 2Sigma database found."))
             else -> die("Invalid --source: $sourceOpt (expected android or local)")
         }
 
@@ -500,9 +500,9 @@ private fun runRender(args: List<String>) {
 
     openReadOnlyStore().use { store ->
         val db = when (sourceOpt) {
-            null -> store.device ?: store.local ?: die("No whiteboard databases found.")
+            null -> store.device ?: store.local ?: die("No 2Sigma databases found.")
             "android" -> store.device ?: die("No synced android device database found.")
-            "local" -> store.local ?: die("No local whiteboard database found.")
+            "local" -> store.local ?: die("No local 2Sigma database found.")
             else -> die("Invalid --source: $sourceOpt (expected android or local)")
         }
 
@@ -558,6 +558,10 @@ internal fun findDocument(manifest: NotebookManifest, notebookOpt: String?, note
 }
 
 internal fun parsePageSpec(spec: String, maxPage: Int): List<Int> {
+    if (spec.trim().equals("all", ignoreCase = true)) {
+        if (maxPage < 1) die("There are no pages yet")
+        return (1..maxPage).toList()
+    }
     val result = LinkedHashSet<Int>()
     for (part in spec.split(",")) {
         val token = part.trim()

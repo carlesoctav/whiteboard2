@@ -69,6 +69,7 @@ import com.whiteboard2.app.toWb
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
 import com.whiteboard2.app.ui.export.PageSelectionModal
 import com.whiteboard2.app.ui.items.ItemsLayer
+import com.whiteboard2.app.ui.items.prepareItems
 import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
 import com.whiteboard2.app.ui.pdf.importPdfFromUri
 import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
@@ -259,6 +260,7 @@ fun AndroidWhiteboardScreen(
 
     val hasItems = uiState.items.isNotEmpty()
     LaunchedEffect(canvasViewRef, hasItems) { canvasViewRef?.swipeUpLabel = if (hasItems) "Items" else "Sources" }
+    LaunchedEffect(uiState.activeNoteId, hasItems) { if (hasItems) prepareItems(context) }
     LaunchedEffect(uiState.items) { layers = layers.without(uiState.items) }
 
     // Apply inbound real-time sync deltas directly to InkCanvasView
@@ -868,7 +870,7 @@ fun AndroidWhiteboardScreen(
             }
         }
 
-        val layerItem = uiState.items.firstOrNull { it.id == layers.itemId }
+        val layerItem = uiState.items.firstOrNull { it.id == layers.itemId } ?: uiState.items.firstOrNull()
         if (layers.top == Layer.ITEMS && layerItem != null) {
             ItemsLayer(
                 items = uiState.items,

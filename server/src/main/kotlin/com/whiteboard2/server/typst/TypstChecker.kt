@@ -44,8 +44,8 @@ class TypstChecker(
     fun version(): String? = foundVersion ?: try {
         val process = ProcessBuilder(binary, "--version").redirectErrorStream(true).start()
         val text = process.inputStream.bufferedReader().use { it.readText() }
-        process.waitFor()
-        text.trim().removePrefix("typst ").substringBefore(' ').also { foundVersion = it }
+        if (process.waitFor() != 0) null
+        else text.trim().removePrefix("typst ").substringBefore(' ').takeIf { it.isNotEmpty() }?.also { foundVersion = it }
     } catch (_: IOException) {
         null
     }

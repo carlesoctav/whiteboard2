@@ -255,6 +255,7 @@ class ItemToolsTest {
         vault.push(WbOpPayload.UpsertSource("nb", Source("b".repeat(64), "abbott-solutions.pdf", pageCount = 3)))
         assertContains(fails("wb_get_source", "source" to "abbott"), "abbott-solutions.pdf")
         assertEquals("a".repeat(64), ok("wb_get_source", "source" to "abbott.pdf").json.text("sha256"))
+        assertEquals("b".repeat(64), ok("wb_get_source", "source" to "b".repeat(12)).json.text("sha256"))
     }
 
     @Test
@@ -296,15 +297,23 @@ class ItemToolsTest {
         val names = rpc("tools/list", JsonObject(emptyMap()), token)["result"]!!.jsonObject["tools"]!!.jsonArray.map { it.jsonObject.text("name") }
         assertEquals(READ_TOOLS, names.toSet())
         val before = sent().size
-        val answer = rpc(
-            "tools/call",
-            buildJsonObject {
-                put("name", "wb_problem_unlock")
-                put("arguments", buildJsonObject { put("problem", problem) })
-            },
-            token,
-        )
-        assertTrue("error" in answer || answer["result"]!!.jsonObject.text("isError") == "true", "$answer")
+        for ((toolName, args) in listOf(
+            "wb_problem_unlock" to buildJsonObject { put("problem", problem) },
+            "wb_problem_mark" to buildJsonObject { put("problem", problem); put("verdict", "correct"); put("feedback", "ok") },
+            "wb_problem_add" to buildJsonObject { put("note", "n1"); put("title", "T"); put("body", "B"); put("solution", "S") },
+            "wb_create_note" to buildJsonObject { put("notebook", "nb"); put("name", "N") },
+            "wb_create_notebook" to buildJsonObject { put("name", "NB") },
+        )) {
+            val answer = rpc(
+                "tools/call",
+                buildJsonObject {
+                    put("name", toolName)
+                    put("arguments", args)
+                },
+                token,
+            )
+            assertTrue("error" in answer || answer["result"]!!.jsonObject.text("isError") == "true", "$toolName: $answer")
+        }
         assertEquals(before, sent().size)
         assertFalse(vault.read { it.manifest() }.notebooks.flatMap { it.problems }.single().solutionUnlocked)
         assertContains(call("wb_quiz_context", token = token).all, "can only read")
