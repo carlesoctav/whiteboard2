@@ -161,6 +161,14 @@ class AndroidWhiteboardStoreTest {
     }
 
     @Test
+    fun anOpenProblemShowsWithoutTheRestOfItsNote() {
+        addProblem("p")
+        addProblem("q")
+        assertEquals(listOf("p", "q"), store.items("note").map { it.id }.sorted())
+        assertEquals(listOf("q"), store.items("note", "q").map { it.id })
+    }
+
+    @Test
     fun hubOpsAreSentOnAndTwiceChangesNothing() {
         store.addPage("note", "p2", WbPaperTemplate.RULED, select = true)
         store.clearOutbox()
