@@ -10,6 +10,7 @@ import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbPoint
 import com.whiteboard2.model.WbStroke
 import com.whiteboard2.model.WbTool
+import com.whiteboard2.model.newPageId
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -17,13 +18,13 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonClassDiscriminator
 
 /**
- * Whiteboard Sync Protocol v4.
+ * Whiteboard Sync Protocol v5.
  *
  * Text WebSocket frames carry JSON-encoded [SyncMessage] envelopes discriminated by `"type"`.
  * Binary WebSocket frames carry raw `whiteboard.db` SQLite bytes for Android -> Desktop full
  * presync on connect.
  */
-const val WHITEBOARD_PROTOCOL_VERSION = 4
+const val WHITEBOARD_PROTOCOL_VERSION = 5
 const val DEFAULT_SYNC_PORT = 9876
 const val DEFAULT_SOURCE_HTTP_PORT = 9877
 const val DEFAULT_DISCOVERY_PORT = 9878
@@ -96,21 +97,16 @@ data class SyncStroke(
 
 @Serializable
 data class SyncPage(
-    val id: String = "page-1",
+    val id: String = newPageId(),
     val background: WbPaperTemplate = WbPaperTemplate.DOTS,
     val strokes: List<SyncStroke> = emptyList(),
     val images: List<WbImage> = emptyList(),
-    @SerialName("problem_id")
-    val problemId: String = "",
-    val scratch: Int = 0,
 ) {
     fun toWbPage(): WbPage = WbPage(
         id = id,
         background = background,
         strokes = strokes.map { it.toWbStroke() },
         images = images,
-        problemId = problemId,
-        scratch = scratch,
     )
 
     companion object {
@@ -119,8 +115,6 @@ data class SyncPage(
             background = page.background,
             strokes = page.strokes.map(SyncStroke::fromWbStroke),
             images = page.images,
-            problemId = page.problemId,
-            scratch = page.scratch,
         )
     }
 }
@@ -147,18 +141,19 @@ sealed interface SyncMessage {
         val notebooks: List<Notebook>,
         @SerialName("active_notebook_id")
         val activeNotebookId: String,
-        @SerialName("active_section_id")
-        val activeSectionId: String,
+        @SerialName("active_note_id")
+        val activeNoteId: String,
         val theme: String = "dark",
     ) : SyncMessage
 
     @Serializable
-    @SerialName("section_snapshot")
-    data class SectionSnapshot(
+    @SerialName("doc_snapshot")
+    data class DocSnapshot(
         @SerialName("notebook_id")
         val notebookId: String,
-        @SerialName("section_id")
-        val sectionId: String,
+        /** A note or a problem. */
+        @SerialName("doc_id")
+        val docId: String,
         val title: String = "",
         @SerialName("active_page")
         val activePage: Int = 0,
@@ -218,8 +213,8 @@ sealed interface SyncMessage {
     ) : SyncMessage
 
     @Serializable
-    @SerialName("create_section")
-    data class CreateSection(
+    @SerialName("create_note")
+    data class CreateNote(
         val id: String,
         @SerialName("notebook_id")
         val notebookId: String,
@@ -227,38 +222,38 @@ sealed interface SyncMessage {
     ) : SyncMessage
 
     @Serializable
-    @SerialName("rename_section")
-    data class RenameSection(
+    @SerialName("rename_note")
+    data class RenameNote(
         @SerialName("notebook_id")
         val notebookId: String,
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("note_id")
+        val noteId: String,
         val name: String,
     ) : SyncMessage
 
     @Serializable
-    @SerialName("delete_section")
-    data class DeleteSection(
+    @SerialName("delete_note")
+    data class DeleteNote(
         @SerialName("notebook_id")
         val notebookId: String,
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("note_id")
+        val noteId: String,
     ) : SyncMessage
 
     @Serializable
-    @SerialName("select_section")
-    data class SelectSection(
+    @SerialName("select_note")
+    data class SelectNote(
         @SerialName("notebook_id")
         val notebookId: String,
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("note_id")
+        val noteId: String,
     ) : SyncMessage
 
     @Serializable
     @SerialName("stroke_begin")
     data class StrokeBegin(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("stroke_id")
@@ -272,8 +267,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("stroke_points")
     data class StrokePoints(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("stroke_id")
@@ -284,8 +279,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("stroke_end")
     data class StrokeEnd(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("stroke_id")
@@ -295,8 +290,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("add_strokes")
     data class AddStrokes(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         val strokes: List<SyncStroke>,
@@ -305,8 +300,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("erase_strokes")
     data class EraseStrokes(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("stroke_ids")
@@ -316,8 +311,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("add_page")
     data class AddPage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_id")
         val pageId: String,
         val background: WbPaperTemplate,
@@ -326,8 +321,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("delete_page")
     data class DeletePage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
     ) : SyncMessage
@@ -335,8 +330,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("select_page")
     data class SelectPage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
     ) : SyncMessage
@@ -344,8 +339,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("clear_page")
     data class ClearPage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
     ) : SyncMessage
@@ -353,8 +348,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("set_background")
     data class SetBackground(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         val background: WbPaperTemplate,
@@ -371,8 +366,8 @@ sealed interface SyncMessage {
     data class OpenQalc(
         @SerialName("notebook_name")
         val notebookName: String,
-        @SerialName("section_name")
-        val sectionName: String,
+        @SerialName("note_name")
+        val noteName: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("notebook_path")
@@ -388,8 +383,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("add_image")
     data class AddImage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         val image: WbImage,
@@ -398,8 +393,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("update_image")
     data class UpdateImage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("image_id")
@@ -413,8 +408,8 @@ sealed interface SyncMessage {
     @Serializable
     @SerialName("delete_image")
     data class DeleteImage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("doc_id")
+        val docId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("image_id")

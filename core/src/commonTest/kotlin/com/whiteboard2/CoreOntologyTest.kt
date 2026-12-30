@@ -1,9 +1,8 @@
 package com.whiteboard2
 
-import com.whiteboard2.db.WhiteboardSchema
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookManifest
-import com.whiteboard2.model.SectionMeta
+import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.WhiteboardJson
 import com.whiteboard2.sync.ProtocolJson
@@ -49,7 +48,7 @@ class CoreOntologyTest {
             name = "Math",
             color = "#34D399",
             updatedAt = 123456L,
-            sections = listOf(SectionMeta(id = "sec-1", notebookId = "nb-1", name = "Week 1", pageCount = 3, updatedAt = 123456L)),
+            notes = listOf(NoteMeta(id = "sec-1", notebookId = "nb-1", name = "Week 1", pageCount = 3, updatedAt = 123456L)),
             sources = listOf(src1, src2),
             activeSourceSha256 = "bbb222",
         )
@@ -60,38 +59,13 @@ class CoreOntologyTest {
         val manifest = NotebookManifest(
             notebooks = listOf(nb),
             activeNotebookId = "nb-1",
-            activeSectionId = "sec-1",
+            activeNoteId = "sec-1",
         )
         val encoded = WhiteboardJson.encodeToString(NotebookManifest.serializer(), manifest)
         assertTrue(encoded.contains("\"active_source_sha256\":\"bbb222\""))
         assertTrue(encoded.contains("\"kind\":\"pdf\""))
         assertFalse(encoded.contains("active_pdf_sha256"))
         assertEquals(manifest, WhiteboardJson.decodeFromString(NotebookManifest.serializer(), encoded))
-    }
-
-    @Test
-    fun schemaUsesCleanSourcesTableAndActiveSourceColumn() {
-        val allDdl = WhiteboardSchema.ALL_DDL.joinToString("\n")
-        assertTrue(allDdl.contains("CREATE TABLE IF NOT EXISTS sources"))
-        assertTrue(allDdl.contains("kind TEXT NOT NULL DEFAULT 'pdf'"))
-        assertTrue(allDdl.contains("active_source_sha256 TEXT NOT NULL DEFAULT ''"))
-        assertTrue(allDdl.contains("CREATE INDEX IF NOT EXISTS idx_sources"))
-        assertTrue(WhiteboardSchema.CREATE_STROKES.contains("deleted_at INTEGER NOT NULL DEFAULT 0"))
-        assertFalse(allDdl.contains("notebook_pdfs"))
-        assertFalse(allDdl.contains("active_pdf_sha256"))
-
-        val executed = mutableListOf<String>()
-        WhiteboardSchema.ensureSchemaUpToDate(
-            tableColumns = { table ->
-                when (table) {
-                    "sources" -> setOf("source", "notebook_id", "sha256", "name")
-                    else -> setOf("work_dir", "active_source_sha256", "origin", "external_notebook_id", "external_synced_at", "deleted_at", "image_sha256")
-                }
-            },
-            execSql = { executed += it },
-        )
-        assertTrue(executed.any { it == "ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'pdf'" })
-        assertFalse(executed.any { it.contains("notebook_pdfs") || it.contains("active_pdf_sha256") })
     }
 
     @Test

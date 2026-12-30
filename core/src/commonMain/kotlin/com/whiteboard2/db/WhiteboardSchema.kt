@@ -1,6 +1,7 @@
 package com.whiteboard2.db
 
 import com.whiteboard2.ink.encodeWbPointsToBytes
+import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbPoint
 import com.whiteboard2.model.WbStroke
@@ -22,12 +23,12 @@ data class ColumnMigration(
 
 object WhiteboardSchema {
     const val DB_NAME = "whiteboard.db"
-    const val DB_VERSION = 1
+    const val DB_VERSION = 2
     const val SOURCE_LOCAL = "local"
     const val SOURCE_ANDROID = "android"
 
     const val META_ACTIVE_NOTEBOOK_ID = "active_notebook_id"
-    const val META_ACTIVE_SECTION_ID = "active_section_id"
+    const val META_ACTIVE_NOTE_ID = "active_note_id"
     const val META_THEME = "theme"
 
     const val PRAGMA_WAL = "PRAGMA journal_mode=WAL"
@@ -76,43 +77,124 @@ object WhiteboardSchema {
             ON sources(source, notebook_id, sort_order)
     """
 
-    const val CREATE_SECTIONS = """
-        CREATE TABLE IF NOT EXISTS sections (
+    const val CREATE_NOTES = """
+        CREATE TABLE IF NOT EXISTS notes (
             source TEXT NOT NULL DEFAULT 'local',
             id TEXT NOT NULL,
             notebook_id TEXT NOT NULL,
+            type TEXT NOT NULL DEFAULT 'note',
             name TEXT NOT NULL,
             active_page INTEGER NOT NULL DEFAULT 0,
             portrait_sheet_height REAL NOT NULL DEFAULT 1216.0,
             sort_order INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             deleted_at INTEGER NOT NULL DEFAULT 0,
-            tag TEXT NOT NULL DEFAULT '',
-            course_ref TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (source, id),
             FOREIGN KEY (source, notebook_id) REFERENCES notebooks(source, id) ON DELETE CASCADE
         )
     """
 
-    const val CREATE_PAGES = """
-        CREATE TABLE IF NOT EXISTS pages (
-            source TEXT NOT NULL DEFAULT 'local',
-            section_id TEXT NOT NULL,
-            page_index INTEGER NOT NULL,
-            id TEXT NOT NULL,
-            background TEXT NOT NULL DEFAULT 'dots',
-            deleted_at INTEGER NOT NULL DEFAULT 0,
-            problem_id TEXT NOT NULL DEFAULT '',
-            scratch INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (source, section_id, page_index),
-            FOREIGN KEY (source, section_id) REFERENCES sections(source, id) ON DELETE CASCADE
+    const val CREATE_IDX_NOTES = """
+        CREATE INDEX IF NOT EXISTS idx_notes_notebook
+            ON notes(source, notebook_id, sort_order)
+    """
+
+    /** Holds the values of `items.type`. See [com.whiteboard2.model.ItemType]. */
+    const val CREATE_ITEM_TYPES = """
+        CREATE TABLE IF NOT EXISTS item_types (
+            name TEXT PRIMARY KEY
         )
     """
 
+    /** What the AI attached to a note. A problem has more in `problems`. */
+    const val CREATE_ITEMS = """
+        CREATE TABLE IF NOT EXISTS items (
+            source TEXT NOT NULL DEFAULT 'local',
+            id TEXT NOT NULL,
+            note_id TEXT NOT NULL,
+            type TEXT NOT NULL REFERENCES item_types(name),
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            reference TEXT NOT NULL DEFAULT '',
+            source_sha256 TEXT NOT NULL DEFAULT '',
+            source_page INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source, id),
+            FOREIGN KEY (source, note_id) REFERENCES notes(source, id) ON DELETE CASCADE
+        )
+    """
+
+    const val CREATE_IDX_ITEMS = """
+        CREATE INDEX IF NOT EXISTS idx_items_note
+            ON items(source, note_id, type, position)
+    """
+
+    const val CREATE_PROBLEMS = """
+        CREATE TABLE IF NOT EXISTS problems (
+            source TEXT NOT NULL DEFAULT 'local',
+            item_id TEXT NOT NULL,
+            solution TEXT NOT NULL DEFAULT '',
+            solution_unlocked_at INTEGER NOT NULL DEFAULT 0,
+            active_page INTEGER NOT NULL DEFAULT 0,
+            worked_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source, item_id),
+            FOREIGN KEY (source, item_id) REFERENCES items(source, id) ON DELETE CASCADE
+        )
+    """
+
+    const val CREATE_MARKS = """
+        CREATE TABLE IF NOT EXISTS marks (
+            source TEXT NOT NULL DEFAULT 'local',
+            id TEXT NOT NULL,
+            problem_id TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            feedback TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (source, id),
+            FOREIGN KEY (source, problem_id) REFERENCES problems(source, item_id) ON DELETE CASCADE
+        )
+    """
+
+    const val CREATE_IDX_MARKS = """
+        CREATE INDEX IF NOT EXISTS idx_marks_problem
+            ON marks(source, problem_id, created_at)
+    """
+
+    /**
+     * A page belongs to a note or to a problem, never both. Its place is `page_index`, from 0
+     * without gaps among the pages that aren't deleted. A deleted page keeps its row, ink and old place.
+     */
+    const val CREATE_PAGES = """
+        CREATE TABLE IF NOT EXISTS pages (
+            source TEXT NOT NULL DEFAULT 'local',
+            id TEXT NOT NULL,
+            note_id TEXT,
+            problem_id TEXT,
+            page_index INTEGER NOT NULL,
+            background TEXT NOT NULL DEFAULT 'dots',
+            deleted_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source, id),
+            FOREIGN KEY (source, note_id) REFERENCES notes(source, id) ON DELETE CASCADE,
+            FOREIGN KEY (source, problem_id) REFERENCES problems(source, item_id) ON DELETE CASCADE,
+            CHECK ((note_id IS NULL) <> (problem_id IS NULL))
+        )
+    """
+
+    const val CREATE_IDX_PAGES_NOTE = """
+        CREATE INDEX IF NOT EXISTS idx_pages_note ON pages(source, note_id, page_index)
+    """
+
+    const val CREATE_IDX_PAGES_PROBLEM = """
+        CREATE INDEX IF NOT EXISTS idx_pages_problem ON pages(source, problem_id, page_index)
+    """
+
+    /** RESTRICT: a bug that removes a page must fail, not erase handwriting. */
     const val CREATE_STROKES = """
         CREATE TABLE IF NOT EXISTS strokes (
             source TEXT NOT NULL DEFAULT 'local',
-            section_id TEXT NOT NULL,
             page_id TEXT NOT NULL,
             id TEXT NOT NULL,
             z_order INTEGER NOT NULL,
@@ -122,19 +204,19 @@ object WhiteboardSchema {
             inputs_blob BLOB,
             shape_points_json TEXT,
             deleted_at INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (source, section_id, id)
+            PRIMARY KEY (source, page_id, id),
+            FOREIGN KEY (source, page_id) REFERENCES pages(source, id) ON DELETE RESTRICT
         )
     """
 
     const val CREATE_IDX_STROKES_PAGE = """
         CREATE INDEX IF NOT EXISTS idx_strokes_page
-            ON strokes(source, section_id, page_id, z_order)
+            ON strokes(source, page_id, z_order)
     """
 
     const val CREATE_PAGE_IMAGES = """
         CREATE TABLE IF NOT EXISTS page_images (
             source TEXT NOT NULL DEFAULT 'local',
-            section_id TEXT NOT NULL,
             page_id TEXT NOT NULL,
             id TEXT NOT NULL,
             x REAL NOT NULL,
@@ -145,13 +227,14 @@ object WhiteboardSchema {
             png_blob BLOB NOT NULL,
             image_sha256 TEXT NOT NULL DEFAULT '',
             deleted_at INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (source, section_id, id)
+            PRIMARY KEY (source, page_id, id),
+            FOREIGN KEY (source, page_id) REFERENCES pages(source, id) ON DELETE RESTRICT
         )
     """
 
     const val CREATE_IDX_PAGE_IMAGES_PAGE = """
         CREATE INDEX IF NOT EXISTS idx_page_images_page
-            ON page_images(source, section_id, page_id, z_order)
+            ON page_images(source, page_id, z_order)
     """
 
     const val CREATE_APP_META = """
@@ -161,12 +244,21 @@ object WhiteboardSchema {
         )
     """
 
-    val ALL_DDL: List<String> = listOf(
+    internal val ALL_DDL: List<String> = listOf(
         CREATE_NOTEBOOKS,
         CREATE_SOURCES,
         CREATE_IDX_SOURCES,
-        CREATE_SECTIONS,
+        CREATE_NOTES,
+        CREATE_IDX_NOTES,
+        CREATE_ITEM_TYPES,
+        CREATE_ITEMS,
+        CREATE_IDX_ITEMS,
+        CREATE_PROBLEMS,
+        CREATE_MARKS,
+        CREATE_IDX_MARKS,
         CREATE_PAGES,
+        CREATE_IDX_PAGES_NOTE,
+        CREATE_IDX_PAGES_PROBLEM,
         CREATE_STROKES,
         CREATE_IDX_STROKES_PAGE,
         CREATE_PAGE_IMAGES,
@@ -174,7 +266,7 @@ object WhiteboardSchema {
         CREATE_APP_META,
     )
 
-    val ADDITIVE_COLUMNS: List<ColumnMigration> = listOf(
+    private val ADDITIVE_COLUMNS: List<ColumnMigration> = listOf(
         ColumnMigration("notebooks", "work_dir", "TEXT NOT NULL DEFAULT ''"),
         ColumnMigration("notebooks", "active_source_sha256", "TEXT NOT NULL DEFAULT ''"),
         ColumnMigration("notebooks", "origin", "TEXT NOT NULL DEFAULT 'local'"),
@@ -186,27 +278,28 @@ object WhiteboardSchema {
         ColumnMigration("sources", "external_source_id", "TEXT NOT NULL DEFAULT ''"),
         ColumnMigration("sources", "external_url", "TEXT NOT NULL DEFAULT ''"),
         ColumnMigration("sources", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
-        ColumnMigration("sections", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
-        ColumnMigration("sections", "tag", "TEXT NOT NULL DEFAULT ''"),
-        ColumnMigration("sections", "course_ref", "TEXT NOT NULL DEFAULT ''"),
-        ColumnMigration("pages", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
-        ColumnMigration("pages", "problem_id", "TEXT NOT NULL DEFAULT ''"),
-        ColumnMigration("pages", "scratch", "INTEGER NOT NULL DEFAULT 0"),
-        ColumnMigration("strokes", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
-        ColumnMigration("page_images", "image_sha256", "TEXT NOT NULL DEFAULT ''"),
-        ColumnMigration("page_images", "deleted_at", "INTEGER NOT NULL DEFAULT 0"),
     )
 
-    fun ensureSchemaUpToDate(
-        tableColumns: (table: String) -> Set<String>,
-        execSql: (sql: String) -> Unit,
-    ) {
-        ALL_DDL.forEach(execSql)
-        val cached = HashMap<String, Set<String>>()
-        for (mig in ADDITIVE_COLUMNS) {
-            val cols = cached.getOrPut(mig.table) { tableColumns(mig.table) }
-            if (mig.column !in cols) {
-                execSql("ALTER TABLE ${mig.table} ADD COLUMN ${mig.column} ${mig.definition}")
+    /**
+     * Creates the tables, or brings a database of any older version up to date. Safe to run on every
+     * start. Run it in a transaction: when it throws, the old database must stay as it was.
+     */
+    fun ensureUpToDate(db: SqlDb): MigrationReport? {
+        val old = SchemaV1.setAside(db)
+        ALL_DDL.forEach { db.exec(it) }
+        for (type in ItemType.entries) {
+            db.exec("INSERT OR IGNORE INTO item_types(name) VALUES (?)", type.dbValue)
+        }
+        addColumns(db, ADDITIVE_COLUMNS)
+        return if (old) SchemaV1.moveIn(db) else null
+    }
+
+    internal fun addColumns(db: SqlDb, migrations: List<ColumnMigration>) {
+        for ((table, columns) in migrations.groupBy { it.table }) {
+            val present = db.columnsOf(table)
+            if (present.isEmpty()) continue
+            for (c in columns) {
+                if (c.column !in present) db.exec("ALTER TABLE $table ADD COLUMN ${c.column} ${c.definition}")
             }
         }
     }

@@ -3,6 +3,7 @@ package com.whiteboard2.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlin.random.Random
 
 const val PORTRAIT_SHEET_WIDTH = 860f
 const val DEFAULT_PORTRAIT_SHEET_HEIGHT = 1216f
@@ -13,8 +14,8 @@ const val HIGHLIGHTER_ALPHA = 0x55
 const val DEFAULT_NOTEBOOK_ID = "nb-general"
 const val DEFAULT_NOTEBOOK_NAME = "General"
 const val DEFAULT_NOTEBOOK_COLOR = "#E85D75"
-const val DEFAULT_SECTION_ID = "sec-quick-notes"
-const val DEFAULT_SECTION_NAME = "Quick Notes"
+const val DEFAULT_NOTE_ID = "sec-quick-notes"
+const val DEFAULT_NOTE_NAME = "Quick Notes"
 
 val NOTEBOOK_ACCENT_COLORS: List<String> = listOf(
     "#E85D75",
@@ -54,7 +55,7 @@ enum class WbTool(val label: String) {
     CIRCLE("Circle"),
 }
 
-/** Paper for the first page of a new section. Later pages copy the page they are added from. */
+/** Paper for the first page of a new note. Later pages copy the page they are added from. */
 val DEFAULT_PAPER_TEMPLATE: WbPaperTemplate get() = WbPaperTemplate.RULED
 
 @Serializable
@@ -116,19 +117,27 @@ data class WbImage(
     val imageSha256: String = "",
 )
 
+/** A new page id. Page ids are unique in the whole database, because strokes name only their page. */
+fun newPageId(): String = "page-" + Random.nextBytes(12).toHexString()
+
+/**
+ * The first page of a note or problem. Every device that creates the note or problem must create the
+ * same page, so its id is calculated. Data from before page ids were unique gets the same ids.
+ */
+fun firstPageId(docId: String): String = uniquePageId(docId, "page-1")
+
+/** The id a page from the first version of the database has now. */
+fun uniquePageId(docId: String, oldPageId: String): String = "$docId/$oldPageId"
+
 @Serializable
 data class WbPage(
-    val id: String = "page-1",
+    val id: String = newPageId(),
     val background: WbPaperTemplate = WbPaperTemplate.DOTS,
     val strokes: List<WbStroke> = emptyList(),
     val images: List<WbImage> = emptyList(),
-    /** The course problem this page answers: a problem id, "example:<step id>", or blank for an ordinary page. */
-    @SerialName("problem_id")
-    val problemId: String = "",
-    /** Which attempt at that problem, from 1. Pages with the same problem and scratch are one attempt. 0 when ordinary. */
-    val scratch: Int = 0,
 )
 
+/** The pages of a note or of a problem. */
 @Serializable
 data class WbDocument(
     val version: Int = 2,
@@ -145,27 +154,40 @@ data class WbDocument(
 }
 
 @Serializable
-data class SectionMeta(
+enum class NoteType(val dbValue: String, val label: String) {
+    @SerialName("note")
+    NOTE("note", "Note"),
+
+    @SerialName("quiz")
+    QUIZ("quiz", "Quiz"),
+
+    @SerialName("review")
+    REVIEW("review", "Review"),
+
+    /** What the reader forgot from earlier courses, explained by the AI. */
+    @SerialName("missing-semester")
+    MISSING_SEMESTER("missing-semester", "Missing Semester");
+
+    companion object {
+        /** A type from a newer version reads as an ordinary note. */
+        fun fromDb(raw: String): NoteType = entries.firstOrNull { it.dbValue == raw } ?: NOTE
+    }
+}
+
+@Serializable
+data class NoteMeta(
     val id: String,
     @SerialName("notebook_id")
     val notebookId: String,
     val name: String,
+    val type: NoteType = NoteType.NOTE,
     @SerialName("page_count")
     val pageCount: Int = 1,
     @SerialName("updated_at")
     val updatedAt: Long = 0L,
-    /** "chapter", "quiz" or "review" for a course note, blank for an ordinary one. See [NoteTag]. */
-    val tag: String = "",
-    /** The `external_source_id` of the course chapter this note belongs to. */
-    @SerialName("course_ref")
-    val courseRef: String = "",
+    /** What the AI attached to this note, in order. */
+    val items: List<ItemMeta> = emptyList(),
 )
-
-object NoteTag {
-    const val CHAPTER = "chapter"
-    const val QUIZ = "quiz"
-    const val REVIEW = "review"
-}
 
 @Serializable
 data class Source(
@@ -194,7 +216,7 @@ data class Notebook(
     val color: String = DEFAULT_NOTEBOOK_COLOR,
     @SerialName("updated_at")
     val updatedAt: Long = 0L,
-    val sections: List<SectionMeta> = emptyList(),
+    val notes: List<NoteMeta> = emptyList(),
     @SerialName("work_dir")
     val workDir: String = "",
     val sources: List<Source> = emptyList(),
@@ -206,12 +228,12 @@ data class Notebook(
     @SerialName("external_synced_at")
     val externalSyncedAt: Long = 0L,
 ) {
-    /** Sources that open in the PDF reader. The rest are course chapters and check results. */
-    val pdfSources: List<Source>
-        get() = sources.filter { it.kind == "pdf" }
-
     val activeSource: Source?
-        get() = pdfSources.firstOrNull { it.sha256 == activeSourceSha256 } ?: pdfSources.firstOrNull()
+        get() = sources.firstOrNull { it.sha256 == activeSourceSha256 } ?: sources.firstOrNull()
+
+    /** Every problem of this notebook, note by note. */
+    val problems: List<ItemMeta>
+        get() = notes.flatMap { note -> note.items.filter { it.type == ItemType.PROBLEM } }
 }
 
 @Serializable
@@ -219,8 +241,8 @@ data class NotebookManifest(
     val notebooks: List<Notebook> = emptyList(),
     @SerialName("active_notebook_id")
     val activeNotebookId: String = "",
-    @SerialName("active_section_id")
-    val activeSectionId: String = "",
+    @SerialName("active_note_id")
+    val activeNoteId: String = "",
 )
 
 @Serializable

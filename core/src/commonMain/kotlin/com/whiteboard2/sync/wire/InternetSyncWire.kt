@@ -2,18 +2,27 @@ package com.whiteboard2.sync.wire
 
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
+import com.whiteboard2.model.Item
+import com.whiteboard2.model.Mark
+import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbStroke
+import com.whiteboard2.model.uniquePageId
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonClassDiscriminator
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlin.io.encoding.Base64
 
-const val INTERNET_SYNC_PROTOCOL_VERSION = 1
+const val INTERNET_SYNC_PROTOCOL_VERSION = 2
 const val DEFAULT_BLOB_CHUNK_BYTES = 4 * 1024 * 1024
 const val MAX_BLOB_BYTES = 200L * 1024 * 1024
 
@@ -437,6 +446,7 @@ data class TailResolveResponse(
     val writerEpoch: Long,
 )
 
+/** One change of the notes. Only the writer makes them, see [com.whiteboard2.db.WbOpApplier]. */
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("op")
@@ -471,13 +481,15 @@ sealed interface WbOpPayload {
         val deletedAt: Long,
     ) : WbOpPayload
 
+    /** A new note gets its first page with it. */
     @Serializable
-    @SerialName("upsert_section")
-    data class UpsertSection(
+    @SerialName("upsert_note")
+    data class UpsertNote(
         val id: String,
         @SerialName("notebook_id")
         val notebookId: String,
         val name: String,
+        val type: NoteType = NoteType.NOTE,
         @SerialName("active_page")
         val activePage: Int = 0,
         @SerialName("portrait_sheet_height")
@@ -486,39 +498,75 @@ sealed interface WbOpPayload {
         val sortOrder: Int = 0,
         @SerialName("updated_at")
         val updatedAt: Long,
-        val tag: String = "",
-        @SerialName("course_ref")
-        val courseRef: String = "",
     ) : WbOpPayload
 
+    /** Deletes its items and their pages too. */
     @Serializable
-    @SerialName("delete_section")
-    data class DeleteSection(
+    @SerialName("delete_note")
+    data class DeleteNote(
+        val id: String,
+        @SerialName("deleted_at")
+        val deletedAt: Long,
+    ) : WbOpPayload
+
+    /** The marks of [item] are ignored, they have [AddMark]. A new problem gets its first page with it. */
+    @Serializable
+    @SerialName("upsert_item")
+    data class UpsertItem(val item: Item) : WbOpPayload
+
+    /** Hides the item. The pages of a problem stay in the database. */
+    @Serializable
+    @SerialName("delete_item")
+    data class DeleteItem(
         val id: String,
         @SerialName("deleted_at")
         val deletedAt: Long,
     ) : WbOpPayload
 
     @Serializable
-    @SerialName("upsert_page")
-    data class UpsertPage(
-        @SerialName("section_id")
-        val sectionId: String,
-        @SerialName("page_index")
-        val pageIndex: Int,
-        @SerialName("page_id")
-        val pageId: String,
-        val background: WbPaperTemplate = WbPaperTemplate.DOTS,
+    @SerialName("add_mark")
+    data class AddMark(val mark: Mark) : WbOpPayload
+
+    @Serializable
+    @SerialName("unlock_solution")
+    data class UnlockSolution(
         @SerialName("problem_id")
-        val problemId: String = "",
-        val scratch: Int = 0,
+        val problemId: String,
+        @SerialName("unlocked_at")
+        val unlockedAt: Long,
     ) : WbOpPayload
 
+    /** Exactly one of [noteId] and [problemId] is set. */
+    @Serializable
+    @SerialName("upsert_page")
+    data class UpsertPage(
+        @SerialName("page_id")
+        val pageId: String,
+        @SerialName("page_index")
+        val pageIndex: Int,
+        @SerialName("note_id")
+        val noteId: String? = null,
+        @SerialName("problem_id")
+        val problemId: String? = null,
+        val background: WbPaperTemplate = WbPaperTemplate.DOTS,
+    ) : WbOpPayload
+
+    /** Hides the page and moves the later ones up. [RestorePage] brings it back with its ink. */
     @Serializable
     @SerialName("delete_page")
     data class DeletePage(
-        @SerialName("section_id")
-        val sectionId: String,
+        @SerialName("page_id")
+        val pageId: String,
+        @SerialName("deleted_at")
+        val deletedAt: Long,
+    ) : WbOpPayload
+
+    /** What version 1 sent for [DeletePage]. */
+    @Serializable
+    @SerialName("delete_page_at")
+    data class DeletePageAt(
+        @SerialName("note_id")
+        val noteId: String,
         @SerialName("page_index")
         val pageIndex: Int,
         @SerialName("deleted_at")
@@ -526,10 +574,15 @@ sealed interface WbOpPayload {
     ) : WbOpPayload
 
     @Serializable
+    @SerialName("restore_page")
+    data class RestorePage(
+        @SerialName("page_id")
+        val pageId: String,
+    ) : WbOpPayload
+
+    @Serializable
     @SerialName("clear_page")
     data class ClearPage(
-        @SerialName("section_id")
-        val sectionId: String,
         @SerialName("page_id")
         val pageId: String,
         @SerialName("deleted_at")
@@ -539,8 +592,6 @@ sealed interface WbOpPayload {
     @Serializable
     @SerialName("add_strokes")
     data class AddStrokes(
-        @SerialName("section_id")
-        val sectionId: String,
         @SerialName("page_id")
         val pageId: String,
         val strokes: List<WbStroke>,
@@ -551,8 +602,6 @@ sealed interface WbOpPayload {
     @Serializable
     @SerialName("erase_strokes")
     data class EraseStrokes(
-        @SerialName("section_id")
-        val sectionId: String,
         @SerialName("page_id")
         val pageId: String,
         @SerialName("stroke_ids")
@@ -564,8 +613,6 @@ sealed interface WbOpPayload {
     @Serializable
     @SerialName("upsert_page_image")
     data class UpsertPageImage(
-        @SerialName("section_id")
-        val sectionId: String,
         @SerialName("page_id")
         val pageId: String,
         val image: WbImage,
@@ -576,8 +623,6 @@ sealed interface WbOpPayload {
     @Serializable
     @SerialName("update_page_image")
     data class UpdatePageImage(
-        @SerialName("section_id")
-        val sectionId: String,
         @SerialName("page_id")
         val pageId: String,
         @SerialName("image_id")
@@ -591,8 +636,6 @@ sealed interface WbOpPayload {
     @Serializable
     @SerialName("delete_page_image")
     data class DeletePageImage(
-        @SerialName("section_id")
-        val sectionId: String,
         @SerialName("page_id")
         val pageId: String,
         @SerialName("image_id")
@@ -641,23 +684,68 @@ sealed interface WbOpPayload {
         val recentPages: List<Int>,
     ) : WbOpPayload
 
+    /** Every field is one change of its own. [activePage] and [workedAt] are about [docId]. */
     @Serializable
     @SerialName("set_active_state")
     data class SetActiveState(
         @SerialName("active_notebook_id")
         val activeNotebookId: String? = null,
-        @SerialName("active_section_id")
-        val activeSectionId: String? = null,
+        @SerialName("active_note_id")
+        val activeNoteId: String? = null,
         val theme: String? = null,
-        @SerialName("section_id")
-        val sectionId: String? = null,
+        /** A note or a problem. */
+        @SerialName("doc_id")
+        val docId: String? = null,
         @SerialName("active_page")
         val activePage: Int? = null,
+        /** When its pages last changed. */
+        @SerialName("worked_at")
+        val workedAt: Long? = null,
     ) : WbOpPayload
 }
 
+/** Reads an op of this version or of version 1, which a device may have stored before it was updated. */
+fun decodeWbOp(payloadJson: String): WbOpPayload {
+    val json = InternetSyncJson.parseToJsonElement(payloadJson).jsonObject
+    return InternetSyncJson.decodeFromJsonElement(WbOpPayload.serializer(), upgradeOpV1(json))
+}
+
+private val PAGE_OPS_V1 = setOf(
+    "upsert_page", "clear_page", "add_strokes", "erase_strokes",
+    "upsert_page_image", "update_page_image", "delete_page_image",
+)
+
+private fun upgradeOpV1(json: JsonObject): JsonObject {
+    fun text(key: String): String? = (json[key] as? JsonPrimitive)?.contentOrNull
+    fun changed(op: String, drop: Set<String>, vararg set: Pair<String, JsonElement?>) = JsonObject(
+        json.filterKeys { it !in drop } + ("op" to JsonPrimitive(op)) +
+            set.mapNotNull { (key, value) -> value?.let { key to it } },
+    )
+    val op = text("op") ?: return json
+    val section = text("section_id")
+    return when {
+        op == "upsert_section" -> changed(
+            "upsert_note", setOf("tag", "course_ref"),
+            "type" to JsonPrimitive(text("tag")?.takeIf { it == "quiz" || it == "review" } ?: "note"),
+        )
+        op == "delete_section" -> changed("delete_note", emptySet())
+        op == "delete_page" && section != null ->
+            changed("delete_page_at", setOf("section_id"), "note_id" to JsonPrimitive(section))
+        op in PAGE_OPS_V1 && section != null -> changed(
+            op, setOf("section_id", "problem_id", "scratch"),
+            "page_id" to JsonPrimitive(uniquePageId(section, text("page_id").orEmpty())),
+            "note_id" to if (op == "upsert_page") JsonPrimitive(section) else null,
+        )
+        op == "set_active_state" && (section != null || "active_section_id" in json) -> changed(
+            op, setOf("section_id", "active_section_id"),
+            "doc_id" to json["section_id"], "active_note_id" to json["active_section_id"],
+        )
+        else -> json
+    }
+}
+
 // ---------------------------------------------------------------------------------------
-// Hub-Managed Sources (Notebooks & Sources ONLY — never strokes)
+// What the hub adds for the AI: notebooks, sources and items. Never strokes.
 // ---------------------------------------------------------------------------------------
 
 @Serializable
@@ -667,6 +755,21 @@ enum class SourceOpType {
 
     @SerialName("ATTACH_SOURCE")
     ATTACH_SOURCE,
+
+    /** Carries [SourceOpEnvelope.change]. */
+    @SerialName("CHANGE")
+    CHANGE,
+}
+
+/** The changes the hub may send to the writer. The writer applies one and then sends it as its own. */
+fun mayHubSend(change: WbOpPayload): Boolean = when (change) {
+    is WbOpPayload.UpsertNote,
+    is WbOpPayload.UpsertItem,
+    is WbOpPayload.DeleteItem,
+    is WbOpPayload.AddMark,
+    is WbOpPayload.UnlockSolution,
+    -> true
+    else -> false
 }
 
 @Serializable
@@ -693,6 +796,8 @@ data class SourceOpEnvelope(
     val externalUrl: String = "",
     @SerialName("created_at")
     val createdAt: Long,
+    /** Only for [SourceOpType.CHANGE]. See [mayHubSend]. */
+    val change: WbOpPayload? = null,
 )
 
 @Serializable
