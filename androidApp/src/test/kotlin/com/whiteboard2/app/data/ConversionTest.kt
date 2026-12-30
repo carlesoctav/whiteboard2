@@ -3,6 +3,7 @@ package com.whiteboard2.app.data
 import com.whiteboard2.db.MigrationReport
 import com.whiteboard2.db.WbReader
 import com.whiteboard2.db.WhiteboardSchema
+import com.whiteboard2.model.ItemType
 import com.whiteboard2.sync.wire.WbOpPayload
 import com.whiteboard2.sync.wire.decodeWbOp
 import org.junit.Assert.assertArrayEquals
@@ -75,6 +76,7 @@ class ConversionTest {
         db.checkpoint()
         db.close()
         val backup = File(folder.root, V1_BACKUP_NAME)
+        assertEquals(V1_BACKUP_NAME, backupNameFor(JdbcDatabase(db.file)))
 
         val full = assertThrows(CannotOpenNotesException::class.java) { backUpBeforeConversion(db.file, backup, freeBytes = 1000) }
         assertTrue(full.message!!.contains("almost full"))
@@ -86,6 +88,17 @@ class ConversionTest {
         backUpBeforeConversion(db.file, backup, Long.MAX_VALUE)
         assertArrayEquals(db.file.readBytes(), backup.readBytes())
         assertEquals(1, JdbcDatabase(backup).query("SELECT 1 FROM sections") { 1 }.size)
+    }
+
+    @Test
+    fun aDatabaseOfVersionTwoIsCopiedToo() {
+        val db = JdbcDatabase(folder.newFile("v2.db"))
+        db.exec("CREATE TABLE items (id TEXT PRIMARY KEY, note_id TEXT NOT NULL)")
+        assertEquals(V2_BACKUP_NAME, backupNameFor(db))
+        db.exec("DROP TABLE items")
+        assertNull(backupNameFor(db))
+        db.prepare()
+        assertNull(backupNameFor(db))
     }
 
     @Test
@@ -113,9 +126,8 @@ class ConversionTest {
         assumeTrue(original != null)
         val file = folder.newFile("whiteboard.db")
         original!!.copyTo(file, overwrite = true)
-        backUpBeforeConversion(file, File(folder.root, V1_BACKUP_NAME), Long.MAX_VALUE)
-
         val db = JdbcDatabase(file)
+        backUpBeforeConversion(file, File(folder.root, backupNameFor(db)!!), Long.MAX_VALUE)
         val ink = "SELECT id, tool, color, size, hex(inputs_blob), shape_points_json, z_order FROM strokes ORDER BY id, 5"
         fun inkRows() = db.query(ink) { r -> (0..6).map { if (r.isNull(it)) null else r.string(it) } }
         fun count(table: String) = db.query("SELECT COUNT(*) FROM $table") { it.int(0) }.single()
@@ -123,24 +135,29 @@ class ConversionTest {
         val inkBefore = inkRows()
         val picturesBefore = pictures()
         val pagesBefore = count("pages")
-        val calcBefore = count("calc_documents")
+        // A server's copy of the notes doesn't have these.
+        fun calcDocuments() = if (db.query("PRAGMA table_info(calc_documents)") { 1 }.isEmpty()) 0 else count("calc_documents")
+        val calcBefore = calcDocuments()
 
-        val report = db.prepare()!!
+        // There is a report only for version 1.
+        val report = db.prepare() ?: MigrationReport(0, 0, 0, 0, 0)
         println("Converted: $report, message: ${conversionMessage(report)}")
         val store = AndroidWhiteboardStore(db)
         assertEquals(0, report.strayStrokes + report.strayImages)
         assertEquals(inkBefore, inkRows())
         assertEquals(picturesBefore, pictures())
         assertEquals(pagesBefore + report.recoveredPages, count("pages"))
-        assertEquals(calcBefore, count("calc_documents"))
+        assertEquals(calcBefore, calcDocuments())
         assertEquals(0, db.query("PRAGMA foreign_key_check") { 1 }.size)
         val notes = store.loadManifest().notebooks.flatMap { it.notes }
-        assertEquals(inkBefore.size, notes.sumOf { note -> store.document(note.id)!!.pages.sumOf { it.strokes.size } })
+        val docs = notes.flatMap { note -> listOf(note.id) + note.items.filter { it.type == ItemType.PROBLEM }.map { it.id } }.distinct()
+        assertEquals(inkBefore.size, docs.sumOf { id -> store.document(id)!!.pages.sumOf { it.strokes.size } + store.deletedPages(id).sumOf { it.strokeCount } })
 
         // What a new server gets.
         val copy = store.exportCleanSnapshotFile(File(folder.root, "baseline.db"))
         val baseline = WbReader(JdbcDatabase(copy))
-        for (note in notes) assertEquals(store.document(note.id), baseline.document(note.id))
+        for (id in docs) assertEquals(store.document(id), baseline.document(id))
+        for (note in notes) assertEquals(store.items(note.id), baseline.itemsOf(note.id))
     }
 }
 

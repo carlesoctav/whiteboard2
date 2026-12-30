@@ -57,10 +57,17 @@ class NotesDatabaseTest {
 
     private fun pagesOf(doc: String) = read.document(doc)!!.pages.map { it.id }
 
-    private fun problem(id: String, position: Int = 0) = Item(
-        id = id, noteId = "note", type = ItemType.PROBLEM, title = "Title $id", body = "Show $ 1 < 2 $.",
-        solution = "Clear.", position = position, createdAt = 5, updatedAt = 5,
+    private fun problem(id: String) = Item(
+        id = id, type = ItemType.PROBLEM, title = "Title $id", body = "Show $ 1 < 2 $.", bodyHtml = "<p>body</p>",
+        solution = "Clear.", solutionHtml = "<p>solution</p>", createdAt = 5, updatedAt = 5,
     )
+
+    private fun put(item: Item, rank: String, note: String = "note", at: Long = 5) {
+        apply.apply(WbOpPayload.PutItem(item))
+        apply.apply(WbOpPayload.PutNoteItem(note, item.id, rank, at))
+    }
+
+    private fun itemsOf(note: String) = read.itemsOf(note).map { it.id }
 
     @Test
     fun aNewNoteHasOnePageAndSavingItAgainKeepsItsInk() {
@@ -115,9 +122,9 @@ class NotesDatabaseTest {
     @Test
     fun aProblemHasItsOwnPagesMarksAndLockedSolution() {
         newDatabase()
-        repeat(2) { apply.apply(WbOpPayload.UpsertItem(problem("p2", 1))) }
-        apply.apply(WbOpPayload.UpsertItem(problem("p1", 0)))
-        apply.apply(WbOpPayload.UpsertItem(Item("e", "note", ItemType.EXPLANATION, "Limits", "= Limits", position = 2)))
+        repeat(2) { put(problem("p2"), "j") }
+        put(problem("p1"), "i")
+        put(Item("e", ItemType.EXPLANATION, "Limits", "= Limits"), "k")
         assertEquals(listOf("p1", "p2", "e"), read.itemsOf("note").map { it.id })
         assertEquals(listOf(firstPageId("p1")), pagesOf("p1"))
         assertEquals(1, pagesOf("note").size, "pages of a problem aren't part of the note")
@@ -133,16 +140,16 @@ class NotesDatabaseTest {
         assertEquals("p1", read.recentPages(5).first().problemId)
         assertEquals("scratch", read.recentPages(5).first().pageId)
 
-        apply.apply(WbOpPayload.AddMark(Mark("m1", "p1", Verdict.WRONG, "Look at line 2.", 60)))
+        apply.apply(WbOpPayload.AddMark(Mark("m1", "p1", Verdict.WRONG, "Look at line 2.", createdAt = 60)))
         assertEquals(ProblemStatus.TRY_AGAIN, meta().status)
-        repeat(2) { apply.apply(WbOpPayload.AddMark(Mark("m2", "p1", Verdict.CORRECT, "", 61))) }
+        repeat(2) { apply.apply(WbOpPayload.AddMark(Mark("m2", "p1", Verdict.CORRECT, createdAt = 61))) }
         assertEquals(ProblemStatus.SOLVED, meta().status)
         assertEquals(listOf("m2", "m1"), read.item("p1")!!.marks.map { it.id })
 
         assertEquals(0, read.item("p1")!!.solutionUnlockedAt)
         apply.apply(WbOpPayload.UnlockSolution("p1", 70))
         apply.apply(WbOpPayload.UnlockSolution("p1", 80))
-        apply.apply(WbOpPayload.UpsertItem(problem("p1").copy(body = "Better.")))
+        apply.apply(WbOpPayload.PutItem(problem("p1").copy(body = "Better.")))
         val changed = read.item("p1")!!
         assertEquals("Better." to 70L, changed.body to changed.solutionUnlockedAt)
         assertEquals(2, pagesOf("p1").size)
@@ -151,8 +158,76 @@ class NotesDatabaseTest {
         assertNull(read.item("p1"))
         assertNull(read.document("p1"))
         assertEquals(1, db.intOf("SELECT COUNT(*) FROM strokes"), "deleting a problem keeps the handwriting")
-        apply.apply(WbOpPayload.DeleteNote("note", 91))
-        assertEquals(0, db.intOf("SELECT COUNT(*) FROM strokes") + db.intOf("SELECT COUNT(*) FROM items"))
+        apply.apply(WbOpPayload.PutItem(problem("p1")))
+        assertNull(read.item("p1"), "an older op doesn't bring it back")
+    }
+
+    @Test
+    fun oneProblemInTwoNotesHasOneHandwriting() {
+        newDatabase()
+        apply.apply(WbOpPayload.UpsertNote("quiz", "nb", "Quiz", NoteType.QUIZ, portraitSheetHeight = 900f, updatedAt = 1))
+        put(problem("p"), "i", "quiz")
+        assertEquals(900f, read.document("p")!!.canvasHeight, "the height of its first note, until it has its own")
+        put(problem("q"), "i")
+        apply.apply(WbOpPayload.PutNoteItem("note", "p", "j", 6))
+        apply.apply(WbOpPayload.AddStrokes(firstPageId("p"), listOf(stroke("s"))))
+        apply.apply(WbOpPayload.SetActiveState(docId = "p", workedAt = 50, pageHeight = 1000f))
+        apply.apply(WbOpPayload.AddMark(Mark("m", "p", Verdict.CORRECT, createdAt = 60)))
+        apply.apply(WbOpPayload.UnlockSolution("p", 70))
+        assertEquals(1000f, read.document("p")!!.canvasHeight)
+        val metas = read.manifest().notebooks.single().notes.map { note -> note.items.single { it.id == "p" } }
+        assertEquals(setOf("note", "quiz"), metas.map { it.noteId }.toSet())
+        metas.forEach { assertEquals(ProblemStatus.SOLVED to true, it.status to it.solutionUnlocked) }
+        assertEquals(1, read.recentPages(9).count { it.problemId == "p" })
+        apply.apply(WbOpPayload.SetActiveState(activeNoteId = "note"))
+        assertEquals("note", read.recentPages(9).first { it.problemId == "p" }.noteId)
+
+        apply.apply(WbOpPayload.DeleteNote("quiz", 80))
+        assertEquals(listOf("q", "p"), itemsOf("note"))
+        assertTrue(read.itemsWithoutNote().isEmpty())
+        apply.apply(WbOpPayload.DeleteNote("note", 81))
+        assertEquals(setOf("p", "q"), read.itemsWithoutNote().map { it.id }.toSet())
+        assertEquals("s", read.document("p")!!.pages.single().strokes.single().id, "the handwriting is still there")
+        assertTrue(read.recentPages(9).isEmpty())
+    }
+
+    @Test
+    fun itemsGoAnywhereAndOldPlacesDontComeBack() {
+        newDatabase()
+        for ((id, rank) in listOf("a" to "i", "b" to "j", "c" to "k")) put(problem(id), rank)
+        apply.apply(WbOpPayload.PutNoteItem("note", "c", Rank.between(null, "i"), 9))
+        assertEquals(listOf("c", "a", "b"), itemsOf("note"))
+        apply.apply(WbOpPayload.PutNoteItem("note", "c", "k", 5))
+        assertEquals(listOf("c", "a", "b"), itemsOf("note"), "an op from before the move")
+
+        put(problem("d"), "i")
+        assertEquals(listOf("c", "a", "d", "b"), itemsOf("note"), "the place is taken, so it goes right after")
+
+        apply.apply(WbOpPayload.RemoveNoteItem("note", "a", 20))
+        apply.apply(WbOpPayload.PutNoteItem("note", "a", "i", 5))
+        assertEquals(listOf("c", "d", "b"), itemsOf("note"))
+        apply.apply(WbOpPayload.RemoveNoteItem("note", "a", 21))
+        apply.apply(WbOpPayload.PutNoteItem("note", "a", "z", 22))
+        assertEquals(listOf("c", "d", "b", "a"), itemsOf("note"))
+        apply.apply(WbOpPayload.DeleteItem("d", 30))
+        assertEquals(listOf("c", "b", "a"), itemsOf("note"))
+        assertEquals(listOf("c", "d", "b", "a"), read.placesIn("note").map { it.itemId })
+        assertEquals(listOf("d"), read.placesIn("note").filter { it.isHidden }.map { it.itemId })
+    }
+
+    @Test
+    fun anOpWithoutThePageKeepsItOnlyForTheSameText() {
+        newDatabase()
+        put(problem("p"), "i")
+        apply.apply(WbOpPayload.AddMark(Mark("m", "p", Verdict.WRONG, "Line 2.", "<p>Line 2.</p>", 60)))
+        assertTrue(read.itemsWithoutHtml().isEmpty())
+        apply.apply(WbOpPayload.PutItem(problem("p").copy(title = "New", bodyHtml = "", solutionHtml = "")))
+        apply.apply(WbOpPayload.AddMark(Mark("m", "p", Verdict.WRONG, "Line 2.", createdAt = 60)))
+        val kept = read.item("p")!!
+        assertEquals(listOf("New", "<p>body</p>", "<p>solution</p>", "<p>Line 2.</p>"), listOf(kept.title, kept.bodyHtml, kept.solutionHtml, kept.marks.single().feedbackHtml))
+        apply.apply(WbOpPayload.PutItem(problem("p").copy(body = "Other", bodyHtml = "", solutionHtml = "")))
+        assertEquals("" to "<p>solution</p>", read.item("p")!!.let { it.bodyHtml to it.solutionHtml })
+        assertEquals(listOf("p"), read.itemsWithoutHtml().map { it.id })
     }
 
     @Test
@@ -166,7 +241,8 @@ class NotesDatabaseTest {
             ),
         )
         apply.applyHub(change(WbOpPayload.UpsertNote("quiz", "nb", "Quiz 1", NoteType.QUIZ, updatedAt = 3)))
-        apply.applyHub(change(WbOpPayload.UpsertItem(problem("p1").copy(noteId = "quiz"))))
+        apply.applyHub(change(WbOpPayload.PutItem(problem("p1"))))
+        apply.applyHub(change(WbOpPayload.PutNoteItem("quiz", "p1", "i", 3)))
         assertEquals("p1", read.itemsOf("quiz").single().id)
         assertFailsWith<IllegalArgumentException> { apply.applyHub(change(WbOpPayload.DeleteNote("note", 1))) }
         assertFailsWith<IllegalArgumentException> { apply.applyHub(change(WbOpPayload.ClearPage("x", 1))) }
@@ -234,10 +310,66 @@ class NotesDatabaseTest {
         )
         for (op in listOf(
             WbOpPayload.UpsertPage("p", 1, problemId = "x"), WbOpPayload.DeletePage("p", 1),
-            WbOpPayload.UpsertPageImage("p", WbImage("i", 0f, 0f, 1f, 1f, "")), WbOpPayload.UpsertItem(problem("p")),
+            WbOpPayload.UpsertPageImage("p", WbImage("i", 0f, 0f, 1f, 1f, "")), WbOpPayload.PutItem(problem("p")),
+            WbOpPayload.PutNoteItem("n", "p", "i", 3), WbOpPayload.RemoveNoteItem("n", "p", 4),
         )) {
             assertEquals(op, decodeWbOp(InternetSyncJson.encodeToString(WbOpPayload.serializer(), op)))
         }
+    }
+
+    private fun itemV2(id: String, position: Int, at: Long = 5) =
+        """{"op":"upsert_item","item":{"id":"$id","note_id":"note","type":"problem","title":"Title $id","body":"Show.",""" +
+            """"position":$position,"created_at":5,"updated_at":$at,"solution":"Clear.","solution_unlocked_at":0,"marks":[]}}"""
+
+    @Test
+    fun readsItemsOfVersionTwo() {
+        newDatabase()
+        fun send(vararg ops: String) = ops.forEach { apply.apply(decodeWbOp(it)) }
+        send(itemV2("a", 0), itemV2("b", 1), itemV2("c", 2))
+        assertEquals("Clear.", read.item("a")!!.solution)
+        // What version 2 sent to put "d" at the second place: every item after it once more.
+        send(itemV2("d", 1, at = 6), itemV2("b", 2, at = 6), itemV2("c", 3, at = 6))
+        assertEquals(listOf("a", "d", "b", "c"), itemsOf("note"))
+        send(itemV2("b", 1))
+        assertEquals(listOf("a", "d", "b", "c"), itemsOf("note"))
+    }
+
+    @Test
+    fun versionTwoMovesItemsWithTheirPagesAndMarks() {
+        V2_TABLES.forEach { db.exec(it) }
+        db.exec("INSERT INTO item_types VALUES ('problem')")
+        db.exec("INSERT INTO item_types VALUES ('explanation')")
+        db.exec("INSERT INTO notebooks(id, name, color, updated_at) VALUES ('nb', 'Old', '#fff', 1)")
+        db.exec("INSERT INTO notes(id, notebook_id, name, portrait_sheet_height, updated_at) VALUES ('note', 'nb', 'Quiz', 900, 1)")
+        for ((i, id) in listOf("b", "a", "same", "gone").withIndex()) db.exec(
+            "INSERT INTO items(id, note_id, type, title, body, position, created_at, updated_at, deleted_at) VALUES (?, 'note', 'problem', ?, 'x', ?, ?, 7, ?)",
+            id, "Title $id", if (id == "same") 1 else i, i, if (id == "gone") 8 else 0,
+        )
+        db.exec("INSERT INTO items(id, note_id, type, title, body, reference, source_page, position, created_at, updated_at) VALUES ('e', 'note', 'explanation', 'E', 'y', 'Ref', 4, 9, 1, 7)")
+        for (id in listOf("b", "a", "same", "gone")) db.exec("INSERT INTO problems(item_id, solution, worked_at) VALUES (?, 'sol', 3)", id)
+        db.exec("INSERT INTO marks(id, problem_id, verdict, feedback, created_at) VALUES ('m', 'a', 'wrong', 'Line 1', 5)")
+        db.exec("INSERT INTO pages(id, note_id, page_index) VALUES ('n1', 'note', 0)")
+        for (id in listOf("a", "gone")) {
+            db.exec("INSERT INTO pages(id, problem_id, page_index) VALUES (?, ?, 0)", "$id/page-1", id)
+            db.exec("INSERT INTO strokes(page_id, id, z_order, tool, color, size) VALUES (?, 's', 0, 'line', '#000', 1)", "$id/page-1")
+        }
+        db.exec("INSERT INTO page_images(page_id, id, x, y, width, height, z_order, png_blob) VALUES ('n1', 'i', 1, 2, 3, 4, 0, x'01')")
+
+        assertEquals(MigrationReport(2, 1, 0, 0, 0), WhiteboardSchema.ensureUpToDate(db))
+        assertNull(WhiteboardSchema.ensureUpToDate(db), "the second start has nothing to do")
+        assertEquals(listOf("b", "a", "same", "e"), itemsOf("note"))
+        val a = read.item("a")!!
+        assertEquals(listOf("Title a", "x", "sol", "Line 1"), listOf(a.title, a.body, a.solution, a.marks.single().feedback))
+        assertEquals("Ref" to 4, read.item("e")!!.let { it.reference to it.sourcePage })
+        assertEquals("s", read.document("a")!!.pages.single().strokes.single().id)
+        assertEquals(900f, read.document("a")!!.canvasHeight)
+        assertNull(read.item("gone"))
+        assertEquals(1, db.intOf("SELECT COUNT(*) FROM strokes WHERE page_id = 'gone/page-1'"))
+        assertEquals(0, db.query("PRAGMA foreign_key_check") { 1 }.size)
+        assertEquals(emptyList(), db.query("SELECT name FROM sqlite_master WHERE name LIKE 'v2%' OR sql LIKE '%v2_%'") { it.string(0) })
+        // An op of version 2 that waited in the outbox agrees with the places.
+        apply.apply(decodeWbOp(itemV2("b", 0, at = 7)))
+        assertEquals(listOf("b", "a", "same", "e"), itemsOf("note"))
     }
 
     /** Set WB_REAL_DB to a copy of a tablet's database to try the move on real notes. */
@@ -251,6 +383,9 @@ class NotesDatabaseTest {
                 val ink = "SELECT id, tool, color, size, hex(inputs_blob), shape_points_json, z_order FROM strokes ORDER BY id"
                 fun rows() = sql.query(ink) { r -> (0..6).map { if (r.isNull(it)) "" else r.string(it) } }
                 val before = rows()
+                val oldItems = if (sql.columnsOf("items").isEmpty()) null else sql.query(
+                    "SELECT i.note_id, i.id, i.title, i.body FROM items i JOIN notes n ON n.id = i.note_id WHERE i.deleted_at = 0 ORDER BY i.note_id, i.position",
+                ) { r -> (0..3).map(r::string) }
                 val report = assertNotNull(sql.transaction { WhiteboardSchema.ensureUpToDate(it) })
                 println("Moved $report")
                 assertEquals(before, rows())
@@ -258,7 +393,14 @@ class NotesDatabaseTest {
                 assertEquals(0, sql.query("PRAGMA foreign_key_check") { 1 }.size)
                 val reader = WbReader(sql)
                 val notes = reader.manifest().notebooks.flatMap { it.notes }
-                assertEquals(before.size, notes.sumOf { n -> reader.document(n.id)!!.pages.sumOf { it.strokes.size } })
+                val docs = notes.map { it.id } + notes.flatMap { it.items }.filter { it.type == ItemType.PROBLEM }.map { it.id }.distinct()
+                val deleted = sql.intOf("SELECT COUNT(*) FROM strokes k JOIN pages p ON p.id = k.page_id WHERE p.deleted_at > 0")
+                assertEquals(before.size - deleted, docs.sumOf { id -> reader.document(id)!!.pages.sumOf { it.strokes.size } })
+                if (oldItems != null) {
+                    val newItems = notes.sortedBy { it.id }.flatMap { n -> reader.itemsOf(n.id).map { listOf(n.id, it.id, it.title, it.body) } }
+                    assertEquals(oldItems, newItems)
+                    println("${newItems.size} items kept their order and texts")
+                }
                 notes.forEach { println("${it.type.label}: ${it.name}, ${it.pageCount} pages") }
             }
         } finally {
@@ -303,4 +445,47 @@ private val V1_TABLES = listOf(
         png_blob BLOB NOT NULL, PRIMARY KEY (source, section_id, id)
     )
     """,
+)
+
+/** Version 2 had the tables of today except for these. */
+private val V2_TABLES = listOf(
+    WhiteboardSchema.CREATE_NOTEBOOKS,
+    WhiteboardSchema.CREATE_SOURCES,
+    WhiteboardSchema.CREATE_NOTES,
+    WhiteboardSchema.CREATE_ITEM_TYPES,
+    """
+    CREATE TABLE items (
+        source TEXT NOT NULL DEFAULT 'local', id TEXT NOT NULL, note_id TEXT NOT NULL,
+        type TEXT NOT NULL REFERENCES item_types(name), title TEXT NOT NULL, body TEXT NOT NULL,
+        reference TEXT NOT NULL DEFAULT '', source_sha256 TEXT NOT NULL DEFAULT '', source_page INTEGER NOT NULL DEFAULT 0,
+        position INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        deleted_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (source, id),
+        FOREIGN KEY (source, note_id) REFERENCES notes(source, id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX idx_items_note ON items(source, note_id, type, position)",
+    """
+    CREATE TABLE problems (
+        source TEXT NOT NULL DEFAULT 'local', item_id TEXT NOT NULL, solution TEXT NOT NULL DEFAULT '',
+        solution_unlocked_at INTEGER NOT NULL DEFAULT 0, active_page INTEGER NOT NULL DEFAULT 0,
+        worked_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (source, item_id),
+        FOREIGN KEY (source, item_id) REFERENCES items(source, id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE marks (
+        source TEXT NOT NULL DEFAULT 'local', id TEXT NOT NULL, problem_id TEXT NOT NULL, verdict TEXT NOT NULL,
+        feedback TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (source, id),
+        FOREIGN KEY (source, problem_id) REFERENCES problems(source, item_id) ON DELETE CASCADE
+    )
+    """,
+    WhiteboardSchema.CREATE_IDX_MARKS,
+    WhiteboardSchema.CREATE_PAGES,
+    WhiteboardSchema.CREATE_IDX_PAGES_NOTE,
+    WhiteboardSchema.CREATE_IDX_PAGES_PROBLEM,
+    WhiteboardSchema.CREATE_STROKES,
+    WhiteboardSchema.CREATE_IDX_STROKES_PAGE,
+    WhiteboardSchema.CREATE_PAGE_IMAGES,
+    WhiteboardSchema.CREATE_IDX_PAGE_IMAGES_PAGE,
+    WhiteboardSchema.CREATE_APP_META,
 )

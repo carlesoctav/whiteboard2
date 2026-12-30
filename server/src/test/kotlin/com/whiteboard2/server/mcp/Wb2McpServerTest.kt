@@ -77,6 +77,7 @@ val ALL_TOOLS = READ_TOOLS + setOf(
     "wb_create_notebook", "wb_add_source", "wb_create_note",
     "wb_problem_add", "wb_problem_edit", "wb_problem_delete", "wb_problem_mark", "wb_problem_unlock",
     "wb_explanation_add", "wb_explanation_edit", "wb_explanation_delete",
+    "wb_item_place", "wb_item_remove",
 )
 
 class Wb2McpServerTest {

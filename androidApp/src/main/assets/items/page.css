@@ -1,0 +1,60 @@
+/* A problem. The colors are set in the page, see ItemPage.kt. */
+@font-face { font-family: NewComputerModernMath; font-weight: 400; src: url("fonts/NewCMMath-Regular.otf"); }
+@font-face { font-family: NewComputerModernMath; font-weight: 700; src: url("fonts/NewCMMath-Bold.otf"); }
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+body {
+  max-width: 840px;
+  margin: 0 auto;
+  padding: 28px 1.7em 72px;
+  background: var(--page);
+  color: var(--text);
+  font: 400 16px/1.55 Roboto, system-ui, sans-serif;
+  overflow-wrap: break-word;
+}
+
+.source { color: var(--quiet); font-size: .875em; margin: 0; }
+.title { font-size: 1.5em; line-height: 1.3; font-weight: 600; margin: 4px 0 0; }
+.status { display: flex; align-items: center; gap: 6px; font-size: .875em; font-weight: 600; margin: 8px 0 0; }
+.status svg { width: 1.3em; height: 1.3em; flex: none; }
+.status svg path { fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.new { color: var(--quiet); }
+.correct { color: var(--good); }
+.partial, .again { color: var(--almost); }
+.wrong { color: var(--bad); }
+.date { font-weight: 400; color: var(--quiet); }
+
+.statement { display: block; color: inherit; text-decoration: none; margin-top: 10px; }
+.statement:active { opacity: .88; }
+.hint { display: block; margin-top: 8px; color: var(--quiet); font-size: .8125em; user-select: none; }
+.missing { color: var(--quiet); font-size: .875em; }
+
+.part { font-size: 1em; font-weight: 600; margin: 28px 0 0; padding-top: 16px; border-top: 1px solid var(--line); }
+.part + .status { margin-top: 4px; }
+details { margin-top: 12px; }
+summary { display: flex; align-items: center; min-height: 48px; color: var(--link); font-size: .875em; font-weight: 600; list-style: none; user-select: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; width: .45em; height: .45em; margin: 0 .8em 0 .2em; border: solid; border-width: 0 2px 2px 0; transform: rotate(-45deg); }
+details[open] > summary::before { transform: rotate(45deg); }
+
+/* What Typst made. Its own CSS for formulas is in the page. */
+.typst { font-size: 1.0625rem; line-height: 1.6; margin: .7em 0; }
+.typst > :first-child { margin-top: 0; }
+.typst > :last-child { margin-bottom: 0; }
+.typst p { margin: .7em 0; }
+.typst :is(h1, h2, h3, h4, h5, h6) { margin: 1.1em 0 .45em; line-height: 1.3; font-weight: 600; font-size: 1.06em; }
+.typst h2 { font-size: 1.2em; }
+.typst :is(ul, ol) { margin: .6em 0; padding-left: 1.5em; }
+.typst li { margin: .25em 0; }
+.typst blockquote { margin: .8em 0; padding: .2em 0 .2em 1em; border-left: 3px solid var(--line); color: var(--quiet); }
+.typst pre { margin: .8em 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); overflow-x: auto; }
+.typst code { font: .9em/1.45 "Roboto Mono", monospace; }
+.typst table { display: block; max-width: 100%; margin: .8em 0; border-collapse: collapse; overflow-x: auto; }
+.typst :is(th, td) { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
+.typst hr { border: 0; border-top: 1px solid var(--line); margin: 1.1em 0; }
+/* Only the drawings of Typst have this attribute. They set their own size. */
+.typst svg[xmlns\:h5] { max-width: 100%; height: auto !important; margin: .7em auto; }
+.typst img { max-width: 100%; height: auto; }
+.typst .link { color: var(--link); }
+math { font-family: NewComputerModernMath, math; font-size: 1.04em; }
+math[display=block] { display: block math; margin: .85em 0; padding: 2px 0; overflow-x: auto; overflow-y: hidden; }

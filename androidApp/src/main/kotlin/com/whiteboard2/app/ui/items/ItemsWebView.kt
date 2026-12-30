@@ -2,7 +2,6 @@ package com.whiteboard2.app.ui.items
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -23,16 +22,19 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.InputStream
 import kotlin.math.roundToInt
 
-/** An origin of its own, which doesn't exist: every request to it is answered from assets/typst. */
-private const val HOST = "2sigma-items.invalid"
-private const val OPEN_PATH = "/open/"
+private const val PAGE_PATH = "/item/"
 
-/** The page has the same policy in its head. The worker only has this one. */
-internal const val CONTENT_POLICY = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; " +
-    "worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob: data:; " +
-    "font-src 'self'; child-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'"
+/** Everything that a page may load is in assets/items. The address is written out, since a sandboxed page has none of its own. */
+private const val SOURCES = "default-src 'none'; style-src 'unsafe-inline' https://$ITEMS_HOST; font-src https://$ITEMS_HOST; " +
+    "base-uri 'none'; form-action 'none'"
+
+/** No scripts at all. */
+internal const val PROBLEM_POLICY = "$SOURCES; img-src data:"
+internal const val EXPLANATION_POLICY = "$SOURCES; img-src data: blob:; " +
+    "script-src 'unsafe-inline' 'wasm-unsafe-eval' https://$ITEMS_HOST; sandbox allow-scripts"
 
 /** How long a turned page may take to be drawn before it slides in anyway. */
 private const val LONGEST_WAIT_MS = 400L
@@ -42,62 +44,39 @@ private const val FRAME_MS = 16L
 private const val LONGEST_SILENCE_S = 5
 private const val SECOND_MS = 1000L
 
-/** The answer of touched() in page.js. */
+/** The answer of touched() in explanation.js. */
 @Serializable
 internal class TouchedPlace(val free: Boolean, val atTop: Boolean, val atEnd: Boolean)
 
 internal fun touchedPlace(answer: String?): TouchedPlace? =
-    if (answer == null || answer == "null") null else PageJson.decodeFromString(TouchedPlace.serializer(), answer)
+    if (answer == null || answer == "null") null else Json.decodeFromString(TouchedPlace.serializer(), answer)
 
-private val PageJson = Json { encodeDefaults = true }
-
-/** The packaged file that answers a request, and its type. Null when the request is refused. */
-internal fun assetFor(scheme: String?, host: String?, path: String?, port: Int = -1): Pair<String, String>? {
-    if (scheme != "https" || host != HOST || port != -1 || path == null) return null
-    if (!path.startsWith("/") || ".." in path || '\\' in path || "//" in path) return null
-    val type = when (path.substringAfterLast('.', missingDelimiterValue = "")) {
-        "html" -> "text/html"
-        "js", "mjs" -> "text/javascript"
-        "css" -> "text/css"
-        "wasm" -> "application/wasm"
-        "otf" -> "font/otf"
-        "ttf" -> "font/ttf"
-        else -> return null
-    }
-    return "typst$path" to type
-}
-
-internal fun isOpenLink(scheme: String?, host: String?, path: String?, port: Int, render: Int): Boolean =
-    scheme == "https" && host == HOST && port == -1 && path == "$OPEN_PATH$render"
-
-internal fun pageScript(page: WebPage): String {
-    val json = PageJson.encodeToString(WebPage.serializer(), page)
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    return "showItems($json)"
-}
+/** The files in assets/items that a page may load, with their types. */
+internal val ITEM_FILES = mapOf(
+    "/page.css" to "text/css",
+    "/explanation.css" to "text/css",
+    "/explanation.js" to "text/javascript",
+    "/fonts/NewCMMath-Regular.otf" to "font/otf",
+    "/fonts/NewCMMath-Bold.otf" to "font/otf",
+)
 
 internal fun blockedResponse(): WebResourceResponse = WebResourceResponse(
     "text/plain",
     "utf-8",
     403,
     "Blocked",
-    mapOf("Content-Security-Policy" to CONTENT_POLICY, "X-Content-Type-Options" to "nosniff"),
+    mapOf("Content-Security-Policy" to PROBLEM_POLICY, "X-Content-Type-Options" to "nosniff"),
     ByteArrayInputStream(ByteArray(0)),
 )
 
 /**
- * Shows items, whose Typst is compiled inside this view, see assets/typst/page.js. The texts are
- * untrusted. The page has a strict policy and no bridge object, a request gets a packaged file or
- * nothing, and the page can't navigate. A tap on a statement is a link that is stopped here.
+ * Shows one item at a time, see [ItemPage]. The texts are untrusted: a page has a strict policy and no bridge
+ * object, a request gets a packaged file or nothing, and the page can't navigate. A tap on a statement is a link
+ * that is stopped here.
  */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
 internal class ItemsWebView(
     context: Context,
-    /** The same while the app runs, so a text that ends the web process isn't tried again. */
-    session: String,
-    /** The last view was stopped because of a stuck script, so no text is to blame for its end. */
-    wasStopped: Boolean,
     /** The web process has ended, so this view is dead. With the body of the explanation whose script never ended, if that is why. */
     private val onGone: (ItemsWebView, stuckBody: String?) -> Unit,
 ) : WebView(context) {
@@ -119,26 +98,24 @@ internal class ItemsWebView(
 
     var listener: Listener? = null
 
-    private data class Shown(
-        val items: List<WebItem>,
-        val column: Column,
-        val dark: Boolean,
-        val colors: Map<String, String>,
-        val textZoom: Int,
-    )
+    private data class Shown(val page: ItemPage, val textZoom: Int)
 
     private var shown: Shown? = null
-    private var render = 0
-    private var ready = false
-    private var pending: String? = null
+
+    /** [shown] isn't loaded yet. */
+    private var isWaiting = false
+
+    /** What a request for the page gets, which comes on another thread. */
+    private class Served(val number: Int, val page: ItemPage)
+
+    @Volatile
+    private var served: Served? = null
 
     init {
         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         with(settings) {
-            javaScriptEnabled = true
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
-            domStorageEnabled = true // For the cache of finished pictures.
             allowFileAccess = false
             allowContentAccess = false
             blockNetworkLoads = true
@@ -153,62 +130,78 @@ internal class ItemsWebView(
         overScrollMode = OVER_SCROLL_NEVER // Pulling past the end moves the whole page instead.
         isHapticFeedbackEnabled = false
         webViewClient = Client()
-        loadUrl("https://$HOST/page.html?session=$session" + if (wasStopped) "&stopped" else "")
     }
 
-    /** [items] as from [itemsToDraw]. */
-    fun show(
-        items: List<WebItem>,
-        column: Column,
-        dark: Boolean,
-        colors: Map<String, String>,
-        fontScale: Float = resources.configuration.fontScale,
-    ) {
-        if (items.isEmpty()) return
-        val textZoom = (100 * fontScale.coerceAtLeast(0.1f)).roundToInt()
-        val next = Shown(items, column, dark, colors, textZoom)
+    fun show(page: ItemPage, fontScale: Float) {
+        val next = Shown(page, textZoom = (100 * fontScale.coerceAtLeast(0.1f)).roundToInt())
         if (shown == next) return
         shown = next
-        render += 1
-        settings.textZoom = textZoom
-        val page = webPage(render, items, column, dark, colors)
-        pending = pageScript(page)
-        runPending()
+        isWaiting = true
+        load()
     }
 
-    private fun runPending() {
-        val script = pending ?: return
-        if (!ready || width == 0) return
-        pending = null
-        val explanation = shown?.items?.firstOrNull()?.takeIf { it.interactive && !it.stuck }
-        evaluateJavascript(script) {
-            running = explanation
-            if (explanation != null) watch()
-            if (turning != 0 && shown?.items?.firstOrNull()?.id != turningFromId) slideInWhenDrawn()
-        }
+    /** A canvas measures its place when it starts, so nothing is loaded before the view has a size. */
+    private fun load() {
+        val (page, textZoom) = shown ?: return
+        if (!isWaiting || width == 0) return
+        // The explanation that is still there keeps the web process busy, so nothing else would be shown.
+        if (running != null && silentSeconds >= 2) return stop()
+        isWaiting = false
+        val before = served
+        scrollBackTo = if (before?.page?.itemId == page.itemId) scrollY else 0
+        val number = (before?.number ?: 0) + 1
+        served = Served(number, page)
+        running = page.takeIf { it.runsScripts }
+        isLoading = true
+        silentSeconds = 0
+        settings.textZoom = textZoom
+        settings.javaScriptEnabled = page.runsScripts
+        loadUrl("https://$ITEMS_HOST$PAGE_PATH$number")
+        watch()
+    }
+
+    /** Where the text was before a new version of the same item. */
+    private var scrollBackTo = 0
+    private var isLoading = false
+
+    private fun onLoaded(number: Int) {
+        if (served?.number != number || isWaiting) return
+        isLoading = false
+        clearHistory()
+        postVisualStateCallback(
+            number.toLong(),
+            object : VisualStateCallback() {
+                override fun onComplete(requestId: Long) {
+                    if (requestId != served?.number?.toLong()) return
+                    if (scrollBackTo > 0) scrollTo(0, scrollBackTo)
+                    scrollBackTo = 0
+                    if (served?.page?.itemId != turningFromId) slideIn()
+                }
+            },
+        )
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        runPending()
-        if (running != null) watch()
+        load()
+        watch()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        runPending()
+        load()
     }
 
     /** The explanation whose scripts the page runs now. */
-    private var running: WebItem? = null
+    private var running: ItemPage? = null
     private val seconds = Handler(Looper.getMainLooper())
     private var isWatching = false
 
-    /** How many seconds the page hasn't answered. Null when it isn't asked. */
-    private var silentSeconds: Int? = null
+    /** How many seconds the page hasn't answered, or hasn't finished loading. */
+    private var silentSeconds = 0
 
     /**
-     * Asks the page every second whether it is still there. Counted in ticks and not by the clock, since
+     * Asks an explanation every second whether it is still there. Counted in ticks and not by the clock, since
      * Android can freeze the whole app in the background.
      */
     private fun watch() {
@@ -219,16 +212,13 @@ internal class ItemsWebView(
 
     private fun watchTick() {
         isWatching = false
-        val silent = silentSeconds
-        when {
-            silent == null -> {
-                if (running == null || !isAttachedToWindow) return
-                silentSeconds = 0
-                evaluateJavascript("0") { silentSeconds = null }
-            }
-            silent + 1 >= LONGEST_SILENCE_S -> return stop()
-            else -> silentSeconds = silent + 1
+        if (!isAttachedToWindow || (running == null && !isLoading)) {
+            silentSeconds = 0
+            return
         }
+        if (silentSeconds >= LONGEST_SILENCE_S) return stop()
+        silentSeconds += 1
+        if (running != null) evaluateJavascript("0") { silentSeconds = 0 }
         watch()
     }
 
@@ -246,28 +236,6 @@ internal class ItemsWebView(
         super.destroy()
     }
 
-    private val checkDrawn = Runnable { slideInWhenDrawn() }
-
-    private fun slideInWhenDrawn() {
-        if (turning == 0 || !isAttachedToWindow) return
-        val targetRender = render
-        evaluateJavascript("isDrawn()") { answer ->
-            when {
-                turning == 0 || !isAttachedToWindow -> Unit // It took too long or closed.
-                render != targetRender -> Unit // A newer show() will schedule its own check.
-                answer != "true" -> postDelayed(checkDrawn, FRAME_MS)
-                else -> postVisualStateCallback(
-                    targetRender.toLong(),
-                    object : VisualStateCallback() {
-                        override fun onComplete(requestId: Long) {
-                            if (requestId == render.toLong()) slideIn()
-                        }
-                    },
-                )
-            }
-        }
-    }
-
     // The page moves under the finger, so every distance is measured on the screen.
     private val drag = ItemDrag(ViewConfiguration.get(context).scaledTouchSlop.toFloat())
     private val density = resources.displayMetrics.density
@@ -281,7 +249,7 @@ internal class ItemsWebView(
 
     @SuppressLint("ClickableViewAccessibility") // Taps are handled by the web page.
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val isExplanation = shown?.items?.firstOrNull()?.interactive == true
+        val isExplanation = served?.page?.runsScripts == true
         val before = drag.kind
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -344,10 +312,10 @@ internal class ItemsWebView(
 
     /** Asks an explanation what is at [x], [y], in CSS pixels, until it knows or the finger is up. */
     private fun findTouched(number: Int, x: Float, y: Float) {
-        evaluateJavascript("touched($number, $x, $y)") { answer ->
+        evaluateJavascript("window.touched && touched($x, $y)") { answer ->
             if (number != touch || velocityTracker == null || drag.kind != ItemDrag.Kind.UNDECIDED) return@evaluateJavascript
             val place = touchedPlace(answer)
-            if (place != null) drag.found(place.free, place.atTop, place.atEnd) else post { findTouched(number, x, y) }
+            if (place != null) drag.found(place.free, place.atTop, place.atEnd) else postDelayed({ findTouched(number, x, y) }, FRAME_MS)
         }
     }
 
@@ -376,7 +344,7 @@ internal class ItemsWebView(
 
     private fun turn(direction: Int) {
         slidingOut = true
-        turningFromId = shown?.items?.firstOrNull()?.id
+        turningFromId = shown?.page?.itemId
         slideTo((-width * direction).toFloat()) {
             slidingOut = false
             turning = direction
@@ -385,12 +353,11 @@ internal class ItemsWebView(
         }
     }
 
-    /** An item must never stay out of view, even if the page doesn't say that it is drawn. */
+    /** An item must never stay out of view, even if its page takes long. */
     private val slideInAnyway = Runnable { slideIn() }
 
     private fun slideIn() {
         removeCallbacks(slideInAnyway)
-        removeCallbacks(checkDrawn)
         val direction = turning
         if (direction == 0) return
         turning = 0
@@ -415,7 +382,6 @@ internal class ItemsWebView(
     /** A turn that was cut short because the reader closed must not leave the item out of view. */
     override fun onDetachedFromWindow() {
         removeCallbacks(slideInAnyway)
-        removeCallbacks(checkDrawn)
         turning = 0
         turningFromId = null
         slidingOut = false
@@ -426,18 +392,17 @@ internal class ItemsWebView(
 
     private inner class Client : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-            if (request.isForMainFrame && request.hasGesture() && !slidingOut && turning == 0 && isOpenLink(request.url)) {
+            if (request.isForMainFrame && request.hasGesture() && !slidingOut && turning == 0 && isOpenLink(request.url.toString(), served?.number)) {
                 listener?.onStatementTapped()
             }
             return true
         }
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
-            (if (request.method == "GET") asset(request.url) else null) ?: blockedResponse()
+            (if (request.method == "GET") answer(request) else null) ?: blockedResponse()
 
         override fun onPageFinished(view: WebView, url: String) {
-            ready = true
-            runPending()
+            url.removePrefix("https://$ITEMS_HOST$PAGE_PATH").toIntOrNull()?.let(::onLoaded)
         }
 
         /** Without this, Android closes the whole app when the web process runs out of memory. */
@@ -447,22 +412,33 @@ internal class ItemsWebView(
         }
     }
 
-    private fun isOpenLink(uri: Uri) = isOpenLink(uri.scheme, uri.host, uri.path, uri.port, render)
-
-    private fun asset(uri: Uri): WebResourceResponse? {
-        val (file, type) = assetFor(uri.scheme, uri.host, uri.path, uri.port) ?: return null
+    /** Runs on a thread of the web view. */
+    private fun answer(request: WebResourceRequest): WebResourceResponse? {
+        val uri = request.url
+        if (uri.scheme != "https" || uri.host != ITEMS_HOST || uri.port != -1) return null
+        val path = uri.path.orEmpty()
+        if (request.isForMainFrame) {
+            val now = served?.takeIf { path == "$PAGE_PATH${it.number}" } ?: return null
+            val policy = if (now.page.runsScripts) EXPLANATION_POLICY else PROBLEM_POLICY
+            return response("text/html", policy, ByteArrayInputStream(now.page.html.toByteArray()))
+        }
+        val type = ITEM_FILES[path] ?: return null
         val content = try {
-            context.assets.open(file)
+            context.assets.open("items$path")
         } catch (_: IOException) {
             return null
         }
-        val headers = buildMap {
-            put("Content-Security-Policy", CONTENT_POLICY)
-            put("X-Content-Type-Options", "nosniff")
-            // The frame of an explanation has no origin, and a font needs permission for another one.
-            if (type.startsWith("font/")) put("Access-Control-Allow-Origin", "*")
-        }
-        // An encoding would end up in the type, and WebAssembly only accepts the bare one.
-        return WebResourceResponse(type, if (type.startsWith("text/")) "utf-8" else null, 200, "OK", headers, content)
+        return response(type, PROBLEM_POLICY, content)
     }
+
+    private fun response(type: String, policy: String, content: InputStream) = WebResourceResponse(
+        type, if (type.startsWith("text/")) "utf-8" else null, 200, "OK",
+        // A sandboxed page has no address of its own, and a font needs permission for another one.
+        mapOf("Content-Security-Policy" to policy, "X-Content-Type-Options" to "nosniff", "Access-Control-Allow-Origin" to "*"),
+        content,
+    )
 }
+
+/** Whether [url] is the link around the statement of the page with this [number]. */
+internal fun isOpenLink(url: String, number: Int?): Boolean =
+    number != null && url == "https://$ITEMS_HOST$PAGE_PATH$number?$OPEN_QUERY"

@@ -1,5 +1,6 @@
 package com.whiteboard2.db
 
+import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemMeta
 import com.whiteboard2.model.ItemType
@@ -42,6 +43,15 @@ data class DeletedPage(
     val deletedAt: Long,
     val strokeCount: Int,
     val imageCount: Int,
+)
+
+/** An item's place in a note. */
+data class NoteItem(
+    val itemId: String,
+    val rank: String,
+    /** The item was deleted, so nothing shows it. */
+    val isHidden: Boolean,
+    val updatedAt: Long,
 )
 
 /** Reads the notes, the same way on every device. */
@@ -126,20 +136,23 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
         )
     }
 
-    /** The pages of a note or a problem, or null when there is no such one. A problem uses the page height of its note. */
+    /** The pages of a note or a problem, or null when there is no such one. */
     fun document(docId: String): WbDocument? {
         val (activePage, height, owner) = db.query(
             "SELECT active_page, portrait_sheet_height FROM notes WHERE source = ? AND id = ? AND deleted_at = 0", source, docId,
         ) { Triple(it.int(0), it.float(1), "note_id") }.firstOrNull()
             ?: db.query(
                 """
-                SELECT p.active_page, n.portrait_sheet_height FROM problems p
-                JOIN items i ON i.source = p.source AND i.id = p.item_id AND i.deleted_at = 0
-                JOIN notes n ON n.source = i.source AND n.id = i.note_id AND n.deleted_at = 0
-                WHERE p.source = ? AND p.item_id = ?
+                SELECT p.active_page, p.portrait_sheet_height, (
+                    SELECT n.portrait_sheet_height FROM note_items l JOIN notes n ON n.source = l.source AND n.id = l.note_id
+                    WHERE l.source = p.source AND l.item_id = p.item_id AND l.deleted_at = 0 ORDER BY l.updated_at LIMIT 1)
+                FROM problems p WHERE p.source = ? AND p.item_id = ? AND p.deleted_at = 0
                 """,
                 source, docId,
-            ) { Triple(it.int(0), it.float(1), "problem_id") }.firstOrNull()
+            ) {
+                val height = it.float(1).takeIf { own -> own > 0f } ?: if (it.isNull(2)) DEFAULT_PORTRAIT_SHEET_HEIGHT else it.float(2)
+                Triple(it.int(0), height, "problem_id")
+            }.firstOrNull()
             ?: return null
 
         val onPages = "JOIN pages p ON p.source = k.source AND p.id = k.page_id AND p.deleted_at = 0 " +
@@ -207,54 +220,107 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
     fun nextNoteOrder(notebookId: String): Int =
         db.intOf("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM notes WHERE source = ? AND notebook_id = ?", source, notebookId)
 
-    fun item(itemId: String): Item? = items("i.id = ?", itemId).firstOrNull()
+    fun item(itemId: String): Item? = items("", "i.id = ?", "i.id", itemId).firstOrNull()
 
     /** The items of a note in order, problems and explanations mixed. */
-    fun itemsOf(noteId: String): List<Item> = items("i.note_id = ?", noteId)
+    fun itemsOf(noteId: String): List<Item> =
+        items("JOIN note_items l ON l.source = i.source AND l.item_id = i.id AND l.deleted_at = 0", "l.note_id = ?", "l.rank", noteId)
 
-    private fun items(where: String, id: String): List<Item> {
+    /** The places in a note in order, those of deleted items too. */
+    fun placesIn(noteId: String): List<NoteItem> = db.query(
+        """
+        SELECT l.item_id, l.rank, COALESCE(p.deleted_at, e.deleted_at, 0), l.updated_at FROM note_items l
+        $ITEM_TEXTS_OF_PLACE
+        WHERE l.source = ? AND l.note_id = ? AND l.deleted_at = 0 ORDER BY l.rank
+        """,
+        source, noteId,
+    ) { NoteItem(it.string(0), it.string(1), it.long(2) != 0L, it.long(3)) }
+
+    /** When an item was put into a note, moved there or taken out, or null when it never was there. */
+    fun placeChangedAt(noteId: String, itemId: String): Long? =
+        db.query("SELECT updated_at FROM note_items WHERE source = ? AND note_id = ? AND item_id = ?", source, noteId, itemId) { it.long(0) }
+            .firstOrNull()
+
+    /** The ids of the notes that have an item. */
+    fun notesWith(itemId: String): List<String> =
+        db.query("SELECT note_id FROM note_items WHERE source = ? AND item_id = ? AND deleted_at = 0", source, itemId) { it.string(0) }
+
+    /** Items that aren't deleted but in no note any more, such as after the last note with them was deleted. */
+    fun itemsWithoutNote(): List<Item> = db.query(
+        """
+        SELECT i.id FROM items i WHERE i.source = ? AND NOT EXISTS (
+            SELECT 1 FROM note_items l WHERE l.source = i.source AND l.item_id = i.id AND l.deleted_at = 0)
+        """,
+        source,
+    ) { it.string(0) }.mapNotNull(::item)
+
+    /** Items and marks with a text that the server hasn't turned into a page yet. */
+    fun itemsWithoutHtml(): List<Item> = db.query(
+        """
+        SELECT item_id FROM problems WHERE source = ? AND deleted_at = 0 AND (
+            (body <> '' AND body_html = '') OR (solution <> '' AND solution_html = '')
+            OR item_id IN (SELECT problem_id FROM marks WHERE source = ? AND feedback <> '' AND feedback_html = ''))
+        UNION ALL SELECT item_id FROM explanations WHERE source = ? AND deleted_at = 0 AND body <> '' AND body_html = ''
+        """,
+        source, source, source,
+    ) { it.string(0) }.mapNotNull(::item)
+
+    private fun items(join: String, where: String, order: String, id: String): List<Item> {
         val marks = db.query(
             """
-            SELECT m.id, m.problem_id, m.verdict, m.feedback, m.created_at FROM marks m
-            JOIN items i ON i.source = m.source AND i.id = m.problem_id
+            SELECT m.id, m.problem_id, m.verdict, m.feedback, m.feedback_html, m.created_at FROM marks m
+            JOIN items i ON i.source = m.source AND i.id = m.problem_id $join
             WHERE m.source = ? AND $where ORDER BY m.created_at DESC, m.id
             """,
             source, id,
-        ) { row -> Verdict.fromDb(row.string(2))?.let { Mark(row.string(0), row.string(1), it, row.string(3), row.long(4)) } }
-            .filterNotNull().groupBy { it.problemId }
+        ) { row ->
+            Verdict.fromDb(row.string(2))?.let {
+                Mark(row.string(0), row.string(1), it, feedback = row.string(3), feedbackHtml = row.string(4), createdAt = row.long(5))
+            }
+        }.filterNotNull().groupBy { it.problemId }
+        fun either(column: String) = "COALESCE(p.$column, e.$column)"
         return db.query(
             """
-            SELECT i.id, i.note_id, i.type, i.title, i.body, i.reference, i.source_sha256, i.source_page, i.position,
-                   i.created_at, i.updated_at, COALESCE(p.solution, ''), COALESCE(p.solution_unlocked_at, 0)
-            FROM items i LEFT JOIN problems p ON p.source = i.source AND p.item_id = i.id
-            WHERE i.source = ? AND $where AND i.deleted_at = 0 ORDER BY i.position, i.created_at, i.id
+            SELECT i.id, i.type, ${either("title")}, ${either("body")}, ${either("body_html")}, ${either("reference")},
+                   ${either("source_sha256")}, ${either("source_page")}, ${either("created_at")}, ${either("updated_at")},
+                   COALESCE(p.solution, ''), COALESCE(p.solution_html, ''), COALESCE(p.solution_unlocked_at, 0)
+            FROM items i $join $ITEM_TEXTS
+            WHERE i.source = ? AND $where AND ${either("deleted_at")} = 0 ORDER BY $order
             """,
             source, id,
         ) { row ->
-            ItemType.fromDb(row.string(2))?.let { type ->
+            ItemType.fromDb(row.string(1))?.let { type ->
                 Item(
-                    id = row.string(0), noteId = row.string(1), type = type, title = row.string(3), body = row.string(4),
-                    reference = row.string(5), sourceSha256 = row.string(6), sourcePage = row.int(7), position = row.int(8),
-                    createdAt = row.long(9), updatedAt = row.long(10), solution = row.string(11), solutionUnlockedAt = row.long(12),
-                    marks = marks[row.string(0)].orEmpty(),
+                    id = row.string(0), type = type, title = row.string(2), body = row.string(3), bodyHtml = row.string(4),
+                    reference = row.string(5), sourceSha256 = row.string(6), sourcePage = row.int(7),
+                    createdAt = row.long(8), updatedAt = row.long(9), solution = row.string(10), solutionHtml = row.string(11),
+                    solutionUnlockedAt = row.long(12), marks = marks[row.string(0)].orEmpty(),
                 )
             }
         }.filterNotNull()
     }
 
+    /** Of every note, in order. An item that two notes have is in it twice. */
     private fun itemMetas(): List<ItemMeta> {
         val newest = db.query(
             "SELECT problem_id, verdict, created_at FROM marks WHERE source = ? ORDER BY created_at, id DESC", source,
         ) { Triple(it.string(0), Verdict.fromDb(it.string(1)), it.long(2)) }.associateBy { it.first }
+        val written = db.query(
+            """
+            SELECT g.problem_id, COUNT(*) FROM pages g WHERE g.source = ? AND g.problem_id IS NOT NULL AND g.deleted_at = 0 AND (
+                EXISTS (SELECT 1 FROM strokes k WHERE k.source = g.source AND k.page_id = g.id AND k.deleted_at = 0)
+                OR EXISTS (SELECT 1 FROM page_images k WHERE k.source = g.source AND k.page_id = g.id AND k.deleted_at = 0))
+            GROUP BY g.problem_id
+            """,
+            source,
+        ) { it.string(0) to it.int(1) }.toMap()
+        fun either(column: String) = "COALESCE(p.$column, e.$column)"
         return db.query(
             """
-            SELECT i.id, i.note_id, i.type, i.title, i.reference, i.source_sha256, i.source_page, i.position, i.updated_at,
-                   COALESCE(p.worked_at, 0), COALESCE(p.solution_unlocked_at, 0),
-                   (SELECT COUNT(*) FROM pages g WHERE g.source = i.source AND g.problem_id = i.id AND g.deleted_at = 0 AND (
-                       EXISTS (SELECT 1 FROM strokes k WHERE k.source = g.source AND k.page_id = g.id AND k.deleted_at = 0)
-                       OR EXISTS (SELECT 1 FROM page_images k WHERE k.source = g.source AND k.page_id = g.id AND k.deleted_at = 0)))
-            FROM items i LEFT JOIN problems p ON p.source = i.source AND p.item_id = i.id
-            WHERE i.source = ? AND i.deleted_at = 0 ORDER BY i.position, i.created_at, i.id
+            SELECT i.id, l.note_id, i.type, ${either("title")}, ${either("reference")}, ${either("source_sha256")},
+                   ${either("source_page")}, ${either("updated_at")}, COALESCE(p.worked_at, 0), COALESCE(p.solution_unlocked_at, 0)
+            FROM note_items l JOIN items i ON i.source = l.source AND i.id = l.item_id $ITEM_TEXTS
+            WHERE l.source = ? AND l.deleted_at = 0 AND ${either("deleted_at")} = 0 ORDER BY l.note_id, l.rank
             """,
             source,
         ) { row ->
@@ -262,34 +328,35 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
                 val mark = newest[row.string(0)]
                 ItemMeta(
                     id = row.string(0), noteId = row.string(1), type = type, title = row.string(3), reference = row.string(4),
-                    sourceSha256 = row.string(5), sourcePage = row.int(6), position = row.int(7), updatedAt = row.long(8),
-                    workedAt = row.long(9), solutionUnlocked = row.long(10) != 0L, writtenPages = row.int(11),
+                    sourceSha256 = row.string(5), sourcePage = row.int(6), updatedAt = row.long(7),
+                    workedAt = row.long(8), solutionUnlocked = row.long(9) != 0L, writtenPages = written[row.string(0)] ?: 0,
                     verdict = mark?.second, markedAt = mark?.third ?: 0L,
                 )
             }
         }.filterNotNull()
     }
 
-    /** The pages of notes and problems, those changed last first. */
+    /** The pages of notes and problems, those changed last first. A problem in several notes is there once. */
     fun recentPages(limit: Int): List<RecentPage> {
         val activeNote = meta(WhiteboardSchema.META_ACTIVE_NOTE_ID)
         return db.query(
             """
-            SELECT b.id, b.name, n.id, n.name, n.type, i.id, i.title, p.id, p.page_index,
+            SELECT b.id, b.name, n.id, n.name, n.type, m.item_id, m.title, p.id, p.page_index,
                    (SELECT COUNT(*) FROM strokes k WHERE k.source = p.source AND k.page_id = p.id AND k.deleted_at = 0),
                    (SELECT COUNT(*) FROM page_images k WHERE k.source = p.source AND k.page_id = p.id AND k.deleted_at = 0),
                    COALESCE(m.active_page, n.active_page) AS active_page,
                    COALESCE(m.worked_at, n.updated_at) AS changed_at
             FROM pages p
             LEFT JOIN problems m ON m.source = p.source AND m.item_id = p.problem_id
-            LEFT JOIN items i ON i.source = p.source AND i.id = p.problem_id
-            JOIN notes n ON n.source = p.source AND n.id = COALESCE(p.note_id, i.note_id) AND n.deleted_at = 0
+            JOIN notes n ON n.source = p.source AND n.deleted_at = 0 AND n.id = COALESCE(p.note_id, (
+                SELECT l.note_id FROM note_items l WHERE l.source = p.source AND l.item_id = p.problem_id AND l.deleted_at = 0
+                ORDER BY l.note_id = ? DESC, l.updated_at LIMIT 1))
             JOIN notebooks b ON b.source = n.source AND b.id = n.notebook_id AND b.deleted_at = 0
-            WHERE p.source = ? AND p.deleted_at = 0 AND (i.id IS NULL OR (i.deleted_at = 0 AND m.worked_at > 0))
+            WHERE p.source = ? AND p.deleted_at = 0 AND (m.item_id IS NULL OR (m.deleted_at = 0 AND m.worked_at > 0))
             ORDER BY changed_at DESC, p.page_index = COALESCE(m.active_page, n.active_page) DESC, p.page_index DESC
             LIMIT ?
             """,
-            source, limit,
+            activeNote.orEmpty(), source, limit,
         ) {
             RecentPage(
                 notebookId = it.string(0), notebookName = it.string(1), noteId = it.string(2), noteName = it.string(3),
@@ -304,4 +371,12 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
     }
 
     fun meta(key: String): String? = db.stringOf("SELECT value FROM app_meta WHERE key = ?", key)
+
+    private companion object {
+        /** One of the two has the item. */
+        const val ITEM_TEXTS = "LEFT JOIN problems p ON p.source = i.source AND p.item_id = i.id " +
+            "LEFT JOIN explanations e ON e.source = i.source AND e.item_id = i.id"
+        const val ITEM_TEXTS_OF_PLACE = "LEFT JOIN problems p ON p.source = l.source AND p.item_id = l.item_id " +
+            "LEFT JOIN explanations e ON e.source = l.source AND e.item_id = l.item_id"
+    }
 }

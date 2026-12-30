@@ -1,0 +1,12 @@
+/* Before the styles of the explanation itself, so it can change all of this. */
+@font-face { font-family: NewComputerModernMath; font-weight: 400; src: url("fonts/NewCMMath-Regular.otf"); }
+@font-face { font-family: NewComputerModernMath; font-weight: 700; src: url("fonts/NewCMMath-Bold.otf"); }
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; padding: 12px; background: var(--bg); color: var(--fg); font: 15px/1.55 system-ui, sans-serif; overflow-wrap: break-word; }
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--accent); }
+math { font-family: NewComputerModernMath, math; font-size: 1.1em; }
+math[display=block] { margin: .85em 0; }
+/* Only the drawings of Typst have this attribute. They set their own size. */
+svg[xmlns\:h5] { max-width: 100%; height: auto !important; }

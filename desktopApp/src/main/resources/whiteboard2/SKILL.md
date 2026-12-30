@@ -50,9 +50,9 @@ Pictures in an answer are saved, and their paths are printed. Open them. `--out 
 
 ## Typst → HTML rendering
 
-2Sigma compiles Typst directly to **HTML** (`--features html`) locally on the tablet (and validates with the same HTML compiler on the server). Everything runs **strictly offline** — no `@preview` packages, external URLs, or CDNs.
+You write Typst, and the server turns it into **HTML** once (`--features html`). The tablet keeps that page and shows it **strictly offline** — no `@preview` packages, external URLs, or CDNs.
 
-Theme CSS custom properties are pre-injected for both dark and light mode: `var(--bg)`, `var(--fg)`, `var(--surface)`, `var(--muted)`, `var(--accent)`, `var(--border)` (along with matching Typst variables `dark`, `fg`, `bg`, `surface`, `muted`, `accent`, `border`).
+Colors that follow the student's dark or light mode: in CSS and scripts `var(--bg)`, `var(--fg)`, `var(--surface)`, `var(--muted)`, `var(--accent)`, `var(--border)`, and inside `#html.frame` `rgb(fg)`, `rgb(muted)`, `rgb(accent)` and so on. Outside a drawing `#text(fill: ...)` does nothing.
 
 Shapes and layout (`line`, `rect`, `circle`, `curve`, `grid`, `align`, `place`) only work inside `#html.frame`. Drawings follow dark and light mode by themselves: leave the color out, or use `rgb(fg)`, `rgb(muted)`, `rgb(accent)`. Never black or white.
 
@@ -61,15 +61,15 @@ Shapes and layout (`line`, `rect`, `circle`, `curve`, `grid`, `align`, `place`) 
 Structured Typst problems (`--title`, `--body`, `--solution`, optional `--reference`, `--source-page`, and marks):
 
 - Write math in Typst (`$x^2$` inline, `$ integral_0^1 f(x) dif x $` display → native MathML) and use `#html.frame(...)` for Typst vector diagrams/drawings (rendered as inline SVG).
-- Keep problems **static and script-free** — scripts are stripped on problems so tapping opens the problem's scratch pages.
+- Keep problems **static and script-free** — scripts don't run in problems, and a tap on one opens the student's pages.
 
 ### Explanations (`wb explanation add` / `wb explanation edit`)
 
-Explanations give you **full freedom** for both static Typst explanations and **interactive HTML/CSS/JS widgets, games, calculators, graphs, and simulations** right inside the tablet note (sandboxed offline iframe with `allow-scripts`):
+Explanations give you **full freedom** for both static Typst explanations and **interactive HTML/CSS/JS widgets, games, calculators, graphs, and simulations** right inside the tablet note (offline, and nothing is stored):
 
 - `#html.elem("style", ...)` and ````#html.elem("script", ```js ... ```.text)```` — pass CSS/JS as a Typst string (`"..."`) or raw `.text`, **not** `[...]` content blocks (content blocks turn quotes into smart quotes and parse `#`/`$`).
 - Use `#html.elem("button", attrs: (...))[...]`, `#html.elem("canvas", attrs: (...))[]`, inputs, and other HTML elements freely.
-- Combine `$...$` MathML and `#html.frame(...)` vector graphics with interactive DOM/canvas controls, styled with the pre-injected `--bg`, `--fg`, `--surface`, `--muted`, `--accent`, `--border` CSS variables.
+- Combine `$...$` MathML and `#html.frame(...)` vector graphics with interactive DOM/canvas controls, styled with the `--bg`, `--fg`, `--surface`, `--muted`, `--accent`, `--border` CSS variables.
 
 ````typst
 Explore $f(x) = sin(k x)$ interactively:

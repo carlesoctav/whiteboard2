@@ -438,7 +438,13 @@ class SyncRoutesIntegrationTest {
             val pdfSrc = service.mirrorAccess.appendAttachSourceOp(writer.vaultId, "nb-mcp-1", pdfSha, "strang.pdf", 420)
             assertEquals(2L, pdfSrc.sourceSeq)
 
-            val srcPullResp = client.get("${SyncPaths.SOURCES_PULL}?after=0") {
+            // An older app doesn't know every change, so it gets none and asks again after its update.
+            val oldApp = client.get("${SyncPaths.SOURCES_PULL}?after=0") { header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}") }
+            assertEquals(426, oldApp.status.value)
+            val nothingNew = client.get("${SyncPaths.SOURCES_PULL}?after=2") { header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}") }
+            assertEquals(200, nothingNew.status.value)
+
+            val srcPullResp = client.get(SyncPaths.sourcesPullAfter(0)) {
                 header(HttpHeaders.Authorization, "Bearer ${writer.deviceToken}")
             }
             val srcPulled = InternetSyncJson.decodeFromString(SourcePullResponse.serializer(), srcPullResp.bodyAsText())
@@ -653,6 +659,9 @@ class SyncRoutesIntegrationTest {
                 override fun openReadOnlyConnection(vaultId: String): java.sql.Connection =
                     throw UnsupportedOperationException("Direct Turso projector has no local SQLite file")
 
+                override fun <T> read(vaultId: String, block: (com.whiteboard2.db.WbReader) -> T): T =
+                    throw UnsupportedOperationException("Direct Turso projector has no local SQLite file")
+
                 override fun resolveBlobFile(tenantId: String, sha256: String): File? =
                     svc.blobStore.resolve(tenantId, sha256)
 
@@ -737,6 +746,8 @@ class SyncRoutesIntegrationTest {
                 )
 
                 override fun readItems(vaultId: String, noteId: String): List<Item> = emptyList()
+
+                override fun readItemsWithoutNote(vaultId: String): List<Item> = emptyList()
 
                 override fun change(vaultId: String, notebookId: String, make: (WbReader) -> List<WbOpPayload>): List<SourceOpEnvelope> =
                     throw UnsupportedOperationException()

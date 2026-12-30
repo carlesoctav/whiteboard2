@@ -51,6 +51,10 @@ class SyncService(
 
     val mirrorAccess: MirrorAccess get() = projector
 
+    /** Called after a tablet has sent its whole database. */
+    @Volatile
+    var onBaseline: (vaultId: String) -> Unit = {}
+
     fun markSseConnected(vaultId: String, deviceId: String) {
         onlineDevices.computeIfAbsent(vaultId) { ConcurrentHashMap.newKeySet() }.add(deviceId)
     }

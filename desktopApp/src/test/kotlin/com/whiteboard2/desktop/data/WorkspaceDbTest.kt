@@ -28,8 +28,11 @@ internal fun hubChange(seq: Long, change: WbOpPayload) = SourceOpEnvelope(
     sourceSeq = seq, opId = "op-$seq", opType = SourceOpType.CHANGE, notebookId = "nb", createdAt = 1L, change = change,
 )
 
-internal fun problemOp(id: String, noteId: String) =
-    WbOpPayload.UpsertItem(Item(id = id, noteId = noteId, type = ItemType.PROBLEM, title = "Problem $id", body = "Prove it."))
+/** The hub adds a problem to a note: change [seq] and the one after it. */
+internal fun problemChanges(seq: Long, id: String, noteId: String) = listOf(
+    hubChange(seq, WbOpPayload.PutItem(Item(id = id, type = ItemType.PROBLEM, title = "Problem $id", body = "Prove it.", bodyHtml = "<p>Prove it.</p>"))),
+    hubChange(seq + 1, WbOpPayload.PutNoteItem(noteId, id, "i", updatedAt = 1)),
+)
 
 /** A database as the app before 2Sigma made it, with one stroke `ink` in the note `s1`. */
 internal fun writeVersion1(file: Path) = DriverManager.getConnection("jdbc:sqlite:$file").use { conn ->
@@ -163,9 +166,9 @@ class WorkspaceDbTest {
         WorkspaceDb(dir.resolve("m.db")).use { db ->
             db.createNotebook("nb", "Analysis", "#000000")
             db.createNote("quiz", "nb", "Quiz", NoteType.QUIZ)
-            val ops = listOf(hubChange(1, problemOp("p1", "quiz")), hubChange(2, problemOp("p2", "later")), hubChange(3, problemOp("p3", "quiz")))
+            val ops = problemChanges(1, "p1", "quiz") + problemChanges(3, "p2", "later") + problemChanges(5, "p3", "quiz")
             val waiting = db.applySourceOps(ops)
-            assertEquals(listOf(2L, 3L), waiting.map { it.sourceSeq })
+            assertEquals(listOf(4L, 5L, 6L), waiting.map { it.sourceSeq })
             db.createNote("later", "nb", "Later")
             assertEquals(emptyList(), db.applySourceOps(waiting))
             assertEquals(listOf(listOf("p1", "p3"), listOf("p2")), db.manifest().notebooks.single().notes.map { n -> n.items.map { it.id } })

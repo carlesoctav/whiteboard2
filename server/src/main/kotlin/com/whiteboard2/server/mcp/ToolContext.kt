@@ -17,7 +17,9 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.io.File
 
@@ -89,6 +91,12 @@ internal class ToolContext(
         put("notebook_id", found.notebook.id)
         put("notebook_name", found.notebook.name)
         put("position", found.note.items.indexOfFirst { it.id == item.id } + 1)
+        if (found.alsoIn.isNotEmpty()) putJsonArray("also_in") {
+            for (note in found.alsoIn) addJsonObject {
+                put("note_id", note.id)
+                put("note_name", note.name)
+            }
+        }
         if (item.reference.isNotEmpty()) put("reference", item.reference)
         found.notebook.sources.firstOrNull { it.sha256 == item.sourceSha256 }?.let { put("source", it.name) }
         if (item.sourcePage > 0) put("source_page", item.sourcePage)

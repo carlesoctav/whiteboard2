@@ -57,6 +57,9 @@ interface WhiteboardReadStore {
     /** The pages of a note or a problem. */
     fun readDocument(vaultId: String, docId: String): WbDocument
     fun readItems(vaultId: String, noteId: String): List<Item>
+
+    /** Items that the AI made and that no note has any more. */
+    fun readItemsWithoutNote(vaultId: String): List<Item>
 }
 
 interface MirrorAccess {
@@ -93,6 +96,7 @@ interface VaultMirrorProjector : MirrorAccess, WhiteboardReadStore {
     fun createConsistentSnapshot(vaultId: String): MirrorSnapshot
     fun applyVaultOps(vaultId: String, writerEpoch: Long, ops: List<VaultOpRecord>)
     fun carryForwardMirrorOnEpochBump(vaultId: String, newEpoch: Long)
+    fun <T> read(vaultId: String, block: (WbReader) -> T): T
 
     /**
      * Changes notes and items for the AI, see [com.whiteboard2.sync.wire.mayHubSend]. [make] gets the notes

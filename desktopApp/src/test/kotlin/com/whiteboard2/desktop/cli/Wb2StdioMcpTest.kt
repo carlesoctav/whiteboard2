@@ -1,8 +1,7 @@
 package com.whiteboard2.desktop.cli
 
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
-import com.whiteboard2.desktop.data.hubChange
-import com.whiteboard2.desktop.data.problemOp
+import com.whiteboard2.desktop.data.problemChanges
 import com.whiteboard2.desktop.data.stroke
 import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.InternetSyncConfig
@@ -49,7 +48,7 @@ class Wb2StdioMcpTest {
             val local = store.local
             val noteId = local.manifest().activeNoteId
             local.apply(WbOpPayload.AddStrokes(local.pageId(noteId, 0)!!, listOf(stroke("stroke-1"))))
-            local.applySourceOps(listOf(hubChange(1, problemOp("p1", noteId))))
+            local.applySourceOps(problemChanges(1, "p1", noteId))
             local.apply(WbOpPayload.AddStrokes(local.pageId("p1", 0)!!, listOf(stroke("stroke-2"))))
         } finally {
             store.device?.close()

@@ -33,6 +33,7 @@ import com.whiteboard2.sync.wire.SourceCreateNotebookRequest
 import com.whiteboard2.sync.wire.SourceOpEnvelope
 import com.whiteboard2.sync.wire.SourcePullResponse
 import com.whiteboard2.sync.wire.SyncErrorBody
+import com.whiteboard2.sync.wire.SyncErrorCode
 import com.whiteboard2.sync.wire.SyncFeaturesResponse
 import com.whiteboard2.sync.wire.SyncPaths
 import com.whiteboard2.sync.wire.SyncSseEvent
@@ -235,6 +236,7 @@ fun Route.installSyncRoutes(service: SyncService, options: SyncRouteOptions = Sy
                     writerDeviceId = auth.device.deviceId,
                 ),
             )
+            service.onBaseline(auth.vault.vaultId)
             call.respondWire(BootstrapStatusResponse.serializer(), published.toWireStatus())
         }
     }
@@ -595,6 +597,11 @@ fun Route.installSyncRoutes(service: SyncService, options: SyncRouteOptions = Sy
             val after = call.request.queryParameters["after"]?.toLongOrNull() ?: 0L
             val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 200
             val pulled = service.store.pullSourceOps(auth.vault.vaultId, after, limit)
+            // An older app would skip what it can't read, and never ask for it again.
+            val version = call.request.queryParameters["protocol"]?.toIntOrNull() ?: 0
+            if (pulled.ops.isNotEmpty() && version < INTERNET_SYNC_PROTOCOL_VERSION) {
+                throw SyncException(426, SyncErrorCode.UPDATE_APP, "Update 2Sigma on this device to get what the AI added")
+            }
             val ops = pulled.ops.map { rec ->
                 InternetSyncJson.decodeFromString(SourceOpEnvelope.serializer(), rec.payloadJson)
                     .copy(sourceSeq = rec.sourceSeq, createdAt = rec.createdAt)

@@ -154,7 +154,8 @@ class WorkspaceDb(
             SourceOpType.ATTACH_SOURCE -> exists("notebooks", "id", op.notebookId)
             SourceOpType.CHANGE -> when (val change = op.change) {
                 is WbOpPayload.UpsertNote -> exists("notebooks", "id", change.notebookId)
-                is WbOpPayload.UpsertItem -> exists("notes", "id", change.item.noteId)
+                is WbOpPayload.PutNoteItem -> exists("notes", "id", change.noteId) && exists("items", "id", change.itemId)
+                is WbOpPayload.UpsertItemV2 -> exists("notes", "id", change.item.noteId)
                 is WbOpPayload.DeleteItem -> exists("items", "id", change.id)
                 is WbOpPayload.AddMark -> exists("problems", "item_id", change.mark.problemId)
                 is WbOpPayload.UnlockSolution -> exists("problems", "item_id", change.problemId)

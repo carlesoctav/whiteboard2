@@ -4,12 +4,8 @@ import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.Mark
 import com.whiteboard2.model.Verdict
-import com.whiteboard2.typst.TypstPage
-import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -17,105 +13,121 @@ import java.io.File
 import java.time.ZoneOffset
 
 class ItemPageTest {
-    private val column = columnFor(screenWidthDp = 800f, fontScale = 1f)
+    /** A page as the server makes it. */
+    private fun stored(body: String, style: String = "mtable{}") =
+        "<!DOCTYPE html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\">\n    <style>$style</style></head>\n  <body>$body</body>\n</html>\n"
+
     private val problem = Item(
         id = "p1",
-        noteId = "n1",
         type = ItemType.PROBLEM,
         title = "Additive functions",
-        body = "Show that \$f(x) = c x\$.",
+        body = "Show it.",
+        bodyHtml = stored("<p>Show it.</p>"),
         reference = "Abbott, Exercise 1.3.4",
         solution = "THE SECRET",
+        solutionHtml = stored("<p>THE SECRET</p>"),
     )
+    private val explanation = Item(
+        id = "e1", type = ItemType.EXPLANATION, title = "Sums", body = "Play.",
+        bodyHtml = stored("<button>Go</button><script>go()</script>"),
+    )
+    private val colors = mapOf("page" to "#141218", "text" to "#e6e1e5")
 
-    private fun draw(item: Item, dark: Boolean = false) = webItem(item, column, dark, zone = ZoneOffset.UTC)
+    private fun page(item: Item, dark: Boolean = false, isStuck: Boolean = false) = itemPage(item, dark, colors, isStuck, ZoneOffset.UTC)
 
-    private fun json(item: Item): String =
-        Json.encodeToString(WebPage.serializer(), webPage(1, listOf(draw(item)), column, dark = false, colors = emptyMap()))
+    private fun assertOrder(html: String, vararg parts: String) {
+        val places = parts.map { part -> html.indexOf(part).also { assertTrue("$part is missing in $html", it >= 0) } }
+        assertEquals(places.sorted(), places)
+    }
 
     @Test
     fun aLockedSolutionNeverReachesThePage() {
-        assertFalse("SECRET" in json(problem))
-        assertFalse("SECRET" in json(problem.copy(solutionUnlockedAt = -1L)))
-        assertFalse("SECRET" in pageScript(webPage(1, listOf(draw(problem)), column, dark = false, colors = emptyMap())))
-        val unlocked = problem.copy(solutionUnlockedAt = 5)
-        assertTrue("SECRET" in json(unlocked))
-        assertNotEquals("unlocking changes WebItem so the view re-renders", draw(problem), draw(unlocked))
-        assertNull(draw(problem.copy(solution = " ", solutionUnlockedAt = 5)).solution)
-        assertFalse("SECRET" in json(problem.copy(type = ItemType.EXPLANATION, solutionUnlockedAt = 5)))
+        assertFalse("SECRET" in page(problem).toString())
+        assertFalse("SECRET" in page(problem.copy(solutionUnlockedAt = -1L)).html)
+        assertTrue("SECRET" in page(problem.copy(solutionUnlockedAt = 5)).html)
+        assertFalse("Solution" in page(problem.copy(solution = " ", solutionUnlockedAt = 5)).html)
+        assertFalse("SECRET" in page(problem.copy(type = ItemType.EXPLANATION, solutionUnlockedAt = 5)).html)
     }
 
     @Test
-    fun liveUpdatesChangeWebItemAndInvalidateOnlyChangedTexts() {
-        val initial = draw(problem)
-        val retitled = draw(problem.copy(title = "New title", reference = "New ref"))
-        assertNotEquals(initial, retitled)
-        assertEquals("statement key stays cached when only metadata changes", initial.statement.key, retitled.statement.key)
-
-        val reworded = draw(problem.copy(body = "Show that \$f(0) = 0\$."))
-        assertNotEquals(initial.statement.key, reworded.statement.key)
-
-        val marked = draw(problem.copy(marks = listOf(Mark("m1", "p1", Verdict.WRONG, "Check \$x=0\$.", createdAt = 1000L))))
-        assertNotEquals(initial, marked)
-        assertEquals(WebStatus("again", "Try again"), marked.status)
-        assertEquals(1, marked.marks.size)
-        assertNotNull(marked.marks[0].feedback)
-        assertNotEquals(marked.statement.key, marked.marks[0].feedback!!.key)
-    }
-
-    @Test
-    fun themeSwitchChangesKeysForEveryTypstText() {
-        val withAll = problem.copy(
-            solutionUnlockedAt = 10L,
-            marks = listOf(Mark("m1", "p1", Verdict.PARTIAL, "Almost there.", createdAt = 1000L)),
-        )
-        val light = draw(withAll, dark = false)
-        val dark = draw(withAll, dark = true)
-        assertNotEquals(light.statement.key, dark.statement.key)
-        assertNotEquals(light.solution!!.key, dark.solution!!.key)
-        assertNotEquals(light.marks[0].feedback!!.key, dark.marks[0].feedback!!.key)
-    }
-
-    @Test
-    fun aProblemShowsItsNewestMarkFirst() {
+    fun aProblemShowsItsNewestMarkAndFoldsTheOthers() {
         val marks = listOf(
-            Mark("m2", "p1", Verdict.PARTIAL, "Almost.", createdAt = 86_400_000),
-            Mark("m1", "p1", Verdict.WRONG, "", createdAt = 0),
+            Mark("m3", "p1", Verdict.PARTIAL, "Almost.", stored("<p>Almost.</p>"), createdAt = 86_400_000),
+            Mark("m2", "p1", Verdict.WRONG, "", createdAt = 1),
+            Mark("m1", "p1", Verdict.WRONG, "No.", stored("<p>No.</p>"), createdAt = 0),
         )
-        val shown = draw(problem.copy(marks = marks))
-        assertEquals("Problem · Abbott, Exercise 1.3.4", shown.source)
-        assertEquals(WebStatus("again", "Try again"), shown.status)
-        assertTrue(shown.opensPages)
-        assertEquals(listOf("m2", "m1"), shown.marks.map { it.id })
-        assertTrue("Almost." in shown.marks[0].feedback!!.typst)
-        assertNull("nothing to compile", shown.marks[1].feedback)
-
-        assertEquals("new", draw(problem).status?.tone)
-        val solved = problem.copy(marks = listOf(Mark("m3", "p1", Verdict.CORRECT, createdAt = 1)) + marks)
-        assertEquals(WebStatus("correct", "Solved"), draw(solved).status)
+        val html = page(problem.copy(marks = marks, solutionUnlockedAt = 1)).html
+        assertOrder(
+            html, "Problem · Abbott, Exercise 1.3.4", "Additive functions</h1>", "status again", "Try again", "<a class=\"statement\"", "Show it.",
+            "Tap to open your pages</span></a>", "Feedback", "status partial", "Almost.", "<details><summary>2 earlier marks", "status wrong", "No.",
+            "</details>", "Solution", "THE SECRET",
+        )
+        assertTrue("Not marked yet" in page(problem).html)
+        assertTrue("Solved" in page(problem.copy(marks = listOf(Mark("m4", "p1", Verdict.CORRECT, createdAt = 2)) + marks)).html)
+        assertTrue("1 earlier mark<" in page(problem.copy(marks = marks.take(2))).html)
     }
 
     @Test
-    fun anExplanationIsInteractiveHtml() {
-        val shown = draw(problem.copy(type = ItemType.EXPLANATION, reference = ""))
-        assertEquals("Explanation", shown.source)
-        assertNull(shown.status)
-        assertFalse(shown.opensPages)
-        assertTrue(shown.interactive)
-        assertTrue(shown.marks.isEmpty())
-        assertFalse(draw(problem).interactive)
+    fun onlyAnExplanationRunsScripts() {
+        assertFalse(page(problem).runsScripts)
+        assertFalse("script-src" in PROBLEM_POLICY)
+        assertTrue(PROBLEM_POLICY.startsWith("default-src 'none'"))
+        assertTrue(EXPLANATION_POLICY.endsWith("sandbox allow-scripts"))
+        assertFalse("connect-src" in EXPLANATION_POLICY)
+
+        val shown = page(explanation)
+        assertTrue(shown.runsScripts)
+        assertOrder(shown.html, "<!DOCTYPE html>", "<head>", "--accent:", "explanation.css", "explanation.js", "mtable{}", "</head>", "<button>Go", "go()")
+        assertTrue("without a head it still starts first", itemPage(explanation.copy(bodyHtml = "<!DOCTYPE html><p>x"), false, colors).html.startsWith("<!DOCTYPE html><meta"))
     }
 
     @Test
-    fun anExplanationWhoseScriptNeverEndsIsNotRunAgainUntilItChanges() {
-        val explanation = problem.copy(type = ItemType.EXPLANATION, body = "loops")
-        fun stuck(item: Item) = webItem(item, column, dark = true, stuckBodies = setOf("loops")).stuck
-        assertTrue(stuck(explanation))
-        assertFalse(stuck(explanation.copy(body = "fixed")))
-        assertFalse("a problem has no scripts", stuck(explanation.copy(type = ItemType.PROBLEM)))
-        val sent = pageScript(webPage(1, listOf(webItem(explanation, column, true, setOf("loops"))), column, true, emptyMap()))
-        assertTrue("\"stuck\":true" in sent)
-        assertFalse("the text goes to the page only once", "\"body\"" in sent)
+    fun anExplanationWhoseScriptNeverEndsIsNotRunAgain() {
+        val stuck = page(explanation, isStuck = true)
+        assertFalse(stuck.runsScripts)
+        assertTrue("never ends" in stuck.html)
+        assertFalse("go()" in stuck.html)
+    }
+
+    @Test
+    fun aTextWithoutAPageSaysSo() {
+        assertTrue("isn't ready yet" in page(problem.copy(bodyHtml = "")).html)
+        assertTrue("Tap to open" in page(problem.copy(bodyHtml = "")).html)
+        val empty = page(explanation.copy(bodyHtml = ""))
+        assertTrue("isn't ready yet" in empty.html)
+        assertFalse(empty.runsScripts)
+    }
+
+    @Test
+    fun darkModeIsAClassAndColors() {
+        for (item in listOf(problem, explanation)) {
+            val dark = page(item, dark = true)
+            assertTrue("<html class=\"dark\"" in dark.html)
+            assertTrue("color-scheme:dark" in dark.html && "--fg:#ecebf0" in dark.html && "--page:#141218" in dark.html)
+            assertFalse("class=\"dark\"" in page(item).html)
+        }
+    }
+
+    @Test
+    fun titlesAreTextAndLinksDoNotNest() {
+        val tricky = page(
+            problem.copy(
+                title = "a < b & \"c\"</h1><script>",
+                reference = "<b>",
+                bodyHtml = stored("<p><a href=\"x>y\">see</a></p><abbr>k</abbr><svg xmlns:h5=\"x\"><a href=\"z\"><path/></a></svg>"),
+            ),
+        ).html
+        assertTrue("a &lt; b &amp; &quot;c&quot;&lt;/h1&gt;&lt;script&gt;" in tricky)
+        assertTrue("&lt;b&gt;" in tricky)
+        assertTrue("<p><span class=\"link\">see</span></p><abbr>k</abbr><svg xmlns:h5=\"x\"><a href=\"z\"><path/></a></svg>" in tricky)
+    }
+
+    @Test
+    fun theStylesOfAllTextsAreThereOnce() {
+        val mark = Mark("m", "p1", Verdict.WRONG, "No.", stored("<style>p{}</style><p>No.</p>", ".dark svg [fill=\"#1\"]{fill:#2}"), createdAt = 1)
+        val html = page(problem.copy(marks = listOf(mark), solutionUnlockedAt = 1)).html
+        assertEquals(2, html.split("mtable{}").size)
+        assertOrder(html, "mtable{}", ".dark svg [fill=\"#1\"]{fill:#2}", "page.css", "</head>")
     }
 
     @Test
@@ -127,120 +139,26 @@ class ItemPageTest {
     }
 
     @Test
-    fun compiledHtmlIsReusedOnlyForTheSameDocument() {
-        val key = draw(problem).statement.key
-        assertEquals(key, draw(problem.copy(id = "p2", title = "Other")).statement.key)
-        assertNotEquals(key, draw(problem.copy(body = "Other")).statement.key)
-        assertNotEquals(key, draw(problem, dark = true).statement.key)
-        assertEquals("HTML reflows natively across widths", key, webItem(problem, columnFor(1280f, 1f), false).statement.key)
-        assertEquals(64, key.length)
-        assertEquals(TypstPage.htmlLinesBefore, webPage(1, listOf(draw(problem)), column, dark = false, colors = emptyMap()).linesBefore)
+    fun onlyTheLinkOfTheShownPageOpensIt() {
+        assertTrue(isOpenLink("https://2sigma-items.invalid/item/3?open", 3))
+        assertFalse(isOpenLink("https://2sigma-items.invalid/item/2?open", 3))
+        assertFalse(isOpenLink("https://2sigma-items.invalid/item/3?open", null))
+        assertFalse(isOpenLink("http://2sigma-items.invalid/item/3?open", 3))
+        assertFalse(isOpenLink("https://evil.example/item/3?open", 3))
+        assertFalse(isOpenLink("https://2sigma-items.invalid:8443/item/3?open", 3))
+        assertFalse(isOpenLink("https://2sigma-items.invalid/item/3?open#x", 3))
     }
 
     @Test
-    fun theTextKeepsItsSizeAndTheColumnItsWidth() {
-        assertEquals(Column(800f, 533), column)
-        assertEquals("a wide screen gets margins", Column(840f, 560), columnFor(1280f, 1f))
-        assertEquals("larger text, so fewer points", Column(840f, 280), columnFor(1280f, 2f))
-        val degenerate = columnFor(0f, 0f)
-        assertTrue(degenerate.widthDp >= 1f && degenerate.widthPt >= 1 && degenerate.scale.isFinite() && degenerate.scale > 0f)
-    }
-
-    @Test
-    fun theNeighboursAreDrawnAfterTheShownItem() {
-        val items = List(100) { problem.copy(id = "p$it") }
-        assertEquals(listOf("p5", "p6", "p4"), itemsToDraw(items, 5).map { it.id })
-        assertEquals(listOf("p0", "p1"), itemsToDraw(items, 0).map { it.id })
-        assertEquals(listOf("p99", "p98"), itemsToDraw(items, 99).map { it.id })
-        assertEquals(listOf("p0"), itemsToDraw(listOf(problem.copy(id = "p0")), 0).map { it.id })
-    }
-
-    @Test
-    fun theCompilerMatchesTheServerTypstMinorVersion() {
-        val minor = TypstPage.TYPST_VERSION.substringBeforeLast('.')
-        assertTrue(COMPILER_VERSION.contains("typst $minor."))
-        assertTrue(COMPILER_VERSION.contains("typst-wasm 1.0.0"))
-        assertTrue(COMPILER_VERSION.endsWith(", html"))
-    }
-
-    @Test
-    fun onlyPackagedFilesAreServed() {
-        val host = "2sigma-items.invalid"
-        assertEquals("typst/page.html" to "text/html", assetFor("https", host, "/page.html"))
-        assertEquals("typst/worker.js" to "text/javascript", assetFor("https", host, "/worker.js"))
-        assertEquals("typst/typst-wasm/index.js" to "text/javascript", assetFor("https", host, "/typst-wasm/index.js"))
-        assertEquals("typst/typst-wasm/nanotar.js" to "text/javascript", assetFor("https", host, "/typst-wasm/nanotar.js"))
-        assertEquals("application/wasm", assetFor("https", host, "/typst-wasm/engine/engine.core.wasm")?.second)
-        assertEquals("application/wasm", assetFor("https", host, "/typst-wasm/engine/engine.core2.wasm")?.second)
-        assertEquals("application/wasm", assetFor("https", host, "/typst-wasm/engine/engine.core3.wasm")?.second)
-        assertNull(assetFor("https", "packages.typst.org", "/page.html"))
-        assertNull(assetFor("https", "evil.example", "/worker.js"))
-        assertNull(assetFor("http", host, "/page.html"))
-        assertNull(assetFor("https", host, "/page.html", port = 443))
-        assertNull(assetFor("file", null, "/page.html"))
-        assertNull(assetFor("https", host, "page.html"))
-        assertNull(assetFor("https", host, "/../secret.js"))
-        assertNull(assetFor("https", host, "/typst-wasm\\index.js"))
-        assertNull(assetFor("https", host, "//page.html"))
-        assertNull(assetFor("https", host, "/open/3"))
-        assertNull(assetFor("https", host, "/README.md"))
-    }
-
-    @Test
-    fun openLinksOnlyMatchCurrentRenderOnItemsOrigin() {
-        val host = "2sigma-items.invalid"
-        assertTrue(isOpenLink("https", host, "/open/3", -1, render = 3))
-        assertFalse(isOpenLink("https", host, "/open/2", -1, render = 3))
-        assertFalse(isOpenLink("http", host, "/open/3", -1, render = 3))
-        assertFalse(isOpenLink("https", host, "/open/3", 8443, render = 3))
-        assertFalse(isOpenLink("https", "evil.example", "/open/3", -1, render = 3))
-        assertFalse(isOpenLink("https", host, "/open/3/extra", -1, render = 3))
-        assertFalse(isOpenLink("javascript", null, null, -1, render = 3))
-    }
-
-    @Test
-    fun pageScriptEscapesLineSeparatorsAndWrapsShowItems() {
-        val tricky = problem.copy(title = "A\u2028B\u2029\"</script>")
-        val script = pageScript(webPage(1, listOf(draw(tricky)), column, dark = false, colors = emptyMap()))
-        assertTrue(script.startsWith("showItems("))
-        assertTrue(script.endsWith(")"))
-        assertFalse("\u2028" in script)
-        assertFalse("\u2029" in script)
-        assertTrue("\\u2028" in script)
-        assertTrue("\\u2029" in script)
-    }
-
-    @Test
-    fun everyFileThePageNeedsIsPackagedAndIsolated() {
-        val assets = File("src/main/assets")
-        val page = File(assets, "typst/page.js").readText()
-        val worker = File(assets, "typst/worker.js").readText()
-        val html = File(assets, "typst/page.html").readText()
-        val fonts = Regex("\"([\\w-]+\\.[ot]tf)\"").findAll(page).map { it.groupValues[1] }.toSet()
-        assertEquals(File(assets, "typst/fonts").list()!!.filter { it.endsWith("tf") }.toSet(), fonts)
-        assertTrue("the page has the policy of the worker", "content=\"$CONTENT_POLICY\"" in html)
-        for (path in listOf(
-            "/page.html",
-            "/page.css",
-            "/page.js",
-            "/worker.js",
-            "/typst-wasm/index.js",
-            "/typst-wasm/nanotar.js",
-            "/typst-wasm/engine/engine.core.wasm",
-            "/typst-wasm/engine/engine.core2.wasm",
-            "/typst-wasm/engine/engine.core3.wasm",
-        )) {
-            val mapped = assetFor("https", "2sigma-items.invalid", path)
-            assertNotNull(path, mapped)
-            assertTrue(path, File(assets, mapped!!.first).isFile)
+    fun everyFileThatAPageNeedsIsPackaged() {
+        val assets = File("src/main/assets/items")
+        for (path in ITEM_FILES.keys) assertTrue(path, File(assets, path).isFile)
+        for (sheet in listOf("page.css", "explanation.css")) {
+            val fonts = Regex("url\\(\"([^\"]+)\"\\)").findAll(File(assets, sheet).readText()).map { "/" + it.groupValues[1] }.toList()
+            assertEquals(ITEM_FILES.keys.filter { it.endsWith(".otf") }, fonts)
         }
-        for (forbidden in listOf("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")) {
-            assertFalse("page.js must not use $forbidden", forbidden in page)
+        for (item in listOf(problem, explanation)) {
+            Regex("https://2sigma-items\\.invalid(/[^\"]+)").findAll(page(item).html).forEach { assertTrue(it.value, it.groupValues[1] in ITEM_FILES) }
         }
-        assertTrue("worker uses JSPI backend", "backend: \"jspi\"" in worker)
-        assertTrue("worker compiles to html", "format: \"html\"" in worker)
-        assertTrue("explanations sandbox iframe without allow-same-origin", "setAttribute(\"sandbox\", \"allow-scripts\")" in page)
-        val codeWithoutComments = page.replace(Regex("/\\*[\\s\\S]*?\\*/"), "").replace(Regex("//.*"), "")
-        assertFalse("sandbox must never combine allow-same-origin", "allow-same-origin" in codeWithoutComments)
     }
 }

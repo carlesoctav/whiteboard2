@@ -1,15 +1,20 @@
 package com.whiteboard2.typst
 
 /**
- * Wraps the Typst text of an item into a whole document. The tablet and the server compile the same
- * document to HTML, and the server also draws [previewDocument] so that the AI sees what it made.
+ * Wraps the Typst text of an item into a whole document. The server compiles it to HTML once, when the AI writes
+ * it, and the tablet shows that. The server also draws [previewDocument] so that the AI sees what it made.
  */
 object TypstPage {
-    /** The compiler on the server. The tablet's one may differ in the last number only. */
+    /** The compiler on the server. */
     const val TYPST_VERSION = "0.15.1"
 
     /** Width of the preview in points. */
     const val PREVIEW_WIDTH_PT = 460
+
+    /** The colors of a page by their names in CSS, without the dashes. */
+    fun cssColors(dark: Boolean): Map<String, String> = with(if (dark) DARK else LIGHT) {
+        mapOf("fg" to fg, "bg" to bg, "surface" to surface, "muted" to muted, "accent" to accent, "border" to border)
+    }
 
     private class Theme(
         val isDark: Boolean,
@@ -21,24 +26,26 @@ object TypstPage {
         val border: String,
     )
 
-    private val LIGHT = Theme(false, "#1c1b1f", "#ffffff", "#f6f5f8", "#6b6875", "#b3263e", "#dddbe2")
+    // Not quite white, so that white that a text asks for itself can be told from the background.
+    private val LIGHT = Theme(false, "#1c1b1f", "#fffffe", "#f6f5f8", "#6b6875", "#b3263e", "#dddbe2")
     private val DARK = Theme(true, "#ecebf0", "#141318", "#1f1d24", "#a5a2ad", "#ff7a8c", "#35323d")
 
     /** The number of lines before the text in [htmlDocument], to turn a compiler's line into one of the text. */
-    val htmlLinesBefore: Int = htmlHeader(LIGHT).count { it == '\n' }
+    val htmlLinesBefore: Int = header(LIGHT).count { it == '\n' }
 
     /**
-     * For `--format html --features html`. [body] can use `dark`, `fg`, `bg`, `surface`, `muted`, `accent` and
-     * `border`, and the CSS variables of the same names. A drawing without a color of its own gets the text color.
+     * For `--format html --features html`. [body] can use `fg`, `bg`, `surface`, `muted`, `accent` and `border` in
+     * drawings, and the CSS variables of the same names elsewhere, which the tablet sets. A drawing without a color
+     * of its own gets the text color.
      */
     fun htmlDocument(body: String, dark: Boolean = false): String =
-        htmlHeader(if (dark) DARK else LIGHT) + body.trimEnd() + "\n"
+        header(if (dark) DARK else LIGHT) + body.trimEnd() + "\n"
 
     /**
      * The same text as one page for a picture, in dark mode, where a wrong color shows. CSS and scripts do
      * nothing in it, so what needs them is a box with its name.
      */
-    fun previewDocument(body: String): String = variables(DARK) + drawingRules() + """
+    fun previewDocument(body: String): String = header(DARK) + """
         |#set page(width: ${PREVIEW_WIDTH_PT}pt, height: auto, margin: 14pt, fill: rgb(bg))
         |#set text(size: 12pt, fill: ink)
         |#set table(stroke: 0.6pt + rgb(border))
@@ -54,17 +61,7 @@ object TypstPage {
         |
     """.trimMargin() + body.trimEnd() + "\n"
 
-    private fun htmlHeader(theme: Theme): String {
-        val css = with(theme) {
-            "*,*::before,*::after{box-sizing:border-box}" +
-                ":root{color-scheme:${if (isDark) "dark" else "light"};" +
-                "--fg:$fg;--bg:$bg;--surface:$surface;--muted:$muted;--accent:$accent;--border:$border}" +
-                "body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,sans-serif}" +
-                "button,input,select,textarea{font:inherit;color:inherit}" +
-                "a{color:var(--accent)}"
-        }
-        return variables(theme) + drawingRules() + "#html.elem(\"style\", \"$css\")\n"
-    }
+    private fun header(theme: Theme): String = variables(theme) + drawingRules()
 
     private fun variables(theme: Theme): String = """
         |#let dark = ${theme.isDark}

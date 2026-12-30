@@ -10,18 +10,18 @@ import android.webkit.ServiceWorkerClient
 import android.webkit.ServiceWorkerController
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebStorage
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import java.util.UUID
 
 /**
- * Starts the Typst compiler, which takes a few seconds, so that the items of a note open at once later.
- * Call it on the main thread when a note with items is on the canvas. Calling it again costs nothing.
+ * Starts the web view, so that the items of a note open at once later. Call it on the main thread when a note
+ * with items is on the canvas. Calling it again costs nothing.
  */
 fun prepareItems(context: Context) = ItemsReader.start(context)
 
-/** Keeps the one web view with the compiler while the app is open. */
+/** Keeps the one web view while the app is open. */
 @SuppressLint("StaticFieldLeak") // It only knows the application context.
 internal object ItemsReader {
     var webView by mutableStateOf<ItemsWebView?>(null)
@@ -30,8 +30,6 @@ internal object ItemsReader {
     /** Bodies of explanations whose script never ended. They are tried again when the app starts again. */
     var stuckBodies by mutableStateOf(emptySet<String>())
         private set
-    private var wasStopped = false
-    private val session = UUID.randomUUID().toString()
     private var watchesMemory = false
     private var blockedServiceWorkers = false
 
@@ -40,6 +38,7 @@ internal object ItemsReader {
         val app = context.applicationContext
         if (!blockedServiceWorkers) {
             try {
+                WebStorage.getInstance().deleteAllData() // Older versions kept what they compiled there.
                 ServiceWorkerController.getInstance().apply {
                     serviceWorkerWebSettings.blockNetworkLoads = true
                     setServiceWorkerClient(object : ServiceWorkerClient() {
@@ -52,7 +51,7 @@ internal object ItemsReader {
             }
         }
         webView = try {
-            ItemsWebView(app, session, wasStopped, onGone = ::onGone)
+            ItemsWebView(app, onGone = ::onGone)
         } catch (e: RuntimeException) {
             Log.w("ItemsReader", "No WebView", e) // Android is just updating it, or it is switched off.
             return
@@ -62,7 +61,6 @@ internal object ItemsReader {
     }
 
     private fun onGone(old: ItemsWebView, stuckBody: String?) {
-        wasStopped = stuckBody != null
         if (stuckBody != null) stuckBodies = stuckBodies + stuckBody
         release(old)
     }

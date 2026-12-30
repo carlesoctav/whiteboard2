@@ -119,13 +119,14 @@ class AndroidWhiteboardDatabase private constructor(
     }
 
     companion object {
-        /** Opens the notes, and converts them first when they are from version 1. Slow then. */
+        /** Opens the notes, and converts them first when an older app made them. Slow then. */
         fun open(context: Context): AndroidWhiteboardDatabase {
             val file = context.getDatabasePath(WhiteboardSchema.DB_NAME)
             var helper: Helper? = null
             try {
-                if (file.exists() && isVersion1(file)) {
-                    backUpBeforeConversion(file, File(file.parentFile, V1_BACKUP_NAME), file.parentFile!!.usableSpace)
+                val backupName = if (file.exists()) prepareBackup(file) else null
+                if (backupName != null) {
+                    backUpBeforeConversion(file, File(file.parentFile, backupName), file.parentFile!!.usableSpace)
                 }
                 helper = Helper(context.applicationContext)
                 return AndroidWhiteboardDatabase(file, helper)
@@ -143,12 +144,9 @@ class AndroidWhiteboardDatabase private constructor(
             }
         }
 
-        /** Also moves what is still in the log into [file], so that it can be copied. */
-        private fun isVersion1(file: File): Boolean = openFile(file).use { db ->
-            val old = AndroidSqlDb(db).query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sections'") { true }
-                .isNotEmpty()
-            if (old) checkpoint(db)
-            old
+        /** Also moves what is still in the log into [file], so that it can be copied. See [backupNameFor]. */
+        private fun prepareBackup(file: File): String? = openFile(file).use { db ->
+            backupNameFor(AndroidSqlDb(db))?.also { checkpoint(db) }
         }
 
         private fun openFile(file: File): SQLiteDatabase =

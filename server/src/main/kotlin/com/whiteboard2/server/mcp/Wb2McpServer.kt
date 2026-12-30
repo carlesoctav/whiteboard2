@@ -29,7 +29,7 @@ import java.io.File
 fun mcpInstructions(canWrite: Boolean): String = """
     2Sigma is the student's notebook on a tablet. The student reads a real textbook (PDF) and writes notes and solutions by hand. You see the handwriting as pictures. Your job is to make quizzes, problems, reviews and explanations (static or interactive), and mark the student's work.
 
-    A notebook holds PDFs and notes. A note has a type: note, quiz, review or missing-semester. You can attach problems and explanations to any note. Each problem has its own pages for the student's work.
+    A notebook holds PDFs and notes. A note has a type: note, quiz, review or missing-semester. You can put problems and explanations into any note, in any order, and one item into several notes (`wb_item_place`). Each problem has its own pages for the student's work, which are the same in all its notes.
 
     Where to start:
     - "What am I working on", "look at my page": wb_context, then wb_render_page.
@@ -43,16 +43,17 @@ fun mcpInstructions(canWrite: Boolean): String = """
     - You can't change or delete handwriting.
 
     Typst to HTML rendering:
-    2Sigma compiles every problem, solution, mark and explanation directly from Typst to HTML (`typst compile --format html --features html`) locally on the tablet, strictly offline in a sandboxed iframe (`allow-scripts` only) — no external URLs, CDNs, or `@preview`/`@local` packages.
+    You write every problem, solution, mark and explanation in Typst. The server turns it into HTML once (`typst compile --format html --features html`), and the tablet keeps that and shows it strictly offline — no external URLs, CDNs, or `@preview`/`@local` packages.
     - Typst math (NOT LaTeX or Markdown): `${'$'}x^2${'$'}` inline, `${'$'} integral_0^1 f(x) dif x ${'$'}` (spaces inside `${'$'}`) on its own line -> native MathML. Names have no backslash: `RR`, `epsilon`, `sum_(n=1)^oo`, `(a)/(b)`, `sqrt(x)`, `"words"`. Use `#html.frame(...)` to embed Typst vector graphics/diagrams as inline SVG.
+    - Outside `#html.frame`, `#text(fill: ...)` does nothing. For colored words use `#html.elem("span", attrs: (style: "color:var(--accent)"))[...]`.
     - Shapes and layout (`line`, `rect`, `circle`, `curve`, `grid`, `align`, `place`) only work inside `#html.frame`. The student switches between dark and light mode, and drawings follow by themselves: leave the color out, or use `rgb(fg)`, `rgb(muted)`, `rgb(accent)`. Never black or white.
     - Adding or editing returns a picture of the text in dark mode. Look at it, and fix what is wrong. Buttons, inputs and canvases are only boxes with their names in it, and scripts don't run.
-    - Problems (`wb_problem_add`, `wb_problem_edit`): structured (`title`, `body`, `solution`, marks). Keep them clean static Typst math + `#html.frame(...)` diagrams; scripts are stripped on problems so tapping opens the student's scratch pages.
+    - Problems (`wb_problem_add`, `wb_problem_edit`): structured (`title`, `body`, `solution`, marks). Keep them clean static Typst math + `#html.frame(...)` diagrams; scripts don't run in problems, and a tap on one opens the student's pages.
     - Explanations (`wb_explanation_add`, `wb_explanation_edit`): full freedom! Write static Typst explanations OR rich interactive HTML/CSS/JS widgets, games, calculators, graphs, and simulations right inside the tablet note using `#html.elem(...)` + `${'$'}...${'$'}` MathML + `#html.frame(...)`.
     - Interactive Typst HTML syntax:
       - `#html.elem("style", "...")` and `#html.elem("script", "...")` — MUST pass CSS/JS as a Typst string (`"..."`) or raw `.text` (e.g. ```` ```js ... ```.text ````), NEVER `[...]` content blocks (content blocks turn quotes into smart quotes and parse `#`/`${'$'}`).
       - DOM elements: `#html.elem("button", attrs: (id: "b"))[Click]`, `#html.elem("canvas", attrs: (id: "c", width: "400", height: "240"))[]`.
-      - Theme variables are pre-injected: CSS `var(--bg)`, `var(--fg)`, `var(--surface)`, `var(--muted)`, `var(--accent)`, `var(--border)` and Typst variables `dark`, `fg`, `bg`, `surface`, `muted`, `accent`, `border`.
+      - Colors that follow the student's dark or light mode: `var(--bg)`, `var(--fg)`, `var(--surface)`, `var(--muted)`, `var(--accent)`, `var(--border)` in CSS and scripts, and `rgb(fg)`, `rgb(muted)` and so on inside `#html.frame`.
       - Short interactive example:
         #html.elem("style", ".btn{background:var(--accent);color:var(--bg);border:0;padding:6px 12px;border-radius:6px}")
         Let ${'$'}f(x) = x^2${'$'}. #html.elem("button", attrs: (id: "b", class: "btn"))[Step] #html.elem("span", attrs: (id: "out"))[0]

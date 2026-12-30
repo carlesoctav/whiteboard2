@@ -4,7 +4,6 @@ import com.sun.net.httpserver.HttpServer
 import com.whiteboard2.app.data.AndroidWhiteboardStore
 import com.whiteboard2.app.data.JdbcDatabase
 import com.whiteboard2.app.data.line
-import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.firstPageId
 import com.whiteboard2.sync.wire.BootstrapDeclareResponse
@@ -12,7 +11,9 @@ import com.whiteboard2.sync.wire.BootstrapStatusResponse
 import com.whiteboard2.sync.wire.DeviceListResponse
 import com.whiteboard2.sync.wire.DeviceRole
 import com.whiteboard2.sync.wire.EpochTransitionResponse
+import com.whiteboard2.sync.wire.INTERNET_SYNC_PROTOCOL_VERSION
 import com.whiteboard2.sync.wire.InternetSyncJson
+import com.whiteboard2.sync.wire.ItemV2
 import com.whiteboard2.sync.wire.InvitationCodec
 import com.whiteboard2.sync.wire.SetupClaimResponse
 import com.whiteboard2.sync.wire.SourceOpEnvelope
@@ -42,7 +43,7 @@ class HubSyncTest {
     private val pushed = CopyOnWriteArrayList<String>()
     private val requestOrder = CopyOnWriteArrayList<String>()
     private val onBootstrapChunk = AtomicReference<(() -> Unit)?>(null)
-    private var protocol = 2
+    private var protocol = INTERNET_SYNC_PROTOCOL_VERSION
     private var claimSourceSeq = 0L
     private var hubOps = listOf<Pair<Long, String>>()
     private lateinit var store: AndroidWhiteboardStore
@@ -168,11 +169,12 @@ class HubSyncTest {
 
     private fun lastSourceSeq() = InternetSyncCredentialStore(prefs).load().lastSourceSeq
 
+    /** As a server before items could be in several notes has sent it. */
     private fun item(seq: Long, id: String, noteId: String = "note") = seq to InternetSyncJson.encodeToString(
         SourceOpEnvelope.serializer(),
         SourceOpEnvelope(
             seq, "o$seq", SourceOpType.CHANGE, "nb", createdAt = 1,
-            change = WbOpPayload.UpsertItem(Item(id, noteId, ItemType.PROBLEM, id, "Body")),
+            change = WbOpPayload.UpsertItemV2(ItemV2(id, noteId, ItemType.PROBLEM, id, "Body")),
         ),
     )
 
@@ -187,7 +189,7 @@ class HubSyncTest {
         assertEquals(1, messages.size)
         assertTrue(messages.single().startsWith("Update the server"))
 
-        protocol = 2
+        protocol = INTERNET_SYNC_PROTOCOL_VERSION
         client.flushOutboxNow()
         assertEquals(0, store.countOutbox())
         assertEquals(1, pushed.size)

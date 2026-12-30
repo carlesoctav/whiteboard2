@@ -31,7 +31,6 @@ class TypstCheckerTest {
     @Test
     fun `the example compiles to HTML with a picture and filters experimental warning`() = runBlocking {
         val result = checker.check("body", EXAMPLE_BODY)
-        assertTrue(result.checked)
         assertEquals(TypstPage.PREVIEW_WIDTH_PT * 2, picture(result).width)
         assertEquals(emptyList(), result.warnings)
     }
@@ -53,7 +52,6 @@ class TypstCheckerTest {
             ```.text)
         """.trimIndent()
         val result = checker.check("body", interactive)
-        assertTrue(result.checked)
         assertNotNull(result.preview)
         assertEquals(emptyList(), result.warnings)
     }
@@ -88,7 +86,6 @@ class TypstCheckerTest {
     @Test
     fun `a text that is too long for a picture is still fine`() = runBlocking {
         val result = checker.check("body", "Line\n\n".repeat(400))
-        assertTrue(result.checked)
         assertNull(result.preview)
     }
 
@@ -150,7 +147,6 @@ class TypstCheckerTest {
         """.trimIndent()
         assertTrue(largeInteractive.length in 40_000..TypstChecker.MAX_LENGTH, "size was ${largeInteractive.length}")
         val ok = checker.check("body", largeInteractive)
-        assertTrue(ok.checked)
         assertEquals(emptyList(), ok.warnings)
 
         // Compiled HTML larger than maxHtmlBytes is rejected cleanly.
@@ -170,17 +166,67 @@ class TypstCheckerTest {
     fun `many at once all get an answer, and nothing stays behind`() = runBlocking {
         val before = leftovers()
         val results = (1..8).map { n -> async(Dispatchers.Default) { checker.check("body", "Text \$x_$n\$") } }.awaitAll()
-        assertTrue(results.all { it.checked && it.preview != null && it.warnings.isEmpty() })
+        assertTrue(results.all { it.html.isNotEmpty() && it.preview != null && it.warnings.isEmpty() })
         assertEquals(before, leftovers())
     }
 
     private fun leftovers() = File(System.getProperty("java.io.tmpdir")).list().orEmpty().filter { it.startsWith("wb2-typst-") }.toSet()
 
     @Test
-    fun `without the program nothing is checked`() = runBlocking {
+    fun `without the program nothing can be saved`() {
         val missing = TypstChecker("/no/such/typst")
         assertNull(missing.version())
         missing.logVersion()
-        assertFalse(missing.check("body", "\$x").checked)
+        assertHas(error("Fine.", missing), "no Typst", "Ask the user to install")
+    }
+
+    @Test
+    fun `one page has the colors of both modes`() = runBlocking {
+        val drawing = "#html.frame[#line(length: 2cm) #rect(fill: rgb(accent).lighten(40%)) #circle(fill: white, stroke: rgb(\"#0000ff\")) #rect(fill: rgb(bg))]"
+        val page = checker.check("body", "Let \$f(x) = 1\$. $drawing")
+        assertEquals(emptyList(), page.warnings)
+        val css = page.html.substringBefore("</style></head>").substringAfterLast("<style>")
+        assertHas(css, ".dark svg [stroke=\"#1c1b1f\"]{stroke:#ecebf0}", ".dark svg [fill=\"#fffffe\"]{fill:#141318}")
+        assertEquals(3, css.split("}").count { it.isNotEmpty() }, "the light accent has a rule too, and white and blue stay: $css")
+        assertTrue("<mo stretchy=\"false\">(</mo>" in page.html)
+        assertFalse(".dark" in checker.check("body", "Only words.").html)
+    }
+
+    @Test
+    fun `a text that is saved already is shown without the part that HTML can't show`() = runBlocking {
+        val text = "Kept. #align(center)[Lost.]"
+        assertHas(error(text), "can't show")
+        assertTrue("Kept." in checker.check("body", text, mayLoseParts = true).html)
+    }
+
+    @Test
+    fun `a gradient has its colors of both modes and doesn't stop the rest`() = runBlocking {
+        val page = checker.check("body", "#html.frame[#rect(fill: gradient.linear(rgb(bg), rgb(accent)))[a] #line(length: 1cm)]")
+        assertEquals(emptyList(), page.warnings)
+        val css = page.html.substringBefore("</style></head>").substringAfterLast("<style>")
+        val dark = Regex("\\[fill=\"url\\(#\\w+\\)\"]\\{fill:url\\(#(\\w+)\\)}").find(css)!!.groupValues[1]
+        assertEquals(2, page.html.split(" id=\"$dark\"").size)
+        assertHas(css, "{stroke:#ecebf0}")
+        assertHas(page.html, "stop-color=\"#ff7a8c\"", "stop-color=\"#b3263e\"", "</svg></body>")
+    }
+
+    @Test
+    fun `it says what won't follow dark mode or loses its color`() = runBlocking {
+        fun only(text: String) = runBlocking { checker.check("body", text).warnings.single() }
+        assertHas(only("#html.elem(\"p\", attrs: (style: \"color:\" + fg))[x]"), "var(--fg)")
+        assertHas(only("#if dark [night] else [day]"), "var(--fg)")
+        assertHas(only("Look #text(fill: red)[here]."), "html.elem")
+        assertHas(only("#html.frame(circle()) #text(fill: red)[here]"), "html.elem")
+        assertTrue(checker.check("body", "#html.frame[#text(fill: rgb(accent))[a (b)]] text (fill: x) #html.frame(text(fill: red)[c])").warnings.isEmpty())
+    }
+
+    @Test
+    fun `only brackets around something tall stretch`() {
+        fun row(inner: String) = "<mrow><mo>(</mo>$inner<mo>)</mo></mrow>"
+        fun tight(inner: String) = row(inner).replace("<mo>(", "<mo stretchy=\"false\">(").replace("<mo>)", "<mo stretchy=\"false\">)")
+        val frac = "<mfrac><mi>a</mi>${row("<mi>b</mi>")}</mfrac>"
+        assertEquals("<math>${tight("<mi>x</mi><mo>></mo><mspace width=\"1em\"/>")}</math>", TypstHtml.tightenBrackets("<math>${row("<mi>x</mi><mo>></mo><mspace width=\"1em\"/>")}</math>"))
+        assertEquals("<math>${row(frac.replace(row("<mi>b</mi>"), tight("<mi>b</mi>")))}</math>", TypstHtml.tightenBrackets("<math>${row(frac)}</math>"))
+        assertEquals("<math>${row("<mo>∑</mo>")}</math>", TypstHtml.tightenBrackets("<math>${row("<mo>∑</mo>")}</math>"))
     }
 }

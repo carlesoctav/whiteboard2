@@ -17,17 +17,21 @@ enum class ItemType(val dbValue: String, val label: String) {
     }
 }
 
-/** Something the AI attached to a note. Its texts are Typst, see [com.whiteboard2.typst.TypstPage]. */
+/**
+ * Something the AI made: a problem or an explanation. It can be in several notes, see [com.whiteboard2.db.WbReader.itemsOf].
+ * The AI writes its texts in Typst, and the server turns each into HTML once, see [com.whiteboard2.typst.TypstPage].
+ */
 @Serializable
 data class Item(
     val id: String,
-    @SerialName("note_id")
-    val noteId: String,
     val type: ItemType,
     /** Plain text for lists. */
     val title: String,
     /** Typst: the statement of a problem, or the explanation itself. */
     val body: String,
+    /** [body] as a page. Blank until the server has made it. */
+    @SerialName("body_html")
+    val bodyHtml: String = "",
     /** Where it comes from, in words, such as "Abbott, Exercise 1.3.4". */
     val reference: String = "",
     /** The textbook that opens after this item. Blank for the notebook's active one. */
@@ -36,13 +40,14 @@ data class Item(
     /** The page of that textbook, from 1. 0 when unknown. */
     @SerialName("source_page")
     val sourcePage: Int = 0,
-    val position: Int = 0,
     @SerialName("created_at")
     val createdAt: Long = 0L,
     @SerialName("updated_at")
     val updatedAt: Long = 0L,
     /** Only for a problem. Typst. The app shows it once [solutionUnlockedAt] is set. */
     val solution: String = "",
+    @SerialName("solution_html")
+    val solutionHtml: String = "",
     @SerialName("solution_unlocked_at")
     val solutionUnlockedAt: Long = 0L,
     /** Only for a problem, newest first. */
@@ -74,14 +79,17 @@ data class Mark(
     val verdict: Verdict,
     /** Typst. */
     val feedback: String = "",
+    @SerialName("feedback_html")
+    val feedbackHtml: String = "",
     @SerialName("created_at")
     val createdAt: Long,
 )
 
-/** An [Item] without its texts, for lists. */
+/** An [Item] of a note without its texts, for lists. What is about a problem is the same in every note that has it. */
 @Serializable
 data class ItemMeta(
     val id: String,
+    /** The note whose list this is in. */
     @SerialName("note_id")
     val noteId: String,
     val type: ItemType,
@@ -91,7 +99,6 @@ data class ItemMeta(
     val sourceSha256: String = "",
     @SerialName("source_page")
     val sourcePage: Int = 0,
-    val position: Int = 0,
     /** Only for a problem, as are the rest. Pages with ink or a picture. */
     @SerialName("written_pages")
     val writtenPages: Int = 0,

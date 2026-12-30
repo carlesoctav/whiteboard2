@@ -1050,7 +1050,7 @@ class InternetWriterSyncClient(
             try {
                 while (true) {
                     val (ops, hasMore) = decodeHubPull(
-                        getText("${creds.serverOrigin}${SyncPaths.SOURCES_PULL}?after=${creds.lastSourceSeq}", creds.deviceToken),
+                        getText("${creds.serverOrigin}${SyncPaths.sourcesPullAfter(creds.lastSourceSeq)}", creds.deviceToken),
                     )
                     if (ops.isEmpty()) break
                     var maxSeq = creds.lastSourceSeq

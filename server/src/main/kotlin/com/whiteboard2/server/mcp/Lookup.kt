@@ -1,5 +1,6 @@
 package com.whiteboard2.server.mcp
 
+import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemMeta
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.NoteMeta
@@ -10,7 +11,14 @@ import com.whiteboard2.model.Source
 
 internal class FoundNote(val notebook: Notebook, val note: NoteMeta)
 
-internal class FoundItem(val notebook: Notebook, val note: NoteMeta, val item: ItemMeta)
+/** An item in one of its notes. */
+internal class FoundItem(
+    val notebook: Notebook,
+    val note: NoteMeta,
+    val item: ItemMeta,
+    /** The other notes that have it. */
+    val alsoIn: List<NoteMeta> = emptyList(),
+)
 
 /** Finds what the AI names by id or by name. A name that fits several is an error that lists them. */
 internal class Lookup(val manifest: NotebookManifest) {
@@ -44,9 +52,24 @@ internal class Lookup(val manifest: NotebookManifest) {
 
     fun item(type: ItemType, query: String, notebook: String? = null, note: String? = null): FoundItem {
         val notes = if (note != null) listOf(note(notebook, note)) else notes(notebook)
-        val items = notes.flatMap { n -> n.note.items.filter { it.type == type }.map { FoundItem(n.notebook, n.note, it) } }
-        return pick(type.dbValue, query, items, { it.item.id }, { it.item.title }) { "in ${it.notebook.name}, ${it.note.name}" }
+        return pick(type.dbValue, query, items(notes).filter { it.item.type == type }, { it.item.id }, { it.item.title }, ::placeOf)
     }
+
+    /** The items of [notes], each once: with the first of these notes that has it. */
+    fun items(notes: List<FoundNote>): List<FoundItem> = notes.flatMap { n -> n.note.items.map { n to it } }
+        .distinctBy { (_, item) -> item.id }
+        .map { (n, item) -> FoundItem(n.notebook, n.note, item, allNotes.filter { it.id != n.note.id && it.items.any { other -> other.id == item.id } }) }
+
+    private val allNotes = manifest.notebooks.flatMap { it.notes }
+
+    /** The id of a problem or explanation, also of one of [withoutNote]. */
+    fun itemId(query: String, withoutNote: List<Item>): String {
+        val all = items(notes(null)).map { Triple(it.item.id, it.item.title, placeOf(it)) } +
+            withoutNote.map { Triple(it.id, it.title, "in no note") }
+        return pick("problem or explanation", query, all, { it.first }, { it.second }) { it.third }.first
+    }
+
+    private fun placeOf(found: FoundItem) = "in ${found.notebook.name}, ${found.note.name}"
 
     /** The active source of the active notebook when both are null. A part of the file name is enough. */
     fun source(notebook: String?, query: String?): Pair<Notebook, Source> {

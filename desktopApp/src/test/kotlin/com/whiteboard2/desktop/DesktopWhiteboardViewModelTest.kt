@@ -2,8 +2,7 @@ package com.whiteboard2.desktop
 
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.WorkspaceDb
-import com.whiteboard2.desktop.data.hubChange
-import com.whiteboard2.desktop.data.problemOp
+import com.whiteboard2.desktop.data.problemChanges
 import com.whiteboard2.desktop.data.stroke
 import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.InternetSyncConfig
@@ -36,7 +35,7 @@ class DesktopWhiteboardViewModelTest {
         mirror.createNotebook("nb", "Analysis", "#000000")
         mirror.createNote("quiz", "nb", "Quiz 1", NoteType.QUIZ)
         mirror.createNote("plain", "nb", "Limits")
-        mirror.applySourceOps(listOf(hubChange(1, problemOp("p1", "quiz"))))
+        mirror.applySourceOps(problemChanges(1, "p1", "quiz"))
         mirror.apply(WbOpPayload.SetActiveState(activeNotebookId = "nb", activeNoteId = "quiz"))
         mirror.close()
         store.local.close()

@@ -10,7 +10,7 @@ import org.junit.Test
 
 class LayersTest {
     private fun item(id: String, sha: String = "", page: Int = 0) =
-        Item(id, "note", ItemType.PROBLEM, id, "", sourceSha256 = sha, sourcePage = page)
+        Item(id, ItemType.PROBLEM, id, "", sourceSha256 = sha, sourcePage = page)
 
     private val items = listOf(item("a"), item("b"), item("c"))
 

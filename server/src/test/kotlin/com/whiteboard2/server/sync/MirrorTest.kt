@@ -65,9 +65,12 @@ class MirrorTest {
     private fun publish(baseline: File) =
         service.projector.publishBaseline(vault.vaultId, vault.epoch, baseline, service.store.getVault(vault.vaultId).headSeq)
 
-    private fun problem(id: String, note: String, body: String = "Show it.", at: Long = 5) = Item(
-        id, note, ItemType.PROBLEM, "Problem $id", body, solution = "Clear.", createdAt = at, updatedAt = at,
+    private fun problem(id: String, body: String = "Show it.", at: Long = 5) = Item(
+        id, ItemType.PROBLEM, "Problem $id", body, "<p>$body</p>", solution = "Clear.", solutionHtml = "<p>Clear.</p>", createdAt = at, updatedAt = at,
     )
+
+    private fun placed(item: Item, note: String): Array<WbOpPayload> =
+        arrayOf(WbOpPayload.PutItem(item), WbOpPayload.PutNoteItem(note, item.id, "i", item.updatedAt))
 
     private fun hub(vararg ops: WbOpPayload) = service.projector.change(vault.vaultId, "nb") { ops.toList() }
 
@@ -139,10 +142,10 @@ class MirrorTest {
             WbOpPayload.DeletePage("gone", 9),
             WbOpPayload.UpsertPage("n2", 1, noteId = "n"),
             WbOpPayload.AddStrokes("n2", listOf(lineStroke("note ink"))),
-            WbOpPayload.UpsertItem(problem("p", "n")),
+            *placed(problem("p"), "n"),
             WbOpPayload.UpsertPage("p2", 1, problemId = "p"),
             WbOpPayload.AddStrokes("p2", listOf(lineStroke("work"))),
-            WbOpPayload.AddMark(Mark("m", "p", Verdict.PARTIAL, "Look again.", 20)),
+            WbOpPayload.AddMark(Mark("m", "p", Verdict.PARTIAL, "Look again.", createdAt = 20)),
         )
         publish(baseline)
         assertEquals(listOf(emptyList(), listOf("note ink")), strokes("n"))
@@ -159,7 +162,7 @@ class MirrorTest {
         vault.push(
             WbOpPayload.UpsertNotebook("nb", "Analysis", updatedAt = 1),
             WbOpPayload.UpsertNote("n", "nb", "Chapter 1", updatedAt = 1),
-            WbOpPayload.UpsertItem(problem("p", "n")),
+            *placed(problem("p"), "n"),
         )
         for ((note, problem, doc) in listOf(Triple("n", null, "n"), Triple(null, "p", "p"))) {
             val first = firstPageId(doc)
@@ -180,7 +183,7 @@ class MirrorTest {
     @Test
     fun `an old baseline is moved and gets what the hub added`() {
         publish(tablet(WbOpPayload.UpsertNotebook("nb", "Analysis", updatedAt = 1)))
-        hub(WbOpPayload.UpsertNote("quiz", "nb", "Quiz 1", NoteType.QUIZ, updatedAt = 3), WbOpPayload.UpsertItem(problem("p", "quiz")))
+        hub(WbOpPayload.UpsertNote("quiz", "nb", "Quiz 1", NoteType.QUIZ, updatedAt = 3), *placed(problem("p"), "quiz"))
         publish(database(File(dir, "v1.db"), ::versionOne))
         assertEquals(setOf("Note s1", "Note s2", "Quiz 1"), noteNames().toSet())
         assertEquals("Problem p", vault.read { it.itemsOf("quiz") }.single().title)
@@ -195,17 +198,17 @@ class MirrorTest {
             WbOpPayload.UpsertNote("quiz", "nb", "Quiz 1", NoteType.QUIZ, updatedAt = 3),
             WbOpPayload.UpsertNote("gone", "nb", "Deleted later", NoteType.QUIZ, updatedAt = 3),
             WbOpPayload.UpsertNote("in-gone", "nb-gone", "Deleted later", updatedAt = 3),
-            WbOpPayload.UpsertItem(problem("p", "quiz", "First")),
-            WbOpPayload.UpsertItem(problem("in-gone-note", "gone")),
+            *placed(problem("p", "First"), "quiz"),
+            *placed(problem("in-gone-note"), "gone"),
         )
-        hub(WbOpPayload.UpsertItem(problem("p", "quiz", "Second", at = 6)))
+        hub(*placed(problem("p", "Second", at = 6), "quiz"))
         Thread.sleep(5)
         vault.push(WbOpPayload.DeleteNote("gone", 9), WbOpPayload.DeleteNotebook("nb-gone", 9))
         publish(
             tablet(
                 WbOpPayload.UpsertNotebook("nb", "Analysis", updatedAt = 1),
                 WbOpPayload.UpsertNote("quiz", "nb", "My own name", NoteType.QUIZ, activePage = 0, updatedAt = 8),
-                WbOpPayload.UpsertItem(problem("p", "quiz", "First")),
+                *placed(problem("p", "First"), "quiz"),
                 WbOpPayload.AddStrokes(firstPageId("p"), listOf(lineStroke("work"))),
             ),
         )
@@ -279,26 +282,26 @@ class MirrorTest {
     @Test
     fun `the hub's changes reach the mirror and the log together, or neither`() {
         vault.push(WbOpPayload.UpsertNotebook("nb", "Analysis", updatedAt = 1), WbOpPayload.UpsertNote("n", "nb", "Chapter 1", updatedAt = 1))
-        hub(WbOpPayload.UpsertItem(problem("p", "n")))
+        hub(*placed(problem("p"), "n"))
         assertNotNull(vault.read { it.item("p") })
-        val sent = service.store.pullSourceOps(vault.vaultId, 0, 10).ops.single()
+        val sent = service.store.pullSourceOps(vault.vaultId, 0, 10).ops.first()
         val op = InternetSyncJson.decodeFromString(SourceOpEnvelope.serializer(), sent.payloadJson)
-        assertEquals(SourceOpType.CHANGE to WbOpPayload.UpsertItem(problem("p", "n")), op.opType to op.change)
+        assertEquals(SourceOpType.CHANGE to WbOpPayload.PutItem(problem("p")), op.opType to op.change)
 
-        assertFailsWith<SyncException> { hub(WbOpPayload.UpsertItem(problem("q", "n")), WbOpPayload.UpsertItem(problem("r", "no-note"))) }
+        assertFailsWith<SyncException> { hub(*placed(problem("q"), "n"), *placed(problem("r"), "no-note")) }
         assertFailsWith<IllegalArgumentException> { hub(WbOpPayload.ClearPage(firstPageId("n"), 1)) }
         assertFailsWith<IllegalArgumentException> { hub(WbOpPayload.DeleteNote("n", 1)) }
         assertFailsWith<SyncException> { service.projector.appendAttachSourceOp(vault.vaultId, "no-notebook", "a".repeat(64), "x.pdf", 1) }
         assertNull(vault.read { it.item("q") })
-        assertEquals(1, service.store.pullSourceOps(vault.vaultId, 0, 10).ops.size)
+        assertEquals(2, service.store.pullSourceOps(vault.vaultId, 0, 10).ops.size)
     }
 
     @Test
     fun `an older copy from the tablet doesn't undo a newer change of the hub`() {
         vault.push(WbOpPayload.UpsertNotebook("nb", "Analysis", updatedAt = 1), WbOpPayload.UpsertNote("n", "nb", "Chapter 1", updatedAt = 1))
-        hub(WbOpPayload.UpsertItem(problem("p", "n", "First", at = 5)))
-        hub(WbOpPayload.UpsertItem(problem("p", "n", "Second", at = 6)))
-        vault.push(WbOpPayload.UpsertItem(problem("p", "n", "First", at = 5)))
+        hub(*placed(problem("p", "First", at = 5), "n"))
+        hub(*placed(problem("p", "Second", at = 6), "n"))
+        vault.push(*placed(problem("p", "First", at = 5), "n"))
         assertEquals("Second", vault.read { it.item("p") }!!.body)
     }
 
@@ -309,16 +312,18 @@ class MirrorTest {
         service.projector.appendCreateNotebookSourceOp(vault.vaultId, "nb-ai", "Topology", "#34D399")
         service.projector.appendAttachSourceOp(vault.vaultId, "nb-ai", pdfSha, "munkres.pdf", 500)
         val quiz = WbOpPayload.UpsertNote("note-q1", "nb-ai", "Quiz 1", NoteType.QUIZ, updatedAt = 10)
-        val p1v1 = problem("p1", "note-q1", "Original", at = 20)
+        val p1v1 = problem("p1", "Original", at = 20)
         val p1v2 = p1v1.copy(body = "Edited", updatedAt = 30)
-        val exp = Item("e1", "note-q1", ItemType.EXPLANATION, "Note E1", "Recall open sets.", createdAt = 40, updatedAt = 40)
-        val mark = Mark("m1", "p1", Verdict.CORRECT, "Nice proof.", 50)
+        val exp = Item("e1", ItemType.EXPLANATION, "Note E1", "Recall open sets.", createdAt = 40, updatedAt = 40)
+        val mark = Mark("m1", "p1", Verdict.CORRECT, "Nice proof.", createdAt = 50)
+        val places = arrayOf(WbOpPayload.PutNoteItem("note-q1", "p1", "i", 20), WbOpPayload.PutNoteItem("note-q1", "e1", "j", 40))
         service.projector.change(vault.vaultId, "nb-ai") {
             listOf(
                 quiz,
-                WbOpPayload.UpsertItem(p1v1),
-                WbOpPayload.UpsertItem(p1v2),
-                WbOpPayload.UpsertItem(exp),
+                WbOpPayload.PutItem(p1v1),
+                WbOpPayload.PutItem(p1v2),
+                WbOpPayload.PutItem(exp),
+                *places,
                 WbOpPayload.DeleteItem("e1", 60),
                 WbOpPayload.AddMark(mark),
                 WbOpPayload.UnlockSolution("p1", 70),
@@ -335,19 +340,20 @@ class MirrorTest {
         val pulled = service.store.pullSourceOps(vault.vaultId, 0, 100).ops.map {
             InternetSyncJson.decodeFromString(SourceOpEnvelope.serializer(), it.payloadJson)
         }
-        assertEquals(9, pulled.size)
+        assertEquals(11, pulled.size)
 
         // Simulate AndroidWhiteboardStore.applyHub echoing every historical source op back as writer tail ops.
-        // Push the UpsertItem(exp) before DeleteItem(exp) in a separate batch to prove a hub-deleted item is never resurrected.
+        // Push the PutItem(exp) before DeleteItem(exp) in a separate batch to prove a hub-deleted item is never resurrected.
         vault.push(
             WbOpPayload.UpsertNotebook("nb-ai", "Topology", "#34D399", origin = "mcp", updatedAt = 10),
             WbOpPayload.UpsertNote(WbOpApplier.hubNoteId("nb-ai"), "nb-ai", "Notes", updatedAt = 10),
             WbOpPayload.UpsertSource("nb-ai", com.whiteboard2.model.Source(pdfSha, "munkres.pdf", "pdf", 500, origin = "mcp")),
             WbOpPayload.SetActiveSource("nb-ai", pdfSha, 10),
             quiz,
-            WbOpPayload.UpsertItem(p1v1),
-            WbOpPayload.UpsertItem(p1v2),
-            WbOpPayload.UpsertItem(exp),
+            WbOpPayload.PutItem(p1v1),
+            WbOpPayload.PutItem(p1v2),
+            WbOpPayload.PutItem(exp),
+            *places,
         )
         // Even before DeleteItem is echoed, e1 must remain deleted in the mirror.
         assertNull(vault.read { it.item("e1") })
@@ -438,7 +444,7 @@ class MirrorTest {
             WbOpPayload.UpsertPage("n-live-b", 2, noteId = "n"),
             WbOpPayload.AddStrokes("n-live-b", listOf(lineStroke("n-b-ink"))),
             WbOpPayload.DeletePage(noteFirst, 110),
-            WbOpPayload.UpsertItem(problem("p", "n", at = 120)),
+            *placed(problem("p", at = 120), "n"),
             WbOpPayload.AddStrokes(probFirst, listOf(lineStroke("p-del-ink"))),
             WbOpPayload.UpsertPage("p-live-a", 1, problemId = "p"),
             WbOpPayload.AddStrokes("p-live-a", listOf(lineStroke("p-a-ink"))),

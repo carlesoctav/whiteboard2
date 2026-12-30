@@ -3,7 +3,7 @@ package com.whiteboard2.desktop.sync
 import com.sun.net.httpserver.HttpServer
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.hubChange
-import com.whiteboard2.desktop.data.problemOp
+import com.whiteboard2.desktop.data.problemChanges
 import com.whiteboard2.desktop.data.stroke
 import com.whiteboard2.desktop.data.writeVersion1
 import com.whiteboard2.sync.wire.DeviceRole
@@ -78,10 +78,7 @@ class InternetSyncPullTest {
         Files.createDirectories(root.resolve("devices"))
         writeVersion1(DesktopWhiteboardStore.deviceFile(root, "vault"))
         // The tablet made "later" after the server's last look, and renamed the quiz that the server made.
-        hubOps = listOf(
-            hubChange(1, WbOpPayload.UpsertNote("quiz", "nb", "Quiz", updatedAt = 1)),
-            hubChange(2, problemOp("p1", "quiz")),
-        )
+        hubOps = listOf(hubChange(1, WbOpPayload.UpsertNote("quiz", "nb", "Quiz", updatedAt = 1))) + problemChanges(2, "p1", "quiz")
         tail = listOf(
             op(1, """{"op":"upsert_page","section_id":"s1","page_index":1,"page_id":"page-2"}"""),
             op(2, WbOpPayload.UpsertNote("quiz", "nb", "My quiz", updatedAt = 2)),
@@ -94,18 +91,18 @@ class InternetSyncPullTest {
             assertEquals(setOf("Limits", "My quiz", "Later"), mirror.manifest().notebooks.single().notes.map { it.name }.toSet())
         }
 
-        hubOps = hubOps + hubChange(3, problemOp("p2", "newest")) + hubChange(4, problemOp("lost", "deleted")) + hubChange(5, problemOp("p3", "quiz"))
+        hubOps = hubOps + problemChanges(4, "p2", "newest") + problemChanges(6, "lost", "deleted") + problemChanges(8, "p3", "quiz")
         tail = tail + op(5, WbOpPayload.UpsertNote("newest", "nb", "Newest", updatedAt = 4))
         pull(root) { store ->
             val items = store.device!!.manifest().notebooks.single().notes.associate { n -> n.name to n.items.map { it.id } }
             assertEquals(mapOf("Limits" to emptyList(), "My quiz" to listOf("p1", "p3"), "Later" to emptyList(), "Newest" to listOf("p2")), items)
         }
-        assertEquals(5L to 5L, InternetSyncClient.loadConfig(root)!!.let { it.lastSeq to it.lastSourceSeq })
+        assertEquals(5L to 9L, InternetSyncClient.loadConfig(root)!!.let { it.lastSeq to it.lastSourceSeq })
     }
 
     @Test
     fun `a new writer's snapshot replaces the mirror and the server's changes go on top`(@TempDir root: Path, @TempDir other: Path) {
-        hubOps = listOf(hubChange(1, problemOp("p1", "s1")))
+        hubOps = problemChanges(1, "p1", "s1")
         val file = other.resolve("snapshot.db").also(::writeVersion1)
         snapshot = Files.readAllBytes(file)
         pull(root) { assertEquals(listOf("p1"), it.device!!.manifest().notebooks.single().notes.single().items.map { item -> item.id }) }

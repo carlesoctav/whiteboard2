@@ -39,7 +39,15 @@ class AndroidWhiteboardStoreTest {
         store.createNotebook("Analysis", id = "nb", initialNoteId = "note")
     }
 
-    private fun problem(id: String) = Item(id, "note", ItemType.PROBLEM, "Title $id", "Show it.", solution = "Clear.")
+    private fun problem(id: String) =
+        Item(id, ItemType.PROBLEM, "Title $id", "Show it.", "<p>Show it.</p>", solution = "Clear.", solutionHtml = "<p>Clear.</p>")
+
+    private fun place(id: String, note: String = "note") = change(WbOpPayload.PutNoteItem(note, id, "i", updatedAt = 1))
+
+    private fun addProblem(id: String) {
+        store.applyHub(change(WbOpPayload.PutItem(problem(id))))
+        store.applyHub(place(id))
+    }
 
     private fun change(op: WbOpPayload, seq: Long = 1) = SourceOpEnvelope(seq, "hub$seq", SourceOpType.CHANGE, "nb", createdAt = 1, change = op)
 
@@ -88,7 +96,7 @@ class AndroidWhiteboardStoreTest {
     @Test
     fun aDeletedPageComesBackInItsPlaceAndTheLastOneStays() {
         for (docId in listOf("note", "p")) {
-            store.applyHub(change(WbOpPayload.UpsertItem(problem("p"))))
+            addProblem("p")
             val first = firstPageId(docId)
             assertFalse(store.deletePage(first))
             store.addPage(docId, "$docId-2", WbPaperTemplate.RULED, select = true)
@@ -128,10 +136,27 @@ class AndroidWhiteboardStoreTest {
 
     @Test
     fun writingOnAProblemMarksItAndNotItsNote() {
-        store.applyHub(change(WbOpPayload.UpsertItem(problem("p"))))
+        addProblem("p")
         store.addStrokes(firstPageId("p"), listOf(line("a")))
         assertTrue(store.loadManifest().notebooks.first { it.id == "nb" }.problems.single().workedAt > 0)
         assertEquals(0, pages("note").single().strokes.size)
+        assertEquals(1, pages("p").single().strokes.size)
+    }
+
+    @Test
+    fun aProblemInTwoNotesHasOneSetOfPages() {
+        addProblem("p")
+        store.createNote("nb", "Quiz", NoteType.QUIZ, "quiz")
+        store.applyHub(place("p", "quiz"))
+        store.addStrokes(firstPageId("p"), listOf(line("a")))
+        store.setPageHeight("note", 2000f)
+        assertEquals(2000f, store.document("p")!!.canvasHeight, 0f)
+        store.setPageHeight("p", 1500f)
+        assertEquals(1500f to 2000f, store.document("p")!!.canvasHeight to store.document("note")!!.canvasHeight)
+
+        store.deleteNote("note")
+        assertEquals(listOf("p"), store.items("quiz").map { it.id })
+        assertEquals(1500f, store.document("p")!!.canvasHeight, 0f)
         assertEquals(1, pages("p").single().strokes.size)
     }
 
@@ -143,8 +168,9 @@ class AndroidWhiteboardStoreTest {
             SourceOpEnvelope(1, "o1", SourceOpType.CREATE_NOTEBOOK, "hub", name = "Topology", createdAt = 5),
             SourceOpEnvelope(2, "o2", SourceOpType.ATTACH_SOURCE, "hub", sha256 = "cd".repeat(32), filename = "b.pdf", pageCount = 3, createdAt = 6),
             change(WbOpPayload.UpsertNote("note", "nb", "Better name", activePage = 0, updatedAt = 7), 3),
-            change(WbOpPayload.UpsertItem(problem("p")), 4),
-            change(WbOpPayload.AddMark(Mark("m", "p", Verdict.CORRECT, "Good.", 8)), 5),
+            change(WbOpPayload.PutItem(problem("p")), 4),
+            place("p"),
+            change(WbOpPayload.AddMark(Mark("m", "p", Verdict.CORRECT, "Good.", createdAt = 8)), 5),
             change(WbOpPayload.UnlockSolution("p", 9), 6),
         )
         ops.forEach(store::applyHub)
@@ -169,7 +195,7 @@ class AndroidWhiteboardStoreTest {
         val before = store.loadManifest()
         store.clearOutbox()
         val bad = listOf(
-            change(WbOpPayload.UpsertItem(problem("p").copy(noteId = "gone"))),
+            place("p", "gone"),
             change(WbOpPayload.DeleteNote("note", 1)),
             SourceOpEnvelope(1, "o", SourceOpType.CHANGE, "nb", createdAt = 1),
         )
@@ -180,8 +206,8 @@ class AndroidWhiteboardStoreTest {
 
     @Test
     fun theBaselineHasEverythingButTheOutbox() {
-        store.applyHub(change(WbOpPayload.UpsertItem(problem("p"))))
-        store.applyHub(change(WbOpPayload.AddMark(Mark("m", "p", Verdict.WRONG, "Line 2.", 8))))
+        addProblem("p")
+        store.applyHub(change(WbOpPayload.AddMark(Mark("m", "p", Verdict.WRONG, "Line 2.", createdAt = 8))))
         store.applyHub(change(WbOpPayload.UnlockSolution("p", 9)))
         for (docId in listOf("note", "p")) {
             store.addPage(docId, "$docId-2", WbPaperTemplate.RULED, select = true)
@@ -248,10 +274,10 @@ class AndroidWhiteboardStoreTest {
         val before = store.loadManifest()
 
         val badOps = listOf(
-            // UpsertItem for a concurrently deleted note
-            change(WbOpPayload.UpsertItem(problem("p-orphan").copy(noteId = "temp-note")), 1),
+            // A place in a concurrently deleted note
+            place("p-orphan", "temp-note"),
             // AddMark for a non-existent/deleted problem
-            change(WbOpPayload.AddMark(Mark("m-orphan", "no-such-problem", Verdict.CORRECT, "ok", 2)), 2),
+            change(WbOpPayload.AddMark(Mark("m-orphan", "no-such-problem", Verdict.CORRECT, "ok", createdAt = 2)), 2),
             // UpsertNote for a concurrently deleted notebook
             change(WbOpPayload.UpsertNote("n-orphan", "gone-nb", "Orphan", updatedAt = 3), 3),
             // ATTACH_SOURCE for a concurrently deleted notebook
@@ -264,8 +290,8 @@ class AndroidWhiteboardStoreTest {
         assertEquals(0, store.countOutbox())
 
         // Subsequent valid hub op still applies cleanly.
-        store.applyHub(change(WbOpPayload.UpsertItem(problem("p-good")), 5))
+        addProblem("p-good")
         assertEquals(listOf("p-good"), store.items("note").map { it.id })
-        assertEquals(1, store.peekOutbox().count { it.opType == "upsert_item" })
+        assertEquals(1, store.peekOutbox().count { it.opType == "put_item" })
     }
 }

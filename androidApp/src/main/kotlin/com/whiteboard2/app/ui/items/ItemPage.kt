@@ -6,140 +6,144 @@ import com.whiteboard2.model.Mark
 import com.whiteboard2.model.ProblemStatus
 import com.whiteboard2.model.Verdict
 import com.whiteboard2.typst.TypstPage
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.Transient
-import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
-import kotlin.math.min
-import kotlin.math.roundToInt
 
-/** What assets/typst holds, see its README. Compiled HTML from another version isn't reused. */
-internal const val COMPILER_VERSION = "typst-wasm 1.0.0 (typst 0.15.0), html"
+/** A made up address, whose every request is answered by [ItemsWebView]. */
+internal const val ITEMS_HOST = "2sigma-items.invalid"
 
-/** Typst's 12pt then look like 18sp. */
-private const val DP_PER_PT = 1.5f
-private const val WIDEST_COLUMN_DP = 840f
+/** The link around a statement. The page can't open it, but the app sees the tap. */
+internal const val OPEN_QUERY = "open"
 
-private const val PAGE_MARGIN_PT = 18
+private const val FILES = "https://$ITEMS_HOST"
+private const val NOT_READY = "This isn't ready yet. Open the app once with internet to get it."
+private const val STUCK = "This explanation is broken: its script never ends, so it was stopped. Ask the AI to fix it."
 
-/** The column that the texts are in: [widthDp] on the screen, and [widthPt] for Typst. */
-internal data class Column(val widthDp: Float, val widthPt: Int) {
-    val scale: Float get() = widthDp / widthPt
-}
-
-internal fun columnFor(screenWidthDp: Float, fontScale: Float): Column {
-    val width = min(screenWidthDp, WIDEST_COLUMN_DP).coerceAtLeast(1f)
-    val safeFontScale = fontScale.coerceAtLeast(0.1f)
-    return Column(width, (width / (DP_PER_PT * safeFontScale)).roundToInt().coerceAtLeast(1))
-}
-
-/** What page.js draws. The shown item comes first, then its neighbours, which it prepares. */
-@Serializable
-internal data class WebPage(
-    /** Goes into the links, so a tap on an outdated page is ignored. */
-    val render: Int,
-    val dark: Boolean,
-    /** CSS pixels per Typst point. */
-    val scale: Float,
-    /** In CSS pixels, as is [margin]. */
-    val column: Float,
-    val margin: Float,
-    /** To turn a compiler's line into one of the text. */
-    val linesBefore: Int,
-    /** By CSS variable name without the dashes. */
-    val colors: Map<String, String>,
-    val items: List<WebItem>,
+/** An item as [ItemsWebView] shows it. */
+internal data class ItemPage(
+    val itemId: String,
+    val html: String,
+    /** Only an explanation may run scripts. */
+    val runsScripts: Boolean,
+    /** What the AI wrote, to know an explanation whose script never ends. */
+    val body: String,
 )
 
-@Serializable
-internal data class WebItem(
-    val id: String,
-    val source: String,
-    val title: String,
-    val status: WebStatus?,
-    val opensPages: Boolean,
-    val interactive: Boolean = false,
-    val statement: WebText,
-    val marks: List<WebMark>,
-    val solution: WebText?,
-    /** Its script never ended, so it isn't run again. */
-    val stuck: Boolean = false,
-    /** What the AI wrote. Only the app uses it. */
-    @Transient val body: String = "",
-)
-
-/** A whole Typst document. [key] names its picture in the cache. */
-@Serializable
-internal data class WebText(val key: String, val typst: String)
-
-/** [tone] picks the icon and the color. */
-@Serializable
-internal data class WebStatus(val tone: String, val label: String)
-
-@Serializable
-internal data class WebMark(val id: String, val tone: String, val label: String, val date: String, val feedback: WebText?)
-
-/** The shown item, then the one after it and the one before it. */
-internal fun itemsToDraw(items: List<Item>, index: Int): List<Item> =
-    listOf(index, index + 1, index - 1).mapNotNull(items::getOrNull)
-
-internal fun webItem(
+/**
+ * Makes the page of [item] from the HTML that the server made of its texts. [colors] are the app's, for page.css.
+ * [isStuck] is for an explanation whose script never ended.
+ */
+internal fun itemPage(
     item: Item,
-    column: Column,
     dark: Boolean,
-    /** Bodies of explanations whose script never ended. */
-    stuckBodies: Set<String> = emptySet(),
+    colors: Map<String, String>,
+    isStuck: Boolean = false,
     zone: ZoneId = ZoneId.systemDefault(),
-): WebItem {
-    val isProblem = item.type == ItemType.PROBLEM
-    fun text(body: String) = webText(TypstPage.htmlDocument(body, dark))
-    return WebItem(
-        id = item.id,
-        source = listOf(item.type.label, item.reference).filter { it.isNotBlank() }.joinToString(" · "),
-        title = item.title,
-        status = if (isProblem) statusOf(item.marks.firstOrNull()) else null,
-        opensPages = isProblem,
-        interactive = !isProblem,
-        statement = text(item.body),
-        marks = if (!isProblem) emptyList() else item.marks.map { mark ->
-            WebMark(
-                id = mark.id,
-                tone = mark.verdict.dbValue,
-                label = mark.verdict.label,
-                date = MarkDate.format(Instant.ofEpochMilli(mark.createdAt).atZone(zone)),
-                feedback = mark.feedback.takeIf { it.isNotBlank() }?.let(::text),
-            )
-        },
-        // A locked solution must not reach the page at all.
-        solution = item.solution.takeIf { isProblem && item.solutionUnlockedAt > 0 && it.isNotBlank() }?.let(::text),
-        stuck = !isProblem && item.body in stuckBodies,
-        body = item.body,
-    )
+): ItemPage {
+    val start = pageStart(dark, colors)
+    val runsScripts = item.type == ItemType.EXPLANATION && item.bodyHtml.isNotEmpty() && !isStuck
+    val html = when {
+        runsScripts -> explanationHtml(item.bodyHtml, dark, start)
+        item.type == ItemType.EXPLANATION -> problemHtml(dark, start, emptyList(), "<p class=\"missing\">${if (isStuck) STUCK else NOT_READY}</p>")
+        else -> problemHtml(dark, start, shownTexts(item), problemBody(item, zone))
+    }
+    return ItemPage(item.id, html, runsScripts, item.body)
 }
+
+/** The colors under both the names that the AI knows, see [TypstPage.cssColors], and those of page.css. */
+private fun pageStart(dark: Boolean, colors: Map<String, String>): String {
+    val variables = (TypstPage.cssColors(dark) + colors).entries.joinToString(";") { "--${it.key}:${it.value}" }
+    return "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+        "<style>:root{color-scheme:${if (dark) "dark" else "light"};$variables}</style>"
+}
+
+/** The drawings change their colors inside this class, see TypstHtml on the server. */
+private fun htmlTag(dark: Boolean) = if (dark) "<html class=\"dark\"" else "<html"
+
+private fun explanationHtml(stored: String, dark: Boolean, start: String): String {
+    val head = "$start<link rel=\"stylesheet\" href=\"$FILES/explanation.css\"><script src=\"$FILES/explanation.js\"></script>"
+    val page = stored.replaceFirst("<html", htmlTag(dark))
+    val at = page.indexOf("<head>").let { if (it >= 0) it + "<head>".length else page.indexOf('>') + 1 }
+    return page.substring(0, at) + head + page.substring(at)
+}
+
+private fun problemHtml(dark: Boolean, start: String, texts: List<String>, body: String): String {
+    val typstStyles = texts.flatMap { STYLE.findAll(it.substringBefore("</head>")).map { style -> style.value } }.distinct().joinToString("")
+    return "<!DOCTYPE html>${htmlTag(dark)}><head><meta charset=\"utf-8\">$start" +
+        "$typstStyles<link rel=\"stylesheet\" href=\"$FILES/page.css\"></head><body>$body</body></html>"
+}
+
+private val STYLE = Regex("<style>[\\s\\S]*?</style>")
+
+private fun hasOpenSolution(item: Item) = item.solutionUnlockedAt > 0 && item.solution.isNotBlank()
+
+private fun shownTexts(item: Item): List<String> =
+    listOf(item.bodyHtml) + item.marks.map { it.feedbackHtml } + listOfNotNull(item.solutionHtml.takeIf { hasOpenSolution(item) })
+
+private fun problemBody(item: Item, zone: ZoneId): String = buildString {
+    val source = listOf(item.type.label, item.reference).filter { it.isNotBlank() }.joinToString(" · ")
+    append("<p class=\"source\">").append(source.escaped()).append("</p>")
+    if (item.title.isNotBlank()) append("<h1 class=\"title\">").append(item.title.escaped()).append("</h1>")
+    append(
+        when (item.marks.firstOrNull()?.verdict) {
+            null -> status("new", "Not marked yet")
+            Verdict.CORRECT -> status("correct", ProblemStatus.SOLVED.label)
+            Verdict.PARTIAL, Verdict.WRONG -> status("again", ProblemStatus.TRY_AGAIN.label)
+        },
+    )
+    append("<a class=\"statement\" draggable=\"false\" href=\"?$OPEN_QUERY\">").append(typst(item.bodyHtml))
+    append("<span class=\"hint\">Tap to open your pages</span></a>")
+
+    fun mark(mark: Mark) {
+        val date = MarkDate.format(Instant.ofEpochMilli(mark.createdAt).atZone(zone))
+        append(status(mark.verdict.dbValue, mark.verdict.label, date))
+        if (mark.feedback.isNotBlank()) append(typst(mark.feedbackHtml))
+    }
+    item.marks.firstOrNull()?.let {
+        append("<h2 class=\"part\">Feedback</h2>")
+        mark(it)
+    }
+    val earlier = item.marks.drop(1)
+    if (earlier.isNotEmpty()) {
+        append("<details><summary>").append(if (earlier.size == 1) "1 earlier mark" else "${earlier.size} earlier marks").append("</summary>")
+        earlier.forEach(::mark)
+        append("</details>")
+    }
+    // A locked solution must not reach the page at all.
+    if (hasOpenSolution(item)) append("<h2 class=\"part\">Solution</h2>").append(typst(item.solutionHtml))
+}
+
+/** The inside of a page that the server made. */
+private fun typst(html: String): String {
+    if (html.isEmpty()) return "<p class=\"missing\">$NOT_READY</p>"
+    val body = html.substring(html.indexOf('>', html.indexOf("<body")) + 1, html.lastIndexOf("</body>"))
+    // A link in a link would end the outer one, and it couldn't open anything here.
+    val withoutLinks = DRAWING_OR_LINK.replace(body) {
+        when {
+            it.value.startsWith("<svg") -> it.value
+            it.value.startsWith("</") -> "</span>"
+            else -> "<span class=\"link\">"
+        }
+    }
+    return "<div class=\"typst\">$withoutLinks</div>"
+}
+
+private val DRAWING_OR_LINK = Regex("<svg\\b[\\s\\S]*?</svg>|</a>|<a(?:\\s(?:[^>\"]|\"[^\"]*\")*)?>")
 
 private val MarkDate = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
 
-private fun statusOf(newest: Mark?) = when (newest?.verdict) {
-    null -> WebStatus("new", "Not marked yet")
-    Verdict.CORRECT -> WebStatus("correct", ProblemStatus.SOLVED.label)
-    Verdict.PARTIAL, Verdict.WRONG -> WebStatus("again", ProblemStatus.TRY_AGAIN.label)
-}
+private fun status(tone: String, label: String, date: String = ""): String =
+    "<p class=\"status $tone\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"${ICONS.getValue(tone)}\"/></svg>" +
+        "<span>$label</span>${if (date.isEmpty()) "" else "<span class=\"date\">${date.escaped()}</span>"}</p>"
 
-internal fun webText(document: String): WebText {
-    val digest = MessageDigest.getInstance("SHA-256").digest("$COMPILER_VERSION\n$document".toByteArray())
-    return WebText(key = digest.joinToString("") { "%02x".format(it) }, typst = document)
-}
-
-internal fun webPage(render: Int, items: List<WebItem>, column: Column, dark: Boolean, colors: Map<String, String>) = WebPage(
-    render = render,
-    dark = dark,
-    scale = column.scale,
-    column = column.widthDp,
-    margin = PAGE_MARGIN_PT * column.scale,
-    linesBefore = TypstPage.htmlLinesBefore,
-    colors = colors,
-    items = items,
+private val ICONS = mapOf(
+    "new" to "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16z",
+    "correct" to "M4.5 12.5l5 5l10-11",
+    "partial" to "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM8 12h8",
+    "wrong" to "M6 6l12 12M18 6l-12 12",
+    "again" to "M19 12a7 7 0 1 1-2.2-5.1M19 3.5v4.5h-4.5",
 )
+
+private fun String.escaped() = replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")

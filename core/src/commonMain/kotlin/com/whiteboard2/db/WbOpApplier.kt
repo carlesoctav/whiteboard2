@@ -4,6 +4,7 @@ import com.whiteboard2.model.DEFAULT_NOTE_NAME
 import com.whiteboard2.model.DEFAULT_PAPER_TEMPLATE
 import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
+import com.whiteboard2.model.Mark
 import com.whiteboard2.model.firstPageId
 import com.whiteboard2.sync.wire.SourceOpEnvelope
 import com.whiteboard2.sync.wire.SourceOpType
@@ -30,13 +31,26 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
             }
             is WbOpPayload.UpsertNote -> upsertNote(op)
             is WbOpPayload.DeleteNote -> deleteNote(op.id)
-            is WbOpPayload.UpsertItem -> upsertItem(op.item)
-            is WbOpPayload.DeleteItem ->
-                db.exec("UPDATE items SET deleted_at = ? WHERE source = ? AND id = ?", op.deletedAt.coerceAtLeast(1L), source, op.id)
-            is WbOpPayload.AddMark -> db.exec(
-                "INSERT OR REPLACE INTO marks(source, id, problem_id, verdict, feedback, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                source, op.mark.id, op.mark.problemId, op.mark.verdict.dbValue, op.mark.feedback, op.mark.createdAt,
+            is WbOpPayload.PutItem -> putItem(op.item)
+            is WbOpPayload.PutNoteItem -> putNoteItem(op)
+            is WbOpPayload.RemoveNoteItem -> db.exec(
+                "UPDATE note_items SET deleted_at = ?, updated_at = ? WHERE source = ? AND note_id = ? AND item_id = ? AND updated_at <= ?",
+                op.removedAt.coerceAtLeast(1L), op.removedAt, source, op.noteId, op.itemId, op.removedAt,
             )
+            is WbOpPayload.UpsertItemV2 -> with(op.item) {
+                putItem(
+                    Item(
+                        id = id, type = type, title = title, body = body, reference = reference, sourceSha256 = sourceSha256,
+                        sourcePage = sourcePage, createdAt = createdAt, updatedAt = updatedAt, solution = solution,
+                        solutionUnlockedAt = solutionUnlockedAt,
+                    ),
+                )
+                putNoteItem(WbOpPayload.PutNoteItem(noteId, id, Rank.ofPosition(position), updatedAt))
+            }
+            is WbOpPayload.DeleteItem -> ItemType.entries.forEach {
+                db.exec("UPDATE ${it.table} SET deleted_at = ? WHERE source = ? AND item_id = ?", op.deletedAt.coerceAtLeast(1L), source, op.id)
+            }
+            is WbOpPayload.AddMark -> addMark(op.mark)
             is WbOpPayload.UnlockSolution -> db.exec(
                 "UPDATE problems SET solution_unlocked_at = ? WHERE source = ? AND item_id = ? AND solution_unlocked_at = 0",
                 op.unlockedAt.coerceAtLeast(1L), source, op.problemId,
@@ -206,44 +220,88 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
     }
 
     private fun deleteNote(id: String) {
-        val pages = """
-            SELECT id FROM pages WHERE source = ? AND (
-                note_id = ? OR problem_id IN (SELECT id FROM items WHERE source = ? AND note_id = ?))
-        """
-        db.exec("DELETE FROM strokes WHERE source = ? AND page_id IN ($pages)", source, source, id, source, id)
-        db.exec("DELETE FROM page_images WHERE source = ? AND page_id IN ($pages)", source, source, id, source, id)
+        val pages = "SELECT id FROM pages WHERE source = ? AND note_id = ?"
+        db.exec("DELETE FROM strokes WHERE source = ? AND page_id IN ($pages)", source, source, id)
+        db.exec("DELETE FROM page_images WHERE source = ? AND page_id IN ($pages)", source, source, id)
         db.exec("DELETE FROM notes WHERE source = ? AND id = ?", source, id)
     }
 
-    private fun upsertItem(item: Item) {
+    /**
+     * The hub's change comes back later as one of the writer, which must not undo what the AI did since. A text
+     * without its page is from before the server made them, or from a device that hadn't got the page yet.
+     */
+    private fun putItem(item: Item) {
+        val table = item.type.table
+        val isOld = db.exists(
+            "SELECT 1 FROM $table WHERE source = ? AND item_id = ? AND (updated_at > ? OR (deleted_at > 0 AND deleted_at >= ?))",
+            source, item.id, item.updatedAt, item.updatedAt,
+        )
+        if (isOld) return
         val changed = db.exec(
             """
-            UPDATE items SET note_id = ?, title = ?, body = ?, reference = ?, source_sha256 = ?, source_page = ?,
-                position = ?, created_at = ?, updated_at = ?, deleted_at = 0
-            WHERE source = ? AND id = ? AND type = ?
+            UPDATE $table SET title = ?, reference = ?, source_sha256 = ?, source_page = ?, created_at = ?, updated_at = ?, deleted_at = 0,
+                body_html = CASE WHEN ? = '' AND body = ? THEN body_html ELSE ? END, body = ?
+            WHERE source = ? AND item_id = ?
             """,
-            item.noteId, item.title, item.body, item.reference, item.sourceSha256, item.sourcePage,
-            item.position, item.createdAt, item.updatedAt, source, item.id, item.type.dbValue,
+            item.title, item.reference, item.sourceSha256, item.sourcePage, item.createdAt, item.updatedAt,
+            item.bodyHtml, item.body, item.bodyHtml, item.body, source, item.id,
         )
         if (changed == 0) {
+            db.exec("INSERT INTO items(source, id, type) VALUES (?, ?, ?)", source, item.id, item.type.dbValue)
             db.exec(
                 """
-                INSERT INTO items(
-                    note_id, title, body, reference, source_sha256, source_page, position, created_at, updated_at, source, id, type
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO $table(
+                    source, item_id, title, reference, source_sha256, source_page, created_at, updated_at, body, body_html
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                item.noteId, item.title, item.body, item.reference, item.sourceSha256, item.sourcePage,
-                item.position, item.createdAt, item.updatedAt, source, item.id, item.type.dbValue,
+                source, item.id, item.title, item.reference, item.sourceSha256, item.sourcePage, item.createdAt, item.updatedAt,
+                item.body, item.bodyHtml,
             )
         }
         if (item.type != ItemType.PROBLEM) return
-        if (db.exec("UPDATE problems SET solution = ? WHERE source = ? AND item_id = ?", item.solution, source, item.id) == 0) {
-            db.exec(
-                "INSERT INTO problems(source, item_id, solution, solution_unlocked_at) VALUES (?, ?, ?, ?)",
-                source, item.id, item.solution, item.solutionUnlockedAt,
-            )
-            addFirstPage(noteId = null, problemId = item.id)
+        db.exec(
+            """
+            UPDATE problems SET solution_html = CASE WHEN ? = '' AND solution = ? THEN solution_html ELSE ? END, solution = ?
+            WHERE source = ? AND item_id = ?
+            """,
+            item.solutionHtml, item.solution, item.solutionHtml, item.solution, source, item.id,
+        )
+        if (changed > 0) return
+        db.exec("UPDATE problems SET solution_unlocked_at = ? WHERE source = ? AND item_id = ?", item.solutionUnlockedAt, source, item.id)
+        addFirstPage(noteId = null, problemId = item.id)
+    }
+
+    private fun putNoteItem(op: WbOpPayload.PutNoteItem) {
+        val key = arrayOf<Any?>(source, op.noteId, op.itemId)
+        val changedAt = db.query("SELECT updated_at FROM note_items WHERE source = ? AND note_id = ? AND item_id = ?", *key) { it.long(0) }
+            .firstOrNull()
+        if (changedAt != null && changedAt > op.updatedAt) return
+        val others = "FROM note_items WHERE source = ? AND note_id = ? AND item_id <> ? AND deleted_at = 0"
+        val isTaken = db.exists("SELECT 1 $others AND rank = ?", *key, op.rank)
+        val rank = if (!isTaken) op.rank else {
+            // Close to it even at the end, since version 2 moves the item that has this place in its next op.
+            val next = db.stringOf("SELECT rank $others AND rank > ? ORDER BY rank LIMIT 1", *key, op.rank)
+            if (next == null) op.rank + "i" else Rank.between(op.rank, next)
         }
+        if (changedAt == null) {
+            db.exec("INSERT INTO note_items(source, note_id, item_id, rank, updated_at) VALUES (?, ?, ?, ?, ?)", *key, rank, op.updatedAt)
+        } else {
+            db.exec(
+                "UPDATE note_items SET rank = ?, updated_at = ?, deleted_at = 0 WHERE source = ? AND note_id = ? AND item_id = ?",
+                rank, op.updatedAt, *key,
+            )
+        }
+    }
+
+    private fun addMark(mark: Mark) {
+        // The page of the same text stays, as in putItem.
+        val html = mark.feedbackHtml.ifEmpty {
+            db.stringOf("SELECT feedback_html FROM marks WHERE source = ? AND id = ? AND feedback = ?", source, mark.id, mark.feedback)
+        }
+        db.exec(
+            "INSERT OR REPLACE INTO marks(source, id, problem_id, verdict, feedback, feedback_html, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            source, mark.id, mark.problemId, mark.verdict.dbValue, mark.feedback, html.orEmpty(), mark.createdAt,
+        )
     }
 
     private fun addFirstPage(noteId: String?, problemId: String?) {
@@ -325,12 +383,21 @@ class WbOpApplier(private val db: SqlDb, private val source: String = Whiteboard
                 db.exec("UPDATE problems SET active_page = ? WHERE source = ? AND item_id = ?", it, source, doc)
             }
         }
+        op.pageHeight?.let {
+            db.exec("UPDATE problems SET portrait_sheet_height = ? WHERE source = ? AND item_id = ?", it, source, doc)
+        }
         op.workedAt?.let {
             if (db.exec("UPDATE notes SET updated_at = ? WHERE source = ? AND id = ?", it, source, doc) == 0) {
                 db.exec("UPDATE problems SET worked_at = ? WHERE source = ? AND item_id = ?", it, source, doc)
             }
         }
     }
+
+    private val ItemType.table: String
+        get() = when (this) {
+            ItemType.PROBLEM -> "problems"
+            ItemType.EXPLANATION -> "explanations"
+        }
 
     private fun setMeta(key: String, value: String) {
         db.exec("INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)", key, value)

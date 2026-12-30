@@ -13,8 +13,8 @@ import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
 class CheckedTypst(
-    /** False when this server has no Typst program. */
-    val checked: Boolean,
+    /** The page that the tablet keeps and shows, see [TypstHtml]. */
+    val html: String,
     /** A PNG of the text in dark mode, see [TypstPage.previewDocument]. Null when there is none, such as for a very long text. */
     val preview: ByteArray? = null,
     val warnings: List<String> = emptyList(),
@@ -24,7 +24,7 @@ class CheckedTypst(
 class TypstException(message: String) : IllegalArgumentException(message)
 
 /**
- * Compiles the texts of the AI to HTML (`--format html --features html`) the way the tablet does, and draws a picture for the AI.
+ * Compiles the texts of the AI to HTML for the tablet, and draws a picture for the AI.
  * A text is a program that anybody may have written: it gets an empty folder, no network, and
  * little time and memory.
  */
@@ -52,20 +52,26 @@ class TypstChecker(
     fun logVersion() {
         val version = version()
         when {
-            version == null -> log.warn("'{}' can't be started, so the texts of the AI aren't checked. Install Typst {}.", binary, TypstPage.TYPST_VERSION)
-            version != TypstPage.TYPST_VERSION -> log.warn("Typst here is {}, but the tablet has {}: a text may look different there.", version, TypstPage.TYPST_VERSION)
+            version == null -> log.warn("'{}' can't be started, so the AI can't add problems or explanations. Install Typst {}.", binary, TypstPage.TYPST_VERSION)
+            version != TypstPage.TYPST_VERSION -> log.warn("Typst here is {}, but 2Sigma was tested with {}.", version, TypstPage.TYPST_VERSION)
         }
     }
 
-    /** [name] says which text it is, such as "solution". Throws [TypstException] when it doesn't compile. */
-    suspend fun check(name: String, text: String): CheckedTypst {
+    /**
+     * [name] says which text it is, such as "solution". Throws [TypstException] when it doesn't compile, and when
+     * this server has no Typst, since the tablet can't show a text without its page. [mayLoseParts] is for a text
+     * that is saved already: it is better shown without a part than not at all.
+     */
+    suspend fun check(name: String, text: String, withPreview: Boolean = true, mayLoseParts: Boolean = false): CheckedTypst {
         if (text.isBlank()) throw TypstException("The $name is empty.")
         if (text.length > MAX_LENGTH) throw TypstException("The $name is longer than $MAX_LENGTH characters. Split it.")
-        if (runInterruptible(Dispatchers.IO) { version() } == null) return CheckedTypst(checked = false)
+        if (runInterruptible(Dispatchers.IO) { version() } == null) {
+            throw TypstException("This server has no Typst, so it can't make the page of the $name. Ask the user to install Typst ${TypstPage.TYPST_VERSION} on the server.")
+        }
         withTimeoutOrNull(WAIT_LIMIT_MS) { running.acquire() }
             ?: throw TypstException("The server is busy checking other texts. Try again in a moment.")
         return try {
-            runInterruptible(Dispatchers.IO) { inTemporaryFolder { compile(it, name, text) } }
+            runInterruptible(Dispatchers.IO) { inTemporaryFolder { compile(it, name, text, withPreview, mayLoseParts) } }
         } finally {
             running.release()
         }
@@ -80,7 +86,7 @@ class TypstChecker(
         }
     }
 
-    private fun compile(dir: File, name: String, text: String): CheckedTypst {
+    private fun compile(dir: File, name: String, text: String, withPreview: Boolean, mayLoseParts: Boolean): CheckedTypst {
         val output = File(dir, "out.html")
         val errors = File(dir, "errors.txt")
         val exitCode = run(dir, TypstPage.htmlDocument(text), errors, output.name, "--format", "html")
@@ -97,7 +103,7 @@ class TypstChecker(
             throw TypstException("The compiled $name is larger than $maxHtmlBytes bytes. Make it simpler or smaller.")
         }
         val lost = messages.filter { message -> LOST.find(message.text)?.let { it.groupValues[1] !in ONLY_SPACING } == true }
-        if (lost.isNotEmpty()) {
+        if (lost.isNotEmpty() && !mayLoseParts) {
             throw TypstException(
                 buildString {
                     append("The ").append(name).append(" has parts that HTML can't show, so nothing was saved. ")
@@ -106,10 +112,22 @@ class TypstChecker(
                 },
             )
         }
+        val page = TypstHtml(output.readText(), inDarkMode(dir, text))
         val warnings = messages
             .filter { !it.isError && !it.text.startsWith(HTML_EXPERIMENTAL_WARNING, ignoreCase = true) }
-            .map { it.describe(text) }
-        return CheckedTypst(checked = true, preview = preview(dir, text), warnings = warnings)
+            .map { it.describe(text) } +
+            listOfNotNull(
+                DARK_MODE_WARNING.takeUnless { page.followsDarkMode },
+                COLORED_TEXT_WARNING.takeIf { hasColoredText(text) },
+            )
+        return CheckedTypst(page.html, preview = if (withPreview) preview(dir, text) else null, warnings = warnings)
+    }
+
+    /** Null when it only compiles in light mode. */
+    private fun inDarkMode(dir: File, text: String): String? {
+        val output = File(dir, "dark.html")
+        val exitCode = run(dir, TypstPage.htmlDocument(text, dark = true), File(dir, "dark-errors.txt"), output.name, "--format", "html")
+        return output.takeIf { exitCode == 0 && it.isFile && it.length() <= maxHtmlBytes }?.readText()
     }
 
     /** The text is fine already, so without a picture it is only harder to check. */
@@ -205,11 +223,39 @@ class TypstChecker(
         const val MAX_RUNNING = 2
         const val WAIT_LIMIT_MS = 30_000L
         const val MAX_LENGTH = 100_000
-        const val MAX_HTML_BYTES = 2L * 1024 * 1024
+
+        /** Android can't read a row of more than 2 MB, and a problem has two pages in one. */
+        const val MAX_HTML_BYTES = 600_000L
         const val MAX_MESSAGE_BYTES = 64 * 1024
         const val PREVIEW_PPI = 144
         const val MAX_PREVIEW_SIDE = 5_000
         const val HTML_EXPERIMENTAL_WARNING = "html export is under active development"
+
+        const val DARK_MODE_WARNING = "Outside #html.frame this uses 'dark' or a color like fg or accent, and those stay as in light mode. " +
+            "In CSS and scripts use var(--fg), var(--accent) and so on, which follow the student's mode."
+        const val COLORED_TEXT_WARNING = "Outside #html.frame Typst leaves out the color of text(fill: ...), so that text will look like the rest. " +
+            "Use #html.elem(\"span\", attrs: (style: \"color:var(--accent)\"))[...] there."
+        private val COLORED_TEXT = Regex("\\btext\\([^()]*\\bfill\\s*:")
+        private const val FRAME = "html.frame"
+
+        /** Whether text gets a color outside of a drawing. Only a guess, which is enough for a warning. */
+        fun hasColoredText(text: String): Boolean {
+            val outside = StringBuilder()
+            var rest = text
+            while (true) {
+                val start = rest.indexOf(FRAME)
+                if (start < 0) return COLORED_TEXT.containsMatchIn(outside.append(rest))
+                outside.append(rest, 0, start)
+                rest = rest.substring(start + FRAME.length)
+                var depth = 0
+                val end = rest.indexOfFirst { c ->
+                    if (c in "([{") depth += 1
+                    if (c in ")]}") depth -= 1
+                    depth <= 0
+                }
+                rest = if (end < 0) "" else rest.substring(end + 1)
+            }
+        }
 
         /** Nothing listens there, so a download fails at once. */
         const val NOWHERE = "http://127.0.0.1:9"

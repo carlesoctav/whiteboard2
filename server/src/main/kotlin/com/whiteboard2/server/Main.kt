@@ -9,6 +9,7 @@ import com.whiteboard2.server.sync.SyncCliBootstrap
 import com.whiteboard2.server.sync.SyncRouteOptions
 import com.whiteboard2.server.sync.SyncService
 import com.whiteboard2.server.sync.installSyncRoutes
+import com.whiteboard2.server.typst.PageMaker
 import com.whiteboard2.server.typst.TypstChecker
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -22,9 +23,15 @@ import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import org.slf4j.LoggerFactory
 
 @Serializable
 data class HealthzResponse(
@@ -108,7 +115,20 @@ fun main(args: Array<String>) {
     val typst = TypstChecker(config.typstBinary).apply { logVersion() }
     val mcpServer = Wb2McpServer(syncService.projector, renderer, sourceInspector, oauth, typst = typst)
 
+    val pageMaker = PageMaker(syncService.projector, typst)
+    val background = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun makePages(vaultId: String) = background.launch {
+        try {
+            pageMaker.makeMissing(vaultId)
+        } catch (e: Exception) {
+            LoggerFactory.getLogger(PageMaker::class.java).warn("Couldn't make the missing pages", e)
+        }
+    }
+    syncService.onBaseline = { makePages(it) }
+    makePages(config.defaultVaultId)
+
     Runtime.getRuntime().addShutdownHook(Thread {
+        background.cancel()
         mcpServer.close()
         oauth.close()
         syncService.close()

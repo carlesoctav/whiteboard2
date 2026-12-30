@@ -19,13 +19,13 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonClassDiscriminator
 
 /**
- * Whiteboard Sync Protocol v5.
+ * Whiteboard Sync Protocol v6.
  *
  * Text WebSocket frames carry JSON-encoded [SyncMessage] envelopes discriminated by `"type"`.
  * Binary WebSocket frames carry raw `whiteboard.db` SQLite bytes for Android -> Desktop full
  * presync on connect.
  */
-const val WHITEBOARD_PROTOCOL_VERSION = 5
+const val WHITEBOARD_PROTOCOL_VERSION = 6
 const val DEFAULT_SYNC_PORT = 9876
 const val DEFAULT_SOURCE_HTTP_PORT = 9877
 const val DEFAULT_DISCOVERY_PORT = 9878

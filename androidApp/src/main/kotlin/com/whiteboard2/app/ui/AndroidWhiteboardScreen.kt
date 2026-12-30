@@ -879,7 +879,7 @@ fun AndroidWhiteboardScreen(
                 onShowItem = { layers = layers.showItem(it) },
                 onOpenProblem = { item ->
                     layers = layers.toCanvas()
-                    viewModel.openProblem(uiState.activeNotebookId, item.noteId, item.id)
+                    viewModel.openProblem(uiState.activeNotebookId, uiState.activeNoteId, item.id)
                 },
                 onOpenSource = { item ->
                     val notebook = uiState.activeNotebook

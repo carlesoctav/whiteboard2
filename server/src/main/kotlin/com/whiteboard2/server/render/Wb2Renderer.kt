@@ -125,6 +125,8 @@ class JdbcWhiteboardReadStore(
         read(vaultId) { it.document(docId) } ?: throw IllegalArgumentException("No note or problem has the id $docId")
 
     override fun readItems(vaultId: String, noteId: String): List<Item> = read(vaultId) { it.itemsOf(noteId) }
+
+    override fun readItemsWithoutNote(vaultId: String): List<Item> = read(vaultId) { it.itemsWithoutNote() }
 }
 
 /** The note whose pages are drawn, or the [problem] of that note. */
@@ -152,6 +154,8 @@ class Wb2Renderer(
     fun readDocument(vaultId: String, docId: String): WbDocument = readStore.readDocument(vaultId, docId)
 
     fun readItems(vaultId: String, noteId: String): List<Item> = readStore.readItems(vaultId, noteId)
+
+    fun readItemsWithoutNote(vaultId: String): List<Item> = readStore.readItemsWithoutNote(vaultId)
 
     private class Selection(val tenantId: String, val writerEpoch: Long, val doc: WbDocument, val pageNumbers: List<Int>)
 

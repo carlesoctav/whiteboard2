@@ -581,7 +581,7 @@ class InternetSyncClient(
         val hubOps = ArrayList<SourceOpEnvelope>()
         var sourceSeq = cfg.lastSourceSeq
         while (true) {
-            val url = "${cfg.serverOrigin}${SyncPaths.SOURCES_PULL}?after=$sourceSeq"
+            val url = "${cfg.serverOrigin}${SyncPaths.sourcesPullAfter(sourceSeq)}"
             val raw = sendJson("GET", url, body = null, authToken = cfg.deviceToken, timeoutSeconds = timeoutSeconds)
             val resp = InternetSyncJson.decodeFromString(SourcePullResponse.serializer(), raw)
             hubOps += resp.ops

@@ -413,11 +413,13 @@ class AndroidWhiteboardStore(private val db: LocalDatabase) {
         send(WbOpPayload.SetActiveState(docId = docId, activePage = pageIndex))
     }
 
-    /** A problem has the page height of its note. */
+    /** Of a note or a problem. A problem can be in several notes, so it has a height of its own. */
     fun setPageHeight(docId: String, height: Float) = change {
         val note = noteRow(docId)
-            ?: db.query("SELECT note_id FROM items WHERE source = ? AND id = ?", LOCAL, docId) { it.string(0) }.firstOrNull()?.let(::noteRow)
-        if (note != null && note.portraitSheetHeight != height) send(note.copy(portraitSheetHeight = height))
+        when {
+            note == null -> send(WbOpPayload.SetActiveState(docId = docId, pageHeight = height))
+            note.portraitSheetHeight != height -> send(note.copy(portraitSheetHeight = height))
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -614,7 +616,10 @@ fun WbOpPayload.opTypeName(): String = when (this) {
     is WbOpPayload.DeleteNotebook -> "delete_notebook"
     is WbOpPayload.UpsertNote -> "upsert_note"
     is WbOpPayload.DeleteNote -> "delete_note"
-    is WbOpPayload.UpsertItem -> "upsert_item"
+    is WbOpPayload.PutItem -> "put_item"
+    is WbOpPayload.PutNoteItem -> "put_note_item"
+    is WbOpPayload.RemoveNoteItem -> "remove_note_item"
+    is WbOpPayload.UpsertItemV2 -> "upsert_item"
     is WbOpPayload.DeleteItem -> "delete_item"
     is WbOpPayload.AddMark -> "add_mark"
     is WbOpPayload.UnlockSolution -> "unlock_solution"

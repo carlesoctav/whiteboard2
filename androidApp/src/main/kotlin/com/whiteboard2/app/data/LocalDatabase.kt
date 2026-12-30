@@ -12,6 +12,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 
 const val V1_BACKUP_NAME = "whiteboard-v1-backup.db"
+const val V2_BACKUP_NAME = "whiteboard-v2-backup.db"
 
 private const val CREATE_SYNC_OUTBOX_DDL = """
     CREATE TABLE IF NOT EXISTS sync_outbox (
@@ -49,8 +50,18 @@ internal fun prepareTables(db: SqlDb): MigrationReport? {
     return report
 }
 
+/** The name for a copy of a database that an older app made, or null when this one needs no conversion. */
+internal fun backupNameFor(db: SqlDb): String? {
+    fun has(table: String, column: String) = db.query("PRAGMA table_info($table)") { it.string(1) }.contains(column)
+    return when {
+        has("sections", "id") -> V1_BACKUP_NAME
+        has("items", "note_id") -> V2_BACKUP_NAME
+        else -> null
+    }
+}
+
 /**
- * Copies a version 1 database before it is converted. [database] must be closed and checkpointed.
+ * Copies an older database before it is converted. [database] must be closed and checkpointed.
  * An older copy is replaced only after the new one is complete.
  */
 internal fun backUpBeforeConversion(database: File, backup: File, freeBytes: Long) {

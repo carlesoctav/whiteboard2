@@ -3,7 +3,7 @@ package com.whiteboard2.app.ui.items
 import android.view.ViewGroup
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -153,13 +153,11 @@ private fun ItemsPage(
     val colors = pageColors()
     val background = MaterialTheme.colorScheme.surface.toArgb()
 
-    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+    Box(Modifier.fillMaxSize().clipToBounds()) {
         val fontScale = LocalDensity.current.fontScale
-        val column = if (maxWidth > 0.dp) columnFor(maxWidth.value, fontScale) else null
-        val stuckBodies = ItemsReader.stuckBodies
-        val webItems = remember(items, index, column, isDark, stuckBodies) {
-            column?.let { c -> itemsToDraw(items, index).map { webItem(it, c, isDark, stuckBodies) } }.orEmpty()
-        }
+        val item = items[index]
+        val isStuck = item.type == ItemType.EXPLANATION && item.body in ItemsReader.stuckBodies
+        val page = remember(item, isDark, colors, isStuck) { itemPage(item, isDark, colors, isStuck) }
         if (webView != null) {
             key(webView) {
                 AndroidView(
@@ -170,7 +168,7 @@ private fun ItemsPage(
                     update = {
                         it.setBackgroundColor(background)
                         it.listener = listener
-                        if (column != null && webItems.isNotEmpty()) it.show(webItems, column, isDark, colors, fontScale)
+                        it.show(page, fontScale)
                     },
                     // The web view outlives this screen, and must not hold on to it.
                     onRelease = {
@@ -286,21 +284,21 @@ private fun ItemPosition(
     }
 }
 
-/** The CSS variables of page.css, from the current theme. */
+/** The colors in page.css, from the current theme. */
 @Composable
 private fun pageColors(): Map<String, String> {
     val scheme = MaterialTheme.colorScheme
     val extended = LocalWhiteboardColors.current
     return remember(scheme, extended) {
         mapOf(
-            "surface" to scheme.surface,
-            "on-surface" to scheme.onSurface,
-            "on-surface-variant" to scheme.onSurfaceVariant,
-            "outline-variant" to scheme.outlineVariant,
-            "primary" to scheme.primary,
-            "success-text" to extended.successText,
-            "warning-text" to extended.warningText,
-            "danger-text" to extended.dangerText,
+            "page" to scheme.surface,
+            "text" to scheme.onSurface,
+            "quiet" to scheme.onSurfaceVariant,
+            "line" to scheme.outlineVariant,
+            "link" to scheme.primary,
+            "good" to extended.successText,
+            "almost" to extended.warningText,
+            "bad" to extended.dangerText,
         ).mapValues { it.value.toCss() }
     }
 }

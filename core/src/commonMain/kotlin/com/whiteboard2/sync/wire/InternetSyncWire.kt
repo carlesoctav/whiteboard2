@@ -3,6 +3,7 @@ package com.whiteboard2.sync.wire
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.model.Item
+import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.Mark
 import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Source
@@ -22,7 +23,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlin.io.encoding.Base64
 
-const val INTERNET_SYNC_PROTOCOL_VERSION = 2
+const val INTERNET_SYNC_PROTOCOL_VERSION = 3
 const val DEFAULT_BLOB_CHUNK_BYTES = 4 * 1024 * 1024
 const val MAX_BLOB_BYTES = 200L * 1024 * 1024
 
@@ -57,6 +58,7 @@ object SyncPaths {
     fun blobDownload(sha256: String) = "/sync/v1/blobs/$sha256"
 
     const val SOURCES_PULL = "/sync/v1/sources/pull"
+    fun sourcesPullAfter(seq: Long) = "$SOURCES_PULL?after=$seq&protocol=$INTERNET_SYNC_PROTOCOL_VERSION"
     const val SOURCES_NOTEBOOK = "/sync/v1/sources/notebook"
     const val SOURCES_ATTACH = "/sync/v1/sources/attach"
 
@@ -92,6 +94,7 @@ object SyncErrorCode {
     const val BAD_REQUEST = "BAD_REQUEST"
     const val HASH_MISMATCH = "HASH_MISMATCH"
     const val OVERLOADED = "OVERLOADED"
+    const val UPDATE_APP = "UPDATE_APP"
 }
 
 @Serializable
@@ -500,7 +503,7 @@ sealed interface WbOpPayload {
         val updatedAt: Long,
     ) : WbOpPayload
 
-    /** Deletes its items and their pages too. */
+    /** Its items stay, with the pages of its problems. Without another note nothing shows them. */
     @Serializable
     @SerialName("delete_note")
     data class DeleteNote(
@@ -509,12 +512,46 @@ sealed interface WbOpPayload {
         val deletedAt: Long,
     ) : WbOpPayload
 
-    /** The marks of [item] are ignored, they have [AddMark]. A new problem gets its first page with it. */
+    /**
+     * The marks of [item] are ignored, they have [AddMark]. A new problem gets its first page with it. No note
+     * has the item before a [PutNoteItem]. Does nothing when the item was changed or deleted later than this.
+     */
+    @Serializable
+    @SerialName("put_item")
+    data class PutItem(val item: Item) : WbOpPayload
+
+    /** Puts an item into a note, or moves it there. Does nothing when a later op did either or took it out. */
+    @Serializable
+    @SerialName("put_note_item")
+    data class PutNoteItem(
+        @SerialName("note_id")
+        val noteId: String,
+        @SerialName("item_id")
+        val itemId: String,
+        /** See [com.whiteboard2.db.Rank]. When another item has it, this one goes right after that. */
+        val rank: String,
+        @SerialName("updated_at")
+        val updatedAt: Long,
+    ) : WbOpPayload
+
+    /** Takes an item out of a note. The item itself stays. */
+    @Serializable
+    @SerialName("remove_note_item")
+    data class RemoveNoteItem(
+        @SerialName("note_id")
+        val noteId: String,
+        @SerialName("item_id")
+        val itemId: String,
+        @SerialName("removed_at")
+        val removedAt: Long,
+    ) : WbOpPayload
+
+    /** What version 2 sent for [PutItem] and [PutNoteItem], when an item was in one note, at a number. */
     @Serializable
     @SerialName("upsert_item")
-    data class UpsertItem(val item: Item) : WbOpPayload
+    data class UpsertItemV2(val item: ItemV2) : WbOpPayload
 
-    /** Hides the item. The pages of a problem stay in the database. */
+    /** Hides the item in every note. The pages of a problem stay in the database. */
     @Serializable
     @SerialName("delete_item")
     data class DeleteItem(
@@ -684,7 +721,7 @@ sealed interface WbOpPayload {
         val recentPages: List<Int>,
     ) : WbOpPayload
 
-    /** Every field is one change of its own. [activePage] and [workedAt] are about [docId]. */
+    /** Every field is one change of its own. [activePage], [workedAt] and [pageHeight] are about [docId]. */
     @Serializable
     @SerialName("set_active_state")
     data class SetActiveState(
@@ -701,10 +738,37 @@ sealed interface WbOpPayload {
         /** When its pages last changed. */
         @SerialName("worked_at")
         val workedAt: Long? = null,
+        /** Only for a problem. A note has it in [UpsertNote]. */
+        @SerialName("page_height")
+        val pageHeight: Float? = null,
     ) : WbOpPayload
 }
 
-/** Reads an op of this version or of version 1, which a device may have stored before it was updated. */
+/** See [WbOpPayload.UpsertItemV2]. */
+@Serializable
+data class ItemV2(
+    val id: String,
+    @SerialName("note_id")
+    val noteId: String,
+    val type: ItemType,
+    val title: String,
+    val body: String,
+    val reference: String = "",
+    @SerialName("source_sha256")
+    val sourceSha256: String = "",
+    @SerialName("source_page")
+    val sourcePage: Int = 0,
+    val position: Int = 0,
+    @SerialName("created_at")
+    val createdAt: Long = 0L,
+    @SerialName("updated_at")
+    val updatedAt: Long = 0L,
+    val solution: String = "",
+    @SerialName("solution_unlocked_at")
+    val solutionUnlockedAt: Long = 0L,
+)
+
+/** Reads an op of this version or an older one, which a device may have stored before it was updated. */
 fun decodeWbOp(payloadJson: String): WbOpPayload {
     val json = InternetSyncJson.parseToJsonElement(payloadJson).jsonObject
     return InternetSyncJson.decodeFromJsonElement(WbOpPayload.serializer(), upgradeOpV1(json))
@@ -764,7 +828,10 @@ enum class SourceOpType {
 /** The changes the hub may send to the writer. The writer applies one and then sends it as its own. */
 fun mayHubSend(change: WbOpPayload): Boolean = when (change) {
     is WbOpPayload.UpsertNote,
-    is WbOpPayload.UpsertItem,
+    is WbOpPayload.PutItem,
+    is WbOpPayload.PutNoteItem,
+    is WbOpPayload.RemoveNoteItem,
+    is WbOpPayload.UpsertItemV2,
     is WbOpPayload.DeleteItem,
     is WbOpPayload.AddMark,
     is WbOpPayload.UnlockSolution,

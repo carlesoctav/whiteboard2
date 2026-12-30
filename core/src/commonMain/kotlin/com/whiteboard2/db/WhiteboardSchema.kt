@@ -23,7 +23,7 @@ data class ColumnMigration(
 
 object WhiteboardSchema {
     const val DB_NAME = "whiteboard.db"
-    const val DB_VERSION = 2
+    const val DB_VERSION = 3
     const val SOURCE_LOCAL = "local"
     const val SOURCE_ANDROID = "android"
 
@@ -106,43 +106,87 @@ object WhiteboardSchema {
         )
     """
 
-    /** What the AI attached to a note. A problem has more in `problems`. */
+    /** A problem or an explanation, which has the rest in `problems` or `explanations`. */
     const val CREATE_ITEMS = """
         CREATE TABLE IF NOT EXISTS items (
             source TEXT NOT NULL DEFAULT 'local',
             id TEXT NOT NULL,
-            note_id TEXT NOT NULL,
             type TEXT NOT NULL REFERENCES item_types(name),
-            title TEXT NOT NULL,
-            body TEXT NOT NULL,
-            reference TEXT NOT NULL DEFAULT '',
-            source_sha256 TEXT NOT NULL DEFAULT '',
-            source_page INTEGER NOT NULL DEFAULT 0,
-            position INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            deleted_at INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (source, id),
-            FOREIGN KEY (source, note_id) REFERENCES notes(source, id) ON DELETE CASCADE
+            PRIMARY KEY (source, id)
         )
     """
 
-    const val CREATE_IDX_ITEMS = """
-        CREATE INDEX IF NOT EXISTS idx_items_note
-            ON items(source, note_id, type, position)
-    """
-
+    /**
+     * Its marks, pages and unlocked solution are the same in every note that has it. `portrait_sheet_height`
+     * is 0 until the tablet has shown it, and then its note's height counts.
+     */
     const val CREATE_PROBLEMS = """
         CREATE TABLE IF NOT EXISTS problems (
             source TEXT NOT NULL DEFAULT 'local',
             item_id TEXT NOT NULL,
-            solution TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            reference TEXT NOT NULL DEFAULT '',
+            source_sha256 TEXT NOT NULL DEFAULT '',
+            source_page INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER NOT NULL DEFAULT 0,
             solution_unlocked_at INTEGER NOT NULL DEFAULT 0,
             active_page INTEGER NOT NULL DEFAULT 0,
+            portrait_sheet_height REAL NOT NULL DEFAULT 0,
             worked_at INTEGER NOT NULL DEFAULT 0,
+            body TEXT NOT NULL,
+            body_html TEXT NOT NULL DEFAULT '',
+            solution TEXT NOT NULL DEFAULT '',
+            solution_html TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (source, item_id),
             FOREIGN KEY (source, item_id) REFERENCES items(source, id) ON DELETE CASCADE
         )
+    """
+
+    const val CREATE_EXPLANATIONS = """
+        CREATE TABLE IF NOT EXISTS explanations (
+            source TEXT NOT NULL DEFAULT 'local',
+            item_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            reference TEXT NOT NULL DEFAULT '',
+            source_sha256 TEXT NOT NULL DEFAULT '',
+            source_page INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER NOT NULL DEFAULT 0,
+            body TEXT NOT NULL,
+            body_html TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (source, item_id),
+            FOREIGN KEY (source, item_id) REFERENCES items(source, id) ON DELETE CASCADE
+        )
+    """
+
+    /**
+     * Which items a note has. They are sorted by `rank`, see [Rank]. An item that was taken out of the note
+     * keeps its row with `deleted_at`, so that an older op can't put it back.
+     */
+    const val CREATE_NOTE_ITEMS = """
+        CREATE TABLE IF NOT EXISTS note_items (
+            source TEXT NOT NULL DEFAULT 'local',
+            note_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            rank TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source, note_id, item_id),
+            FOREIGN KEY (source, note_id) REFERENCES notes(source, id) ON DELETE CASCADE,
+            FOREIGN KEY (source, item_id) REFERENCES items(source, id) ON DELETE CASCADE
+        )
+    """
+
+    const val CREATE_IDX_NOTE_ITEMS_RANK = """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_note_items_rank
+            ON note_items(source, note_id, rank) WHERE deleted_at = 0
+    """
+
+    const val CREATE_IDX_NOTE_ITEMS_ITEM = """
+        CREATE INDEX IF NOT EXISTS idx_note_items_item ON note_items(source, item_id)
     """
 
     const val CREATE_MARKS = """
@@ -152,6 +196,7 @@ object WhiteboardSchema {
             problem_id TEXT NOT NULL,
             verdict TEXT NOT NULL,
             feedback TEXT NOT NULL DEFAULT '',
+            feedback_html TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
             PRIMARY KEY (source, id),
             FOREIGN KEY (source, problem_id) REFERENCES problems(source, item_id) ON DELETE CASCADE
@@ -252,8 +297,11 @@ object WhiteboardSchema {
         CREATE_IDX_NOTES,
         CREATE_ITEM_TYPES,
         CREATE_ITEMS,
-        CREATE_IDX_ITEMS,
         CREATE_PROBLEMS,
+        CREATE_EXPLANATIONS,
+        CREATE_NOTE_ITEMS,
+        CREATE_IDX_NOTE_ITEMS_RANK,
+        CREATE_IDX_NOTE_ITEMS_ITEM,
         CREATE_MARKS,
         CREATE_IDX_MARKS,
         CREATE_PAGES,
@@ -285,13 +333,18 @@ object WhiteboardSchema {
      * start. Run it in a transaction: when it throws, the old database must stay as it was.
      */
     fun ensureUpToDate(db: SqlDb): MigrationReport? {
-        val old = SchemaV1.setAside(db)
+        val isV1 = SchemaV1.setAside(db)
+        val isV2 = !isV1 && SchemaV2.setAside(db)
         ALL_DDL.forEach { db.exec(it) }
         for (type in ItemType.entries) {
             db.exec("INSERT OR IGNORE INTO item_types(name) VALUES (?)", type.dbValue)
         }
         addColumns(db, ADDITIVE_COLUMNS)
-        return if (old) SchemaV1.moveIn(db) else null
+        return when {
+            isV1 -> SchemaV1.moveIn(db)
+            isV2 -> SchemaV2.moveIn(db)
+            else -> null
+        }
     }
 
     internal fun addColumns(db: SqlDb, migrations: List<ColumnMigration>) {
