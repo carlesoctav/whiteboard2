@@ -1,0 +1,141 @@
+package com.whiteboard2.app.sync
+
+import com.sun.net.httpserver.HttpServer
+import com.whiteboard2.app.data.AndroidWhiteboardStore
+import com.whiteboard2.app.data.JdbcDatabase
+import com.whiteboard2.app.data.line
+import com.whiteboard2.model.Item
+import com.whiteboard2.model.ItemType
+import com.whiteboard2.model.firstPageId
+import com.whiteboard2.sync.wire.DeviceRole
+import com.whiteboard2.sync.wire.InternetSyncJson
+import com.whiteboard2.sync.wire.SourceOpEnvelope
+import com.whiteboard2.sync.wire.SourceOpType
+import com.whiteboard2.sync.wire.SyncPaths
+import com.whiteboard2.sync.wire.TailAppendResponse
+import com.whiteboard2.sync.wire.WbOpPayload
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.net.InetSocketAddress
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** The tablet's sync against a small server. */
+class HubSyncTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+    private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    private val messages = CopyOnWriteArrayList<String>()
+    private val pushed = CopyOnWriteArrayList<String>()
+    private var protocol = 2
+    private var hubOps = listOf<Pair<Long, String>>()
+    private lateinit var store: AndroidWhiteboardStore
+    private lateinit var prefs: InMemorySharedPreferences
+    private lateinit var client: InternetWriterSyncClient
+
+    @Before
+    fun start() {
+        fun answer(path: String, body: (request: String, query: String) -> Pair<Int, String>) = server.createContext(path) { exchange ->
+            val (code, text) = body(exchange.requestBody.readBytes().decodeToString(), exchange.requestURI.query.orEmpty())
+            val bytes = text.encodeToByteArray()
+            exchange.sendResponseHeaders(code, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        answer("/") { _, _ -> 500 to "{}" }
+        answer(SyncPaths.FEATURES) { _, _ -> 200 to """{"protocol_version":$protocol}""" }
+        answer(SyncPaths.TAIL) { request, _ ->
+            pushed += request
+            200 to InternetSyncJson.encodeToString(TailAppendResponse.serializer(), TailAppendResponse(writerEpoch = 1L, headSeq = 5L, accepted = emptyList()))
+        }
+        answer(SyncPaths.SOURCES_PULL) { _, query ->
+            val after = query.substringAfter("after=").substringBefore("&").toLong()
+            val ops = hubOps.filter { it.first > after }
+            200 to """{"source_seq":${ops.lastOrNull()?.first ?: after},"ops":[${ops.joinToString(",") { it.second }}],"has_more":false}"""
+        }
+        server.start()
+
+        store = AndroidWhiteboardStore(JdbcDatabase(folder.newFile("whiteboard.db")).apply { prepare() })
+        store.createNotebook("Analysis", id = "nb", initialNoteId = "note")
+        prefs = InMemorySharedPreferences()
+        client = InternetWriterSyncClient(
+            prefs = prefs, pdfsDir = folder.newFolder("pdfs"), cacheDir = folder.newFolder("cache"),
+            store = store, deviceName = "test", onManifestUpdated = {}, onToast = { messages += it },
+        )
+        // Saved only now, so that the client's own loops don't run in this test.
+        InternetSyncCredentialStore(prefs).save(
+            InternetSyncCredentials(
+                serverOrigin = "http://127.0.0.1:${server.address.port}", vaultId = "aa".repeat(32), deviceId = "d",
+                deviceToken = "t", role = DeviceRole.WRITER, writerEpoch = 1L, lastAckSeq = 0L, lastSourceSeq = 0L,
+            ),
+        )
+        store.onOutboxAppended = null
+        store.recordOutboxOps = true
+    }
+
+    @After
+    fun stop() {
+        client.close()
+        server.stop(0)
+    }
+
+    private fun lastSourceSeq() = InternetSyncCredentialStore(prefs).load().lastSourceSeq
+
+    private fun item(seq: Long, id: String, noteId: String = "note") = seq to InternetSyncJson.encodeToString(
+        SourceOpEnvelope.serializer(),
+        SourceOpEnvelope(
+            seq, "o$seq", SourceOpType.CHANGE, "nb", createdAt = 1,
+            change = WbOpPayload.UpsertItem(Item(id, noteId, ItemType.PROBLEM, id, "Body")),
+        ),
+    )
+
+    @Test
+    fun anOldServerGetsNothingAndTheOutboxWaits() = runBlocking {
+        protocol = 1
+        store.addStrokes(firstPageId("note"), listOf(line("a")))
+        val waiting = store.countOutbox()
+        repeat(2) { assertThrows(OldServerException::class.java) { runBlocking { client.flushOutboxNow() } } }
+        assertEquals(waiting, store.countOutbox())
+        assertTrue(pushed.isEmpty())
+        assertEquals(1, messages.size)
+        assertTrue(messages.single().startsWith("Update the server"))
+
+        protocol = 2
+        client.flushOutboxNow()
+        assertEquals(0, store.countOutbox())
+        assertEquals(1, pushed.size)
+    }
+
+    @Test
+    fun badOpsDoNotBlockTheOnesAfterThem() = runBlocking {
+        hubOps = listOf(
+            item(1, "p1"),
+            2L to """{"source_seq":2,"op_id":"x","op_type":"from_the_future","notebook_id":"nb","created_at":1}""",
+            item(3, "p3", noteId = "gone"),
+            item(4, "p4"),
+        )
+        client.pullHubSources()
+        assertEquals(listOf("p1", "p4"), store.items("note").map { it.id }.sorted())
+        assertEquals(4L, lastSourceSeq())
+        assertEquals(1, messages.size)
+        assertEquals("the server gets the items as ops of the writer", 2, store.peekOutbox().count { it.opType == "upsert_item" })
+    }
+
+    @Test
+    fun aDownloadThatFailsIsTriedAgainLater() = runBlocking {
+        val attach = InternetSyncJson.encodeToString(
+            SourceOpEnvelope.serializer(),
+            SourceOpEnvelope(2, "o2", SourceOpType.ATTACH_SOURCE, "nb", sha256 = "ab".repeat(32), filename = "b.pdf", createdAt = 1),
+        )
+        hubOps = listOf(item(1, "p1"), 2L to attach, item(3, "p3"))
+        runCatching { client.pullHubSources() }
+        assertEquals("the op stays, and what comes after it waits", 1L, lastSourceSeq())
+        assertEquals(listOf("p1"), store.items("note").map { it.id })
+        assertTrue(messages.isEmpty())
+    }
+}

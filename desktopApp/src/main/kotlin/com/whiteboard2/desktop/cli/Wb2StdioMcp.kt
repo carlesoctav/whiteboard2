@@ -1,9 +1,11 @@
 package com.whiteboard2.desktop.cli
 
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
+import com.whiteboard2.desktop.data.WorkspaceDb
 import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.InternetSyncConfig
 import com.whiteboard2.server.mcp.createMcpFetchClient
+import com.whiteboard2.server.mcp.mcpInstructions
 import com.whiteboard2.server.mcp.registerWb2McpTools
 import com.whiteboard2.server.render.Wb2Renderer
 import com.whiteboard2.server.source.SourceInspector
@@ -13,8 +15,13 @@ import com.whiteboard2.sync.wire.SourceOpEnvelope
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
 import io.modelcontextprotocol.kotlin.sdk.server.StdioServerTransport
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.McpJson
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
+import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -22,8 +29,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.io.asSink
 import kotlinx.io.asSource
 import kotlinx.io.buffered
-import org.sqlite.SQLiteConfig
-import org.sqlite.SQLiteOpenMode
+import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -32,7 +38,6 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.sql.Connection
-import java.sql.DriverManager
 
 private const val LOCAL_VAULT_ID = "local"
 private const val SYNC_PULL_TIMEOUT_SECONDS = 5L
@@ -90,16 +95,8 @@ internal class LocalDesktopMirrorAccess(
     }
 
     override fun openReadOnlyConnection(vaultId: String): Connection {
-        val file = mirrorDbFile(vaultId)
-            ?: throw IllegalStateException("No Whiteboard2 database found under $rootDir")
-        val uri = "jdbc:sqlite:file:${file.toPath().toAbsolutePath().toUri().rawPath}?mode=ro"
-        val sqliteCfg = SQLiteConfig().apply {
-            setReadOnly(true)
-            setOpenMode(SQLiteOpenMode.OPEN_URI)
-        }
-        return DriverManager.getConnection(uri, sqliteCfg.toProperties()).also { conn ->
-            conn.createStatement().use { st -> st.execute("PRAGMA query_only=ON") }
-        }
+        val file = mirrorDbFile(vaultId) ?: throw IllegalStateException("No notes found under $rootDir")
+        return WorkspaceDb.openForReading(file.toPath())
     }
 
     override fun resolveBlobFile(tenantId: String, sha256: String): File? {
@@ -131,7 +128,7 @@ internal class LocalDesktopMirrorAccess(
         colorHex: String,
         origin: String,
     ): SourceOpEnvelope {
-        throw IllegalStateException("Not paired with a Whiteboard2 sync server. Run 'wb2 sync join <token>' first.")
+        throw IllegalStateException("Not paired with a 2Sigma server. Run 'wb sync join <token>' first.")
     }
 
     override fun appendAttachSourceOp(
@@ -145,29 +142,38 @@ internal class LocalDesktopMirrorAccess(
         externalSourceId: String,
         externalUrl: String,
     ): SourceOpEnvelope {
-        throw IllegalStateException("Not paired with a Whiteboard2 sync server. Run 'wb2 sync join <token>' first.")
+        throw IllegalStateException("Not paired with a 2Sigma server. Run 'wb sync join <token>' first.")
     }
 }
 
-fun runStdioMcp(rootDir: Path = DesktopWhiteboardStore.DEFAULT_ROOT) {
+fun runStdioMcp(rootDir: Path = DesktopWhiteboardStore.DEFAULT_ROOT, env: Map<String, String> = System.getenv()) {
     // Capture real stdout exclusively for JSON-RPC frames; redirect System.out -> System.err
     // so accidental prints or library logs can never corrupt the MCP stdio stream.
     val protocolOut = System.out
     System.setOut(System.err)
+    val hub = try {
+        if (HubClient.hasToken(env)) HubClient.fromSettings(env, rootDir) else null
+    } catch (e: CliException) {
+        System.err.println(e.message)
+        null
+    }
     runBlocking {
         serveStdioMcp(
             input = System.`in`,
             output = protocolOut,
             rootDir = rootDir,
+            hub = hub,
         )
     }
 }
 
-suspend fun serveStdioMcp(
+/** With [hub], the server's tools that aren't local, such as those that add problems, are passed on to it. */
+internal suspend fun serveStdioMcp(
     input: InputStream,
     output: OutputStream,
     rootDir: Path = DesktopWhiteboardStore.DEFAULT_ROOT,
     beforeReadSync: (suspend () -> String?)? = null,
+    hub: HubClient? = null,
 ) {
     val cacheRoot = rootDir.resolve("mcp-cache").toFile().apply { mkdirs() }
     val rendersDir = rootDir.resolve("mcp-renders").toFile().apply { mkdirs() }
@@ -207,13 +213,16 @@ suspend fun serveStdioMcp(
         }
     }
 
+    val hubTools = hub?.let { withContext(Dispatchers.IO) { readHubTools(it) } }.orEmpty()
+
     val server = Server(
-        serverInfo = Implementation(name = "whiteboard2-mcp", version = "1.0.0"),
+        serverInfo = Implementation(name = "whiteboard2-mcp", version = "2.0.0", title = "2Sigma"),
         options = ServerOptions(
             capabilities = ServerCapabilities(
                 tools = ServerCapabilities.Tools(listChanged = false),
             ),
         ),
+        instructions = mcpInstructions(canWrite = hubTools.any { it.name == "wb_problem_add" }),
     ).apply {
         registerWb2McpTools(
             vaultId = mirrorAccess.defaultVaultId(),
@@ -267,6 +276,9 @@ suspend fun serveStdioMcp(
                 }
             },
         )
+        for (tool in hubTools.filter { it.name !in tools }) {
+            addTool(tool) { request -> callHub(hub!!, request) }
+        }
     }
 
     val done = CompletableDeferred<Unit>()
@@ -284,4 +296,19 @@ suspend fun serveStdioMcp(
         runCatching { server.close() }
         runCatching { fetchClient.close() }
     }
+}
+
+/** Without the server the local tools still work. */
+private fun readHubTools(hub: HubClient): List<Tool> = try {
+    hub.listTools().map { McpJson.decodeFromJsonElement(Tool.serializer(), it) }
+} catch (e: CliException) {
+    System.err.println(e.message)
+    emptyList()
+}
+
+private suspend fun callHub(hub: HubClient, request: CallToolRequest): CallToolResult = try {
+    val result = withContext(Dispatchers.IO) { hub.callTool(request.name, request.arguments ?: JsonObject(emptyMap())) }
+    McpJson.decodeFromJsonElement(CallToolResult.serializer(), result)
+} catch (e: CliException) {
+    CallToolResult(content = listOf(TextContent("Error: ${e.message}")), isError = true)
 }

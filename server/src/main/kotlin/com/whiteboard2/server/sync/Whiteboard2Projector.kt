@@ -1,8 +1,12 @@
 package com.whiteboard2.server.sync
 
+import com.whiteboard2.db.JdbcSqlDb
+import com.whiteboard2.db.RecentPage
+import com.whiteboard2.db.SqlDb
+import com.whiteboard2.db.WbOpApplier
+import com.whiteboard2.db.WbReader
 import com.whiteboard2.db.WhiteboardSchema
-import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
-import com.whiteboard2.model.DEFAULT_SECTION_NAME
+import com.whiteboard2.model.Item
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.WbDocument
 import com.whiteboard2.server.render.JdbcWhiteboardReadStore
@@ -10,6 +14,7 @@ import com.whiteboard2.sync.wire.InternetSyncJson
 import com.whiteboard2.sync.wire.SourceOpEnvelope
 import com.whiteboard2.sync.wire.SourceOpType
 import com.whiteboard2.sync.wire.WbOpPayload
+import com.whiteboard2.sync.wire.decodeWbOp
 import com.whiteboard2.synccore.BlobStore
 import com.whiteboard2.synccore.CryptoUtil
 import com.whiteboard2.synccore.SyncEvent
@@ -17,17 +22,24 @@ import com.whiteboard2.synccore.SyncEventBus
 import com.whiteboard2.synccore.SyncException
 import com.whiteboard2.synccore.SyncStore
 import com.whiteboard2.synccore.VaultOpRecord
+import org.slf4j.LoggerFactory
+import org.sqlite.SQLiteErrorCode
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.io.encoding.Base64
 
 private const val SQLITE_MAGIC = "SQLite format 3\u0000"
 private const val LOCAL = WhiteboardSchema.SOURCE_LOCAL
 private const val WRITER_ONLINE_WINDOW_MS = 90_000L
+
+/** The last op of the writer's log that is in the mirror. In `app_meta`, so it changes together with the notes. */
+private const val META_MIRROR_SEQ = "mirror_seq"
+
+private val DELETE_OPS = setOf("delete_notebook", "delete_note", "delete_section", "delete_source")
 
 class Whiteboard2Projector(
     private val config: ServerConfig,
@@ -38,6 +50,7 @@ class Whiteboard2Projector(
     private val clock: () -> Long = System::currentTimeMillis,
 ) : VaultMirrorProjector {
 
+    private val log = LoggerFactory.getLogger(Whiteboard2Projector::class.java)
     private val vaultLocks = ConcurrentHashMap<String, Any>()
     private val readStore = JdbcWhiteboardReadStore(this)
     private val migratedFiles: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -57,11 +70,12 @@ class Whiteboard2Projector(
 
     override fun readManifest(vaultId: String): NotebookManifest = readStore.readManifest(vaultId)
 
-    override fun readRecentPages(vaultId: String, limit: Int): List<RecentPageSummary> =
+    override fun readRecentPages(vaultId: String, limit: Int): List<RecentPage> =
         readStore.readRecentPages(vaultId, limit)
 
-    override fun readDocument(vaultId: String, sectionId: String): WbDocument =
-        readStore.readDocument(vaultId, sectionId)
+    override fun readDocument(vaultId: String, docId: String): WbDocument = readStore.readDocument(vaultId, docId)
+
+    override fun readItems(vaultId: String, noteId: String): List<Item> = readStore.readItems(vaultId, noteId)
 
     override fun getMirrorMeta(vaultId: String): MirrorMeta {
         val vault = store.getVault(vaultId)
@@ -98,16 +112,14 @@ class Whiteboard2Projector(
     override fun createConsistentSnapshot(vaultId: String): MirrorSnapshot = synchronized(lockFor(vaultId)) {
         val file = mirrorDbFile(vaultId)
             ?: throw SyncException(404, "NOT_FOUND", "No baseline published yet")
+        migrateOnce(vaultId, file)
+        // The reader pulls the log from `syncSeq` on, so everything before it must be in the copy.
         val vault = store.getVault(vaultId)
+        openWritable(file) { conn -> JdbcSqlDb(conn).transaction { catchUp(vaultId, it) } }
         val tmp = File.createTempFile("wb2-snap-", ".sqlite", config.dataDir)
         tmp.delete()
         try {
-            DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { conn ->
-                conn.createStatement().use { st ->
-                    st.execute("PRAGMA busy_timeout=5000")
-                    st.execute("VACUUM INTO '${tmp.absolutePath.replace("'", "''")}'")
-                }
-            }
+            copyDatabase(file, tmp)
             val bytes = tmp.readBytes()
             MirrorSnapshot(
                 bytes = bytes,
@@ -162,26 +174,11 @@ class Whiteboard2Projector(
         name: String,
         colorHex: String,
         origin: String,
-    ): SourceOpEnvelope {
-        val opId = "src-${CryptoUtil.randomHex(16)}"
-        val now = clock()
-        val provisional = SourceOpEnvelope(
-            sourceSeq = 0L,
-            opId = opId,
-            opType = SourceOpType.CREATE_NOTEBOOK,
-            notebookId = notebookId,
-            name = name.trim(),
-            color = colorHex,
-            origin = origin,
-            createdAt = now,
+    ): SourceOpEnvelope = sendFromHub(vaultId) {
+        listOf(
+            hubOp(SourceOpType.CREATE_NOTEBOOK, notebookId).copy(name = name.trim(), color = colorHex, origin = origin),
         )
-        val payloadJson = InternetSyncJson.encodeToString(SourceOpEnvelope.serializer(), provisional)
-        val record = store.appendSourceOp(vaultId, opId, SourceOpType.CREATE_NOTEBOOK.name, payloadJson)
-        val envelope = provisional.copy(sourceSeq = record.sourceSeq, createdAt = record.createdAt)
-        applySourceOpToMirror(vaultId, envelope)
-        eventBus.emit(SyncEvent.SourceHead(vaultId, record.sourceSeq))
-        return envelope
-    }
+    }.single()
 
     override fun appendAttachSourceOp(
         vaultId: String,
@@ -195,80 +192,77 @@ class Whiteboard2Projector(
         externalUrl: String,
     ): SourceOpEnvelope {
         CryptoUtil.validateSha256Hex(sha256)
-        val opId = "src-${CryptoUtil.randomHex(16)}"
-        val now = clock()
-        val provisional = SourceOpEnvelope(
-            sourceSeq = 0L,
-            opId = opId,
-            opType = SourceOpType.ATTACH_SOURCE,
-            notebookId = notebookId,
-            sha256 = sha256,
-            filename = filename,
-            kind = kind,
-            pageCount = pageCount,
-            origin = origin,
-            externalSourceId = externalSourceId,
-            externalUrl = externalUrl,
-            createdAt = now,
-        )
-        val payloadJson = InternetSyncJson.encodeToString(SourceOpEnvelope.serializer(), provisional)
-        // One lock for both steps: a replacement must reach the mirror in the order other devices replay it.
-        val envelope = synchronized(lockFor(vaultId)) {
-            val record = store.appendSourceOp(vaultId, opId, SourceOpType.ATTACH_SOURCE.name, payloadJson)
-            provisional.copy(sourceSeq = record.sourceSeq, createdAt = record.createdAt)
-                .also { applySourceOpToMirror(vaultId, it) }
-        }
-        eventBus.emit(SyncEvent.SourceHead(vaultId, envelope.sourceSeq))
-        return envelope
+        return sendFromHub(vaultId) {
+            listOf(
+                hubOp(SourceOpType.ATTACH_SOURCE, notebookId).copy(
+                    sha256 = sha256,
+                    filename = filename,
+                    kind = kind,
+                    pageCount = pageCount,
+                    origin = origin,
+                    externalSourceId = externalSourceId,
+                    externalUrl = externalUrl,
+                ),
+            )
+        }.single()
     }
 
-    /**
-     * Atomically installs a verified SQLite baseline snapshot for `(vaultId, writerEpoch)`,
-     * ensures schema columns are up to date, and replays hub `source_ops`.
-     */
-    override fun publishBaseline(vaultId: String, writerEpoch: Long, sourceFile: File) {
-        synchronized(lockFor(vaultId)) {
-            verifySqliteMagic(sourceFile)
-            val dir = vaultDir(vaultId).apply { mkdirs() }
-            val tmp = File(dir, "epoch-$writerEpoch.sqlite.tmp")
-            val dst = epochDbFile(vaultId, writerEpoch)
-            Files.copy(sourceFile.toPath(), tmp.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            withWritableConnection(tmp) { conn ->
-                ensureSchema(conn)
-                replayAllSourceOps(vaultId, conn)
-                conn.createStatement().use { it.execute("PRAGMA wal_checkpoint(TRUNCATE)") }
-            }
-            File(tmp.parentFile, "${tmp.name}-wal").delete()
-            File(tmp.parentFile, "${tmp.name}-shm").delete()
-            Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            File(dst.parentFile, "${dst.name}-wal").delete()
-            File(dst.parentFile, "${dst.name}-shm").delete()
-        }
+    override fun change(
+        vaultId: String,
+        notebookId: String,
+        make: (WbReader) -> List<WbOpPayload>,
+    ): List<SourceOpEnvelope> = sendFromHub(vaultId) { db ->
+        make(WbReader(db)).map { hubOp(SourceOpType.CHANGE, notebookId).copy(change = it) }
     }
 
+    private fun hubOp(type: SourceOpType, notebookId: String) = SourceOpEnvelope(
+        sourceSeq = 0L, opId = "src-${CryptoUtil.randomHex(16)}", opType = type, notebookId = notebookId, createdAt = clock(),
+    )
+
     /**
-     * Materializes incremental writer `vault_ops` into `epoch-<writerEpoch>.sqlite`.
-     * Creates an initialized mirror DB if no baseline was published yet for this epoch.
+     * Applies ops of the hub to the mirror and puts them in the log for the writer. An op that the mirror
+     * refuses never reaches the log, because the writer would refuse it too.
      */
-    override fun applyVaultOps(vaultId: String, writerEpoch: Long, ops: List<VaultOpRecord>) {
-        if (ops.isEmpty()) return
-        synchronized(lockFor(vaultId)) {
-            val dbFile = ensureWritableMirrorFile(vaultId, writerEpoch)
-            withWritableConnection(dbFile) { conn ->
-                conn.autoCommit = false
-                try {
-                    for (op in ops) {
-                        val payload = InternetSyncJson.decodeFromString(WbOpPayload.serializer(), op.payloadJson)
-                        applyWbOp(conn, payload)
-                    }
-                    conn.commit()
-                } catch (t: Throwable) {
-                    conn.rollback()
-                    throw t
-                } finally {
-                    conn.autoCommit = true
+    private fun sendFromHub(vaultId: String, make: (SqlDb) -> List<SourceOpEnvelope>): List<SourceOpEnvelope> {
+        val sent = try {
+            write(vaultId) { db ->
+                val ops = make(db)
+                val applier = WbOpApplier(db)
+                ops.forEach(applier::applyHub)
+                ops.map { op ->
+                    val json = InternetSyncJson.encodeToString(SourceOpEnvelope.serializer(), op)
+                    val record = store.appendSourceOp(vaultId, op.opId, op.opType.name, json)
+                    op.copy(sourceSeq = record.sourceSeq, createdAt = record.createdAt)
                 }
             }
+        } catch (e: SQLException) {
+            if (!e.isConstraint()) throw e
+            throw SyncException(404, "NOT_FOUND", "The notebook, note or problem this belongs to doesn't exist any more")
+        }
+        sent.lastOrNull()?.let { eventBus.emit(SyncEvent.SourceHead(vaultId, it.sourceSeq)) }
+        return sent
+    }
+
+    /**
+     * Replaces the mirror by the writer's own database, which may be of an older version. [baseSeq] is the
+     * last op of the log that the writer had sent when it made the copy.
+     */
+    override fun publishBaseline(vaultId: String, writerEpoch: Long, sourceFile: File, baseSeq: Long) {
+        synchronized(lockFor(vaultId)) {
+            verifySqliteMagic(sourceFile)
+            install(vaultId, writerEpoch) { tmp ->
+                Files.copy(sourceFile.toPath(), tmp.toPath())
+                openWritable(tmp) { conn -> JdbcSqlDb(conn).transaction { fill(vaultId, it, baseSeq) } }
+            }
+        }
+    }
+
+    /** Brings the mirror up to the end of the log, which already has [ops]. */
+    override fun applyVaultOps(vaultId: String, writerEpoch: Long, ops: List<VaultOpRecord>) {
+        if (ops.isEmpty()) return
+        write(vaultId, writerEpoch) { db ->
+            if (WbReader(db).meta(META_MIRROR_SEQ) == null) setMirrorSeq(db, ops.first().seq - 1)
+            catchUp(vaultId, db)
         }
     }
 
@@ -278,72 +272,172 @@ class Whiteboard2Projector(
      */
     override fun carryForwardMirrorOnEpochBump(vaultId: String, newEpoch: Long) {
         synchronized(lockFor(vaultId)) {
-            val target = epochDbFile(vaultId, newEpoch)
-            if (target.isFile) return
-            val existing = mirrorDbFile(vaultId) ?: return
-            if (existing.absolutePath == target.absolutePath) return
-            target.parentFile.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            Files.copy(existing.toPath(), tmp.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            if (mirrorDbFile(vaultId) != null) mirrorForEpoch(vaultId, newEpoch)
         }
     }
 
-    private fun applySourceOpToMirror(vaultId: String, envelope: SourceOpEnvelope) {
-        synchronized(lockFor(vaultId)) {
-            val vault = store.getVault(vaultId)
-            val dbFile = ensureWritableMirrorFile(vaultId, vault.writerEpoch)
-            withWritableConnection(dbFile) { conn ->
-                conn.autoCommit = false
-                try {
-                    applySourceOp(conn, envelope)
-                    conn.commit()
-                } catch (t: Throwable) {
-                    conn.rollback()
-                    throw t
-                } finally {
-                    conn.autoCommit = true
-                }
-            }
-        }
+    /** All of [block] happens or nothing. */
+    private fun <T> write(
+        vaultId: String,
+        writerEpoch: Long = store.getVault(vaultId).writerEpoch,
+        block: (SqlDb) -> T,
+    ): T = synchronized(lockFor(vaultId)) {
+        openWritable(mirrorForEpoch(vaultId, writerEpoch)) { conn -> JdbcSqlDb(conn).transaction(block) }
     }
 
-    private fun ensureWritableMirrorFile(vaultId: String, writerEpoch: Long): File {
+    /** The mirror of [writerEpoch]. A new one starts as a copy of the last one, or from the logs. */
+    private fun mirrorForEpoch(vaultId: String, writerEpoch: Long): File {
         val target = epochDbFile(vaultId, writerEpoch)
         if (!target.isFile) {
-            target.parentFile.mkdirs()
-            withWritableConnection(target) { conn ->
-                ensureSchema(conn)
-                replayAllSourceOps(vaultId, conn)
+            val last = mirrorDbFile(vaultId)
+            install(vaultId, writerEpoch) { tmp ->
+                if (last != null) copyDatabase(last, tmp)
+                else openWritable(tmp) { conn -> JdbcSqlDb(conn).transaction { fill(vaultId, it, baseSeq = 0L) } }
             }
         }
         migrateOnce(vaultId, target)
         return target
     }
 
-    /** A mirror written by an older server lacks the newer columns. */
+    /** [make] builds the mirror in a file beside its place, so a mirror that is half written is never read. */
+    private fun install(vaultId: String, writerEpoch: Long, make: (File) -> Unit) {
+        val dir = vaultDir(vaultId).apply { mkdirs() }
+        val target = epochDbFile(vaultId, writerEpoch)
+        val tmp = File(dir, "${target.name}.tmp")
+        deleteDatabase(tmp)
+        try {
+            make(tmp)
+            // Nothing may stay in the old file's WAL: SQLite would read it as part of the new file.
+            if (target.isFile) openWritable(target) { it.truncateWal() }
+            openWritable(tmp) { it.truncateWal() }
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            sideFiles(target).forEach(File::delete)
+            migratedFiles -= target.absolutePath
+        } finally {
+            deleteDatabase(tmp)
+        }
+    }
+
+    private fun Connection.truncateWal() = createStatement().use { it.execute("PRAGMA wal_checkpoint(TRUNCATE)") }
+
+    private fun sideFiles(file: File) = listOf("-wal", "-shm", "-journal").map { File(file.path + it) }
+
+    private fun deleteDatabase(file: File) = (sideFiles(file) + file).forEach(File::delete)
+
+    /** Unlike a copy of the file, this has what is still in the WAL. [target] must not exist. */
+    private fun copyDatabase(from: File, target: File) = openWritable(from) { conn ->
+        conn.createStatement().use { it.execute("VACUUM INTO '${target.absolutePath.replace("'", "''")}'") }
+    }
+
+    /** Brings a mirror that an older server wrote up to date. */
     private fun migrateOnce(vaultId: String, file: File) {
         if (file.absolutePath in migratedFiles) return
         synchronized(lockFor(vaultId)) {
             if (file.absolutePath in migratedFiles) return
-            withWritableConnection(file) { conn -> ensureSchema(conn) }
+            val report = openWritable(file) { conn -> JdbcSqlDb(conn).transaction(WhiteboardSchema::ensureUpToDate) }
+            if (report != null) log.info("Moved the mirror {} to the new tables: {}", file.name, report)
             migratedFiles += file.absolutePath
         }
     }
 
-    private fun replayAllSourceOps(vaultId: String, conn: Connection) {
+    /** Turns the writer's database, or an empty one, into a mirror. */
+    private fun fill(vaultId: String, db: SqlDb, baseSeq: Long) {
+        WhiteboardSchema.ensureUpToDate(db)
+        setMirrorSeq(db, baseSeq)
+        replayHubOps(vaultId, db)
+        catchUp(vaultId, db)
+        replayHubOps(vaultId, db) // Again, for what belongs to a notebook that only the writer's log had.
+    }
+
+    private fun setMirrorSeq(db: SqlDb, seq: Long) {
+        db.exec("INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)", META_MIRROR_SEQ, seq.toString())
+    }
+
+    /** Applies the ops of the writer's log that aren't in the mirror yet. */
+    private fun catchUp(vaultId: String, db: SqlDb) {
+        var seq = WbReader(db).meta(META_MIRROR_SEQ)?.toLongOrNull() ?: return
+        val applier = WbOpApplier(db)
+        while (true) {
+            val batch = store.pullTailOps(vaultId, seq, 500)
+            for (record in batch.ops) {
+                applyOrSkip(db, "op ${record.seq} (${record.opType})") {
+                    val op = decodeWbOp(record.payloadJson)
+                    // The writer sends back what the hub added. By then the AI may have changed it again.
+                    val isOld = op is WbOpPayload.UpsertItem && (itemUpdatedAt(db, op.item.id) ?: 0L) > op.item.updatedAt
+                    if (!isOld) applier.apply(op)
+                }
+                seq = record.seq
+            }
+            if (!batch.hasMore) break
+        }
+        setMirrorSeq(db, seq)
+    }
+
+    /**
+     * Adds what the hub made and the writer's database doesn't have yet. What is there stays as the writer
+     * has it, and what the writer deleted stays away.
+     */
+    private fun replayHubOps(vaultId: String, db: SqlDb) {
+        val notes = db.query("SELECT id FROM notes WHERE source = ?", LOCAL) { it.string(0) }.toSet()
+        val sources = db.query("SELECT notebook_id, sha256 FROM sources WHERE source = ?", LOCAL) { it.string(0) to it.string(1) }.toSet()
+        val deletedAt = HashMap<Any, Long>()
+        for (record in store.tailOpsOfTypes(vaultId, DELETE_OPS)) {
+            when (val op = runCatching { decodeWbOp(record.payloadJson) }.getOrNull()) {
+                is WbOpPayload.DeleteNotebook -> deletedAt[op.id] = record.createdAt
+                is WbOpPayload.DeleteNote -> deletedAt[op.id] = record.createdAt
+                is WbOpPayload.DeleteSource -> deletedAt[op.notebookId to op.sha256] = record.createdAt
+                else -> Unit
+            }
+        }
+
+        fun isWanted(op: SourceOpEnvelope): Boolean {
+            val change = op.change
+            val key: Any = when {
+                op.opType == SourceOpType.CREATE_NOTEBOOK -> op.notebookId
+                op.opType == SourceOpType.ATTACH_SOURCE -> (op.notebookId to op.sha256).also { if (it in sources) return false }
+                change is WbOpPayload.UpsertNote -> change.id.also { if (it in notes) return false }
+                change is WbOpPayload.UpsertItem -> return (itemUpdatedAt(db, change.item.id) ?: -1L) < change.item.updatedAt
+                else -> return true
+            }
+            return (deletedAt[key] ?: -1L) < op.createdAt
+        }
+
+        val applier = WbOpApplier(db)
         var cursor = 0L
         while (true) {
             val batch = store.pullSourceOps(vaultId, cursor, 500)
-            for (rec in batch.ops) {
-                val env = InternetSyncJson.decodeFromString(SourceOpEnvelope.serializer(), rec.payloadJson)
-                    .copy(sourceSeq = rec.sourceSeq, createdAt = rec.createdAt)
-                applySourceOp(conn, env)
-                cursor = rec.sourceSeq
+            for (record in batch.ops) {
+                applyOrSkip(db, "hub op ${record.sourceSeq} (${record.opType})") {
+                    val op = InternetSyncJson.decodeFromString(SourceOpEnvelope.serializer(), record.payloadJson)
+                        .copy(sourceSeq = record.sourceSeq, createdAt = record.createdAt)
+                    if (isWanted(op)) applier.applyHub(op)
+                }
+                cursor = record.sourceSeq
             }
-            if (!batch.hasMore || batch.ops.isEmpty()) break
+            if (!batch.hasMore) break
         }
     }
+
+    private fun itemUpdatedAt(db: SqlDb, itemId: String): Long? =
+        db.query("SELECT updated_at FROM items WHERE source = ? AND id = ?", LOCAL, itemId) { it.long(0) }.firstOrNull()
+
+    /**
+     * One op that can never be applied, such as a note for a notebook that was deleted, must not hold up
+     * the ones after it. Other errors, such as a full disk, undo everything and are tried again.
+     */
+    private fun applyOrSkip(db: SqlDb, name: String, apply: () -> Unit) {
+        db.exec("SAVEPOINT one_op")
+        try {
+            apply()
+        } catch (e: Exception) {
+            if (e is SQLException && !e.isConstraint()) throw e
+            db.exec("ROLLBACK TO one_op")
+            log.warn("The mirror skips {}: {}", name, e.message)
+        }
+        db.exec("RELEASE one_op")
+    }
+
+    private fun SQLException.isConstraint(): Boolean = errorCode and 0xFF == SQLiteErrorCode.SQLITE_CONSTRAINT.code
 
     private fun verifySqliteMagic(file: File) {
         if (!file.isFile || file.length() < 16) {
@@ -356,473 +450,13 @@ class Whiteboard2Projector(
         }
     }
 
-    private fun <T> withWritableConnection(file: File, block: (Connection) -> T): T {
-        val conn = DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}")
-        return conn.use { c ->
-            c.createStatement().use { st ->
+    private fun <T> openWritable(file: File, block: (Connection) -> T): T =
+        DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { conn ->
+            conn.createStatement().use { st ->
                 st.execute(WhiteboardSchema.PRAGMA_WAL)
                 st.execute(WhiteboardSchema.PRAGMA_FOREIGN_KEYS)
                 st.execute("PRAGMA busy_timeout=5000")
             }
-            block(c)
+            block(conn)
         }
-    }
-
-    private fun ensureSchema(conn: Connection) {
-        conn.createStatement().use { st ->
-            WhiteboardSchema.ensureSchemaUpToDate(
-                tableColumns = { table ->
-                    st.executeQuery("PRAGMA table_info($table)").use { rs ->
-                        buildSet { while (rs.next()) add(rs.getString("name")) }
-                    }
-                },
-                execSql = { sql -> st.execute(sql) },
-            )
-        }
-    }
-
-    private fun exec(conn: Connection, sql: String, vararg args: Any?) {
-        conn.prepareStatement(sql).use { ps ->
-            args.forEachIndexed { idx, arg -> ps.setObject(idx + 1, arg) }
-            ps.executeUpdate()
-        }
-    }
-
-    private fun exists(conn: Connection, sql: String, vararg args: Any?): Boolean =
-        conn.prepareStatement(sql).use { ps ->
-            args.forEachIndexed { idx, arg -> ps.setObject(idx + 1, arg) }
-            ps.executeQuery().use { it.next() }
-        }
-
-    private fun applySourceOp(conn: Connection, op: SourceOpEnvelope) {
-        when (op.opType) {
-            SourceOpType.CREATE_NOTEBOOK -> {
-                val exists = conn.prepareStatement("SELECT 1 FROM notebooks WHERE source = ? AND id = ?").use { ps ->
-                    ps.setString(1, LOCAL)
-                    ps.setString(2, op.notebookId)
-                    ps.executeQuery().use { it.next() }
-                }
-                if (!exists) {
-                    val sortOrder = conn.prepareStatement("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM notebooks WHERE source = ?").use { ps ->
-                        ps.setString(1, LOCAL)
-                        ps.executeQuery().use { if (it.next()) it.getInt(1) else 0 }
-                    }
-                    exec(
-                        conn,
-                        """
-                        INSERT INTO notebooks(
-                            source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at,
-                            origin, external_notebook_id, external_synced_at, deleted_at
-                        ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, '', 0, 0)
-                        """.trimIndent(),
-                        LOCAL,
-                        op.notebookId,
-                        op.name,
-                        op.color,
-                        sortOrder,
-                        op.createdAt,
-                        op.origin,
-                    )
-                    val secId = "sec-${op.notebookId}"
-                    exec(
-                        conn,
-                        """
-                        INSERT OR IGNORE INTO sections(
-                            source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at, deleted_at
-                        ) VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0)
-                        """.trimIndent(),
-                        LOCAL,
-                        secId,
-                        op.notebookId,
-                        DEFAULT_SECTION_NAME,
-                        DEFAULT_PORTRAIT_SHEET_HEIGHT,
-                        op.createdAt,
-                    )
-                    exec(
-                        conn,
-                        "INSERT OR IGNORE INTO pages(source, section_id, page_index, id, background, deleted_at) VALUES (?, ?, 0, 'page-1', 'dots', 0)",
-                        LOCAL,
-                        secId,
-                    )
-                }
-            }
-
-            SourceOpType.ATTACH_SOURCE -> {
-                val sortOrder = conn.prepareStatement(
-                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sources WHERE source = ? AND notebook_id = ?",
-                ).use { ps ->
-                    ps.setString(1, LOCAL)
-                    ps.setString(2, op.notebookId)
-                    ps.executeQuery().use { if (it.next()) it.getInt(1) else 0 }
-                }
-                exec(
-                    conn,
-                    """
-                    INSERT INTO sources(
-                        source, notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order,
-                        origin, external_source_id, external_url, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0)
-                    ON CONFLICT(source, notebook_id, sha256) DO UPDATE SET
-                        name = excluded.name,
-                        kind = excluded.kind,
-                        page_count = excluded.page_count,
-                        origin = excluded.origin,
-                        external_source_id = excluded.external_source_id,
-                        external_url = excluded.external_url,
-                        deleted_at = 0
-                    """.trimIndent(),
-                    LOCAL,
-                    op.notebookId,
-                    op.sha256,
-                    op.filename,
-                    op.kind,
-                    op.pageCount,
-                    if (op.pageCount > 0) "0" else "",
-                    sortOrder,
-                    op.origin,
-                    op.externalSourceId,
-                    op.externalUrl,
-                )
-                val isCourse = isCourseKind(op.kind)
-                if (isCourse) {
-                    exec(
-                        conn,
-                        REPLACE_COURSE_SOURCE_SQL,
-                        op.createdAt.coerceAtLeast(1L),
-                        LOCAL,
-                        op.notebookId,
-                        op.externalSourceId,
-                        op.sha256,
-                    )
-                }
-                exec(
-                    conn,
-                    """
-                    UPDATE notebooks
-                    SET active_source_sha256 = CASE WHEN active_source_sha256 = '' THEN ? ELSE active_source_sha256 END,
-                        updated_at = ?
-                    WHERE source = ? AND id = ?
-                    """.trimIndent(),
-                    if (isCourse) "" else op.sha256,
-                    op.createdAt,
-                    LOCAL,
-                    op.notebookId,
-                )
-            }
-        }
-    }
-
-    private fun applyWbOp(conn: Connection, op: WbOpPayload) {
-        when (op) {
-            is WbOpPayload.UpsertNotebook -> {
-                exec(
-                    conn,
-                    """
-                    INSERT INTO notebooks(
-                        source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at,
-                        origin, external_notebook_id, external_synced_at, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                    ON CONFLICT(source, id) DO UPDATE SET
-                        name = excluded.name,
-                        color = excluded.color,
-                        work_dir = excluded.work_dir,
-                        active_source_sha256 = excluded.active_source_sha256,
-                        sort_order = excluded.sort_order,
-                        updated_at = excluded.updated_at,
-                        origin = excluded.origin,
-                        external_notebook_id = excluded.external_notebook_id,
-                        external_synced_at = excluded.external_synced_at,
-                        deleted_at = 0
-                    """.trimIndent(),
-                    LOCAL,
-                    op.id,
-                    op.name,
-                    op.color,
-                    op.workDir,
-                    op.activeSourceSha256,
-                    op.sortOrder,
-                    op.updatedAt,
-                    op.origin,
-                    op.externalNotebookId,
-                    op.externalSyncedAt,
-                )
-                exec(conn, CLEAR_COURSE_ACTIVE_SOURCE_SQL, LOCAL, op.id)
-            }
-
-            is WbOpPayload.DeleteNotebook -> {
-                exec(conn, "UPDATE notebooks SET deleted_at = ? WHERE source = ? AND id = ?", op.deletedAt, LOCAL, op.id)
-                exec(conn, "DELETE FROM notebooks WHERE source = ? AND id = ?", LOCAL, op.id)
-            }
-
-            is WbOpPayload.UpsertSection -> {
-                exec(
-                    conn,
-                    """
-                    INSERT INTO sections(
-                        source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at,
-                        tag, course_ref, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                    ON CONFLICT(source, id) DO UPDATE SET
-                        notebook_id = excluded.notebook_id,
-                        name = excluded.name,
-                        active_page = excluded.active_page,
-                        portrait_sheet_height = excluded.portrait_sheet_height,
-                        sort_order = excluded.sort_order,
-                        updated_at = excluded.updated_at,
-                        tag = excluded.tag,
-                        course_ref = excluded.course_ref,
-                        deleted_at = 0
-                    """.trimIndent(),
-                    LOCAL,
-                    op.id,
-                    op.notebookId,
-                    op.name,
-                    op.activePage,
-                    op.portraitSheetHeight,
-                    op.sortOrder,
-                    op.updatedAt,
-                    op.tag,
-                    op.courseRef,
-                )
-            }
-
-            is WbOpPayload.DeleteSection -> {
-                exec(conn, "DELETE FROM strokes WHERE source = ? AND section_id = ?", LOCAL, op.id)
-                exec(conn, "DELETE FROM page_images WHERE source = ? AND section_id = ?", LOCAL, op.id)
-                exec(conn, "DELETE FROM sections WHERE source = ? AND id = ?", LOCAL, op.id)
-            }
-
-            is WbOpPayload.UpsertPage -> {
-                exec(
-                    conn,
-                    """
-                    INSERT INTO pages(source, section_id, page_index, id, background, problem_id, scratch, deleted_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-                    ON CONFLICT(source, section_id, page_index) DO UPDATE SET
-                        id = excluded.id,
-                        background = excluded.background,
-                        problem_id = excluded.problem_id,
-                        scratch = excluded.scratch,
-                        deleted_at = 0
-                    """.trimIndent(),
-                    LOCAL,
-                    op.sectionId,
-                    op.pageIndex,
-                    op.pageId,
-                    WhiteboardSchema.paperTemplateToDb(op.background),
-                    op.problemId,
-                    op.scratch,
-                )
-            }
-
-            is WbOpPayload.DeletePage -> {
-                val pageId = conn.prepareStatement(
-                    "SELECT id FROM pages WHERE source = ? AND section_id = ? AND page_index = ?",
-                ).use { ps ->
-                    ps.setString(1, LOCAL)
-                    ps.setString(2, op.sectionId)
-                    ps.setInt(3, op.pageIndex)
-                    ps.executeQuery().use { if (it.next()) it.getString(1) else null }
-                }
-                if (pageId != null) {
-                    exec(conn, "DELETE FROM strokes WHERE source = ? AND section_id = ? AND page_id = ?", LOCAL, op.sectionId, pageId)
-                    exec(conn, "DELETE FROM page_images WHERE source = ? AND section_id = ? AND page_id = ?", LOCAL, op.sectionId, pageId)
-                }
-                exec(conn, "DELETE FROM pages WHERE source = ? AND section_id = ? AND page_index = ?", LOCAL, op.sectionId, op.pageIndex)
-                exec(
-                    conn,
-                    "UPDATE pages SET page_index = page_index - 1 WHERE source = ? AND section_id = ? AND page_index > ?",
-                    LOCAL,
-                    op.sectionId,
-                    op.pageIndex,
-                )
-            }
-
-            is WbOpPayload.ClearPage -> {
-                exec(conn, "DELETE FROM strokes WHERE source = ? AND section_id = ? AND page_id = ?", LOCAL, op.sectionId, op.pageId)
-                exec(conn, "DELETE FROM page_images WHERE source = ? AND section_id = ? AND page_id = ?", LOCAL, op.sectionId, op.pageId)
-            }
-
-            is WbOpPayload.AddStrokes -> {
-                var z = if (op.startZOrder > 0) op.startZOrder else {
-                    conn.prepareStatement(
-                        "SELECT COALESCE(MAX(z_order), -1) + 1 FROM strokes WHERE source = ? AND section_id = ? AND page_id = ?",
-                    ).use { ps ->
-                        ps.setString(1, LOCAL)
-                        ps.setString(2, op.sectionId)
-                        ps.setString(3, op.pageId)
-                        ps.executeQuery().use { if (it.next()) it.getInt(1) else 0 }
-                    }
-                }
-                for (stroke in op.strokes) {
-                    val payload = WhiteboardSchema.strokeToDbPayload(stroke)
-                    exec(
-                        conn,
-                        """
-                        INSERT OR REPLACE INTO strokes(
-                            source, section_id, page_id, id, z_order, tool, color, size, inputs_blob, shape_points_json, deleted_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                        """.trimIndent(),
-                        LOCAL,
-                        op.sectionId,
-                        op.pageId,
-                        stroke.id,
-                        z++,
-                        WhiteboardSchema.wbToolToDb(stroke.tool),
-                        stroke.color,
-                        stroke.size,
-                        payload.inputsBlob,
-                        payload.shapePointsJson,
-                    )
-                }
-            }
-
-            is WbOpPayload.EraseStrokes -> {
-                for (strokeId in op.strokeIds) {
-                    exec(
-                        conn,
-                        "DELETE FROM strokes WHERE source = ? AND section_id = ? AND page_id = ? AND id = ?",
-                        LOCAL,
-                        op.sectionId,
-                        op.pageId,
-                        strokeId,
-                    )
-                }
-            }
-
-            is WbOpPayload.UpsertPageImage -> {
-                val pngBytes = if (op.image.pngBase64.isNotEmpty()) Base64.decode(op.image.pngBase64) else ByteArray(0)
-                exec(
-                    conn,
-                    """
-                    INSERT OR REPLACE INTO page_images(
-                        source, section_id, page_id, id, x, y, width, height, z_order, png_blob, image_sha256, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                    """.trimIndent(),
-                    LOCAL,
-                    op.sectionId,
-                    op.pageId,
-                    op.image.id,
-                    op.image.x,
-                    op.image.y,
-                    op.image.width,
-                    op.image.height,
-                    op.zOrder,
-                    pngBytes,
-                    op.image.imageSha256,
-                )
-            }
-
-            is WbOpPayload.UpdatePageImage -> {
-                exec(
-                    conn,
-                    """
-                    UPDATE page_images
-                    SET x = ?, y = ?, width = ?, height = ?
-                    WHERE source = ? AND section_id = ? AND page_id = ? AND id = ?
-                    """.trimIndent(),
-                    op.x,
-                    op.y,
-                    op.width,
-                    op.height,
-                    LOCAL,
-                    op.sectionId,
-                    op.pageId,
-                    op.imageId,
-                )
-            }
-
-            is WbOpPayload.DeletePageImage -> {
-                exec(
-                    conn,
-                    "DELETE FROM page_images WHERE source = ? AND section_id = ? AND page_id = ? AND id = ?",
-                    LOCAL,
-                    op.sectionId,
-                    op.pageId,
-                    op.imageId,
-                )
-            }
-
-            is WbOpPayload.UpsertSource -> {
-                val src = op.source
-                // The hub owns course sources, so a different live blob here is newer than the writer's.
-                if (isCourseKind(src.kind) && exists(
-                        conn, OTHER_COURSE_SOURCE_SQL, LOCAL, op.notebookId, src.externalSourceId, src.sha256,
-                    )
-                ) {
-                    return
-                }
-                exec(
-                    conn,
-                    """
-                    INSERT OR REPLACE INTO sources(
-                        source, notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order,
-                        origin, external_source_id, external_url, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                    """.trimIndent(),
-                    LOCAL,
-                    op.notebookId,
-                    src.sha256,
-                    src.name,
-                    src.kind,
-                    src.pageCount,
-                    src.lastPage,
-                    WhiteboardSchema.encodeRecentPages(src.recentPages),
-                    src.sortOrder,
-                    src.origin,
-                    src.externalSourceId,
-                    src.externalUrl,
-                )
-            }
-
-            is WbOpPayload.DeleteSource -> {
-                exec(
-                    conn,
-                    "DELETE FROM sources WHERE source = ? AND notebook_id = ? AND sha256 = ?",
-                    LOCAL,
-                    op.notebookId,
-                    op.sha256,
-                )
-            }
-
-            is WbOpPayload.SetActiveSource -> {
-                exec(
-                    conn,
-                    "UPDATE notebooks SET active_source_sha256 = ?, updated_at = ? WHERE source = ? AND id = ?",
-                    op.sha256,
-                    op.updatedAt,
-                    LOCAL,
-                    op.notebookId,
-                )
-                exec(conn, CLEAR_COURSE_ACTIVE_SOURCE_SQL, LOCAL, op.notebookId)
-            }
-
-            is WbOpPayload.UpdateSourceProgress -> {
-                exec(
-                    conn,
-                    "UPDATE sources SET last_page = ?, recent_pages = ? WHERE source = ? AND notebook_id = ? AND sha256 = ?",
-                    op.lastPage,
-                    WhiteboardSchema.encodeRecentPages(op.recentPages),
-                    LOCAL,
-                    op.notebookId,
-                    op.sha256,
-                )
-            }
-
-            is WbOpPayload.SetActiveState -> {
-                op.activeNotebookId?.let {
-                    exec(conn, "INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)", WhiteboardSchema.META_ACTIVE_NOTEBOOK_ID, it)
-                }
-                op.activeSectionId?.let {
-                    exec(conn, "INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)", WhiteboardSchema.META_ACTIVE_SECTION_ID, it)
-                }
-                op.theme?.let {
-                    exec(conn, "INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)", WhiteboardSchema.META_THEME, it)
-                }
-                if (op.sectionId != null && op.activePage != null) {
-                    exec(conn, "UPDATE sections SET active_page = ? WHERE source = ? AND id = ?", op.activePage, LOCAL, op.sectionId)
-                }
-            }
-        }
-    }
 }

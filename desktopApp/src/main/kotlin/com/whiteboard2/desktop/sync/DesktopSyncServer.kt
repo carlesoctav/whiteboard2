@@ -8,21 +8,37 @@ import com.whiteboard2.sync.DEFAULT_SYNC_PORT
 import com.whiteboard2.sync.ProtocolJson
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
+import com.whiteboard2.sync.WHITEBOARD_PROTOCOL_VERSION
 import org.java_websocket.WebSocket
+import org.java_websocket.framing.CloseFrame
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.server.WebSocketServer
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.nio.ByteBuffer
 
 private class Peer(val deviceId: String, val deviceName: String)
 
+/** Why a connection was closed. */
+private class Refusal(val message: String)
+
+/**
+ * A tablet sends its hello, then its whole database, then its changes one by one. Changes count only from
+ * the tablet whose database was accepted last: they are about pages of that database.
+ *
+ * [onDatabase] throws to refuse a database. Its message is shown to the user.
+ */
 class DesktopSyncServer(
     private val onDatabase: (deviceId: String, deviceName: String, dbBytes: ByteArray) -> Unit,
     private val onSyncMessage: (SyncMessage) -> Unit,
     private val onState: (SyncConnectionState) -> Unit,
-) : WebSocketServer(InetSocketAddress("0.0.0.0", DEFAULT_SYNC_PORT)) {
+    port: Int = DEFAULT_SYNC_PORT,
+) : WebSocketServer(InetSocketAddress("0.0.0.0", port)) {
+
+    @Volatile
+    private var mirrored: WebSocket? = null
 
     init {
         isTcpNoDelay = true
@@ -37,7 +53,8 @@ class DesktopSyncServer(
     }
 
     override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
-        if (connections.isEmpty()) onState(SyncConnectionState.Disconnected())
+        if (conn === mirrored) mirrored = null
+        if (connections.isEmpty()) onState(SyncConnectionState.Disconnected((conn.getAttachment<Any>() as? Refusal)?.message))
     }
 
     override fun onError(conn: WebSocket?, ex: Exception) {
@@ -45,29 +62,66 @@ class DesktopSyncServer(
     }
 
     override fun onMessage(conn: WebSocket, message: ByteBuffer) {
-        val peer = conn.getAttachment<Peer>()
+        val peer = conn.getAttachment<Any>() as? Peer ?: return
         val bytes = ByteArray(message.remaining()).also { message.get(it) }
-        onDatabase(peer.deviceId, peer.deviceName, bytes)
+        try {
+            onDatabase(peer.deviceId, peer.deviceName, bytes)
+            mirrored = conn
+        } catch (e: Exception) {
+            refuse(conn, e.message ?: "The notes from \"${peer.deviceName}\" can't be read")
+        }
     }
 
     override fun onMessage(conn: WebSocket, message: String) {
-        when (val msg = ProtocolJson.decodeFromString(SyncMessage.serializer(), message)) {
-            is SyncMessage.Hello -> {
-                conn.setAttachment(Peer(msg.deviceId.ifBlank { msg.deviceName }, msg.deviceName))
-                send(conn, SyncMessage.Hello(deviceName = "Whiteboard Desktop"))
-                onState(SyncConnectionState.Connected(conn.remoteSocketAddress.toString(), msg.deviceName))
-            }
-            is SyncMessage.Ping -> send(conn, SyncMessage.Pong(msg.ts))
-            else -> onSyncMessage(msg)
+        val msg = try {
+            ProtocolJson.decodeFromString(SyncMessage.serializer(), message)
+        } catch (e: IllegalArgumentException) {
+            // Another version has other messages. A tablet of this version doesn't send these.
+            if (conn.getAttachment<Any>() is Peer) throw e
+            return
         }
+        when (msg) {
+            is SyncMessage.Hello -> welcome(conn, msg)
+            is SyncMessage.Ping -> send(conn, SyncMessage.Pong(msg.ts))
+            else -> if (conn === mirrored) onSyncMessage(msg)
+        }
+    }
+
+    private fun welcome(conn: WebSocket, hello: SyncMessage.Hello) {
+        send(conn, SyncMessage.Hello(deviceName = computerName()))
+        when {
+            hello.protocolVersion < WHITEBOARD_PROTOCOL_VERSION ->
+                refuse(conn, "\"${hello.deviceName}\" has an older version of the app. Update it to 2Sigma, then connect again.")
+            hello.protocolVersion > WHITEBOARD_PROTOCOL_VERSION ->
+                refuse(conn, "\"${hello.deviceName}\" has a newer version of 2Sigma. Update 2Sigma on this computer.")
+            else -> {
+                conn.setAttachment(Peer(hello.deviceId.ifBlank { hello.deviceName }, hello.deviceName))
+                onState(SyncConnectionState.Connected(conn.remoteSocketAddress.toString(), hello.deviceName))
+            }
+        }
+    }
+
+    private fun refuse(conn: WebSocket, message: String) {
+        conn.setAttachment(Refusal(message))
+        var reason = message
+        while (reason.encodeToByteArray().size > MAX_REASON_BYTES) reason = reason.dropLast(1)
+        conn.close(CloseFrame.REFUSE, reason)
+        onState(SyncConnectionState.Disconnected(message))
     }
 
     private fun send(conn: WebSocket, msg: SyncMessage) =
         conn.send(ProtocolJson.encodeToString(SyncMessage.serializer(), msg))
 
-    fun broadcast(msg: SyncMessage) =
-        broadcast(ProtocolJson.encodeToString(SyncMessage.serializer(), msg))
+    /** To the tablet that is mirrored here. */
+    fun sendToTablet(msg: SyncMessage) {
+        mirrored?.takeIf { it.isOpen }?.let { send(it, msg) }
+    }
 }
+
+private const val MAX_REASON_BYTES = 123
+
+private fun computerName(): String =
+    runCatching { InetAddress.getLocalHost().hostName }.getOrNull()?.takeIf { it.isNotBlank() } ?: "2Sigma"
 
 fun lanSyncUrls(): List<String> =
     NetworkInterface.getNetworkInterfaces().asSequence()

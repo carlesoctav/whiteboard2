@@ -4,7 +4,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.whiteboard2.db.DeletedPage
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
+import com.whiteboard2.desktop.data.UnsupportedDatabaseException
 import com.whiteboard2.desktop.data.WorkspaceDb
 import com.whiteboard2.desktop.sync.DesktopSyncServer
 import com.whiteboard2.desktop.sync.InternetSyncClient
@@ -16,8 +18,11 @@ import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.desktop.sync.lanSyncUrls
 import com.whiteboard2.desktop.sync.qrMatrix
 import com.whiteboard2.desktop.sync.runAdbReverse
+import com.whiteboard2.model.DEFAULT_NOTE_NAME
 import com.whiteboard2.model.INK_PALETTE
 import com.whiteboard2.model.INK_SIZES
+import com.whiteboard2.model.ItemMeta
+import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.WbDocument
@@ -27,15 +32,18 @@ import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbPoint
 import com.whiteboard2.model.WbStroke
 import com.whiteboard2.model.WbTool
+import com.whiteboard2.model.newPageId
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.sync.SyncPoint
 import com.whiteboard2.sync.SyncStroke
 import com.whiteboard2.sync.wire.DeviceInfo
 import com.whiteboard2.sync.wire.DeviceRole
+import com.whiteboard2.sync.wire.WbOpPayload
 import com.whiteboard2.ui.connect.InternetSyncDeviceItem
 import com.whiteboard2.ui.connect.InternetSyncUiState
 import java.io.File
+import java.nio.file.Path
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -44,7 +52,7 @@ import kotlin.concurrent.thread
 
 /** A tablet stroke that is still being drawn (StrokeBegin/StrokePoints, not yet StrokeEnd). */
 data class RemoteStroke(
-    val sectionId: String,
+    val docId: String,
     val pageIndex: Int,
     val tool: WbTool,
     val color: String,
@@ -60,8 +68,11 @@ private class PageHistory {
     val redo = ArrayDeque<Edit>()
 }
 
-class DesktopWhiteboardViewModel {
-    val store = DesktopWhiteboardStore()
+/** What is on the screen when that isn't the note that is active in the database. */
+private data class View(val notebookId: String, val noteId: String, val problemId: String? = null, val pageIndex: Int? = null)
+
+class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROOT) {
+    val store = DesktopWhiteboardStore(root)
 
     var manifest by mutableStateOf(NotebookManifest())
         private set
@@ -91,10 +102,8 @@ class DesktopWhiteboardViewModel {
     var pdfSyncStatus by mutableStateOf<String?>(null)
         private set
 
-    // Local viewing overrides when browsing a read-only remote mirror (never mutates mirror SQLite)
-    private var readOnlyNotebookId: String? = null
-    private var readOnlySectionId: String? = null
-    private var readOnlyPageIndex: Int? = null
+    /** Set while looking at a problem or at a read-only mirror, which must not change the database. */
+    private var view by mutableStateOf<View?>(null)
 
     fun dismissQalcError() {
         qalcError = null
@@ -110,15 +119,23 @@ class DesktopWhiteboardViewModel {
     private val histories = HashMap<String, PageHistory>()
     private var historyTick by mutableIntStateOf(0)
 
-    private val pdfsDir = File(System.getProperty("user.home"), ".local/share/whiteboard2/pdfs")
+    private val pdfsDir = root.resolve("pdfs").toFile()
     private val inFlightPdfRequests = HashSet<String>()
 
     private val server = DesktopSyncServer(
         onDatabase = { id, name, bytes ->
-            SwingUtilities.invokeLater {
-                store.replaceDeviceDatabaseAtomically(id, name, bytes)
-                onDeviceDatabaseLoaded(name)
+            var failure: Exception? = null
+            SwingUtilities.invokeAndWait {
+                try {
+                    store.replaceDeviceDatabase(id, name, bytes)
+                    onDeviceDatabaseLoaded(name)
+                } catch (e: UnsupportedDatabaseException) {
+                    failure = e
+                } catch (e: Exception) {
+                    failure = IllegalStateException("The notes from \"$name\" can't be read: ${e.message}", e)
+                }
             }
+            failure?.let { throw it }
         },
         onSyncMessage = { msg -> SwingUtilities.invokeLater { onRemoteMessage(msg) } },
         onState = { st ->
@@ -148,6 +165,7 @@ class DesktopWhiteboardViewModel {
 
     private val internetSyncClient: InternetSyncClient = InternetSyncClient(
         store = store,
+        rootDir = root,
         onStatusChanged = { snapshot ->
             SwingUtilities.invokeLater { applyInternetStatus(snapshot) }
         },
@@ -176,6 +194,10 @@ class DesktopWhiteboardViewModel {
     val isActiveSourceReadOnly: Boolean
         get() = activeSource == NotebookSource.ANDROID && isRemoteMirrorReadOnly
 
+    /** Problems are solved on the tablet. Here they can only be read. */
+    val isReadOnly: Boolean
+        get() = isActiveSourceReadOnly || activeProblemId != null
+
     val remoteWriterName: String
         get() = internetSyncConfig?.writerDeviceName?.ifBlank { null }
             ?: internetSyncConfig?.writerDeviceId?.ifBlank { null }
@@ -191,38 +213,37 @@ class DesktopWhiteboardViewModel {
             else -> syncState
         }
 
-    val activeNotebookId: String
-        get() = if (isActiveSourceReadOnly) {
-            readOnlyNotebookId ?: manifest.activeNotebookId
-        } else {
-            manifest.activeNotebookId
-        }
+    val activeNotebookId: String get() = view?.notebookId ?: manifest.activeNotebookId
+    val activeNoteId: String get() = view?.noteId ?: manifest.activeNoteId
+    val activeProblemId: String? get() = view?.problemId
 
-    val activeSectionId: String
-        get() = if (isActiveSourceReadOnly) {
-            readOnlySectionId ?: manifest.activeSectionId
-        } else {
-            manifest.activeSectionId
-        }
+    /** The note or problem whose pages are on the screen. */
+    val activeDocId: String get() = activeProblemId ?: activeNoteId
 
     val activePageIndex get() = document.activePage
     val activePage: WbPage get() = document.pages[document.activePage]
 
-    val sectionLabel: String
+    val title: String
         get() {
             val nb = manifest.notebooks.firstOrNull { it.id == activeNotebookId } ?: return "Empty Mirror"
-            val sec = nb.sections.firstOrNull { it.id == activeSectionId } ?: return nb.name
-            return "${nb.name} / ${sec.name}"
+            val note = nb.notes.firstOrNull { it.id == activeNoteId } ?: return nb.name
+            val problem = note.items.firstOrNull { it.id == activeProblemId }
+            return "${nb.name} / ${problem?.title ?: note.name}"
         }
 
-    val canUndo: Boolean get() = !isActiveSourceReadOnly && historyTick >= 0 && histories[activePage.id]?.undo?.isNotEmpty() == true
-    val canRedo: Boolean get() = !isActiveSourceReadOnly && historyTick >= 0 && histories[activePage.id]?.redo?.isNotEmpty() == true
+    val canUndo: Boolean get() = !isReadOnly && historyTick >= 0 && histories[activePage.id]?.undo?.isNotEmpty() == true
+    val canRedo: Boolean get() = !isReadOnly && historyTick >= 0 && histories[activePage.id]?.redo?.isNotEmpty() == true
 
     init {
+        store.device?.let { deviceLabel = store.deviceLabel }
+        reload()
+    }
+
+    /** Opens the network: Wi-Fi mirroring and the server that this computer is paired with. */
+    fun start() {
         server.start()
         pdfHttpServer.start()
         beacon.start()
-        store.device?.let { deviceLabel = store.deviceLabel }
         internetSyncClient.config?.let { cfg ->
             internetSyncUiState = buildInternetUiState(
                 config = cfg,
@@ -233,7 +254,6 @@ class DesktopWhiteboardViewModel {
             )
             internetSyncClient.startIfPaired()
         }
-        reload()
     }
 
     fun shutdown() {
@@ -292,9 +312,7 @@ class DesktopWhiteboardViewModel {
 
     fun unbindInternetSync() {
         internetSyncClient.unpair()
-        readOnlyNotebookId = null
-        readOnlySectionId = null
-        readOnlyPageIndex = null
+        view = null
         internetSyncUiState = InternetSyncUiState()
     }
 
@@ -309,9 +327,7 @@ class DesktopWhiteboardViewModel {
                     deviceLabel = cfg.writerDeviceName.ifBlank { cfg.writerDeviceId.ifBlank { "Remote Writer" } }
                     if (store.device != null) {
                         store.activeSource = NotebookSource.ANDROID
-                        readOnlyNotebookId = null
-                        readOnlySectionId = null
-                        readOnlyPageIndex = null
+                        view = null
                         reload()
                     }
                     internetSyncUiState = buildInternetUiState(
@@ -504,52 +520,52 @@ class DesktopWhiteboardViewModel {
         if (source == NotebookSource.ANDROID) store.device!! else store.local
 
     private fun reload() {
-        val loadedManifest = store.active.manifest()
-        manifest = loadedManifest
+        val loaded = store.active.manifest()
+        manifest = loaded
         activeSource = store.activeSource
-        if (loadedManifest.notebooks.isEmpty()) {
-            document = WbDocument()
-        } else if (isActiveSourceReadOnly) {
-            val secId = readOnlySectionId?.takeIf { sid ->
-                loadedManifest.notebooks.any { n -> n.sections.any { it.id == sid } }
-            } ?: loadedManifest.activeSectionId
-            val nbId = loadedManifest.notebooks.first { n -> n.sections.any { it.id == secId } }.id
-            readOnlyNotebookId = nbId
-            readOnlySectionId = secId
-            val doc = store.active.document(secId)
-            val pageIdx = readOnlyPageIndex?.coerceIn(0, doc.pages.lastIndex) ?: doc.activePage
-            readOnlyPageIndex = pageIdx
-            document = doc.copy(activePage = pageIdx)
-        } else {
-            document = store.active.document(loadedManifest.activeSectionId)
+        val shown = view ?: View(loaded.activeNotebookId, loaded.activeNoteId)
+        val note = loaded.notebooks.flatMap { it.notes }.firstOrNull { it.id == shown.noteId }
+        view = when {
+            note == null -> null
+            // The problem was deleted.
+            shown.problemId != null && note.items.none { it.id == shown.problemId } -> View(note.notebookId, note.id).takeIf { isActiveSourceReadOnly }
+            else -> shown.copy(notebookId = note.notebookId).takeIf { isActiveSourceReadOnly || it.problemId != null }
         }
+        val doc = store.active.document(activeDocId) ?: WbDocument()
+        document = doc.copy(activePage = (view?.pageIndex ?: doc.activePage).coerceIn(0, doc.pages.lastIndex))
+        view = view?.copy(pageIndex = document.activePage)
         histories.clear()
         historyTick++
         remoteStrokes = emptyMap()
     }
 
+    /** Ink changes what the notebooks say about problems, but isn't worth reading them all for each stroke. */
+    fun refreshNotebooks() {
+        manifest = store.active.manifest()
+    }
+
     fun selectSource(source: NotebookSource) {
         if (source == NotebookSource.ANDROID && store.device == null) return
         store.activeSource = source
-        readOnlyNotebookId = null
-        readOnlySectionId = null
-        readOnlyPageIndex = null
+        view = null
         reload()
     }
 
-    fun selectSection(notebookId: String, sectionId: String) {
+    fun selectNote(notebookId: String, noteId: String) {
         if (isActiveSourceReadOnly) {
-            readOnlyNotebookId = notebookId
-            readOnlySectionId = sectionId
-            readOnlyPageIndex = null
+            view = View(notebookId, noteId)
             reload()
             return
         }
-        store.active.setActive(notebookId, sectionId)
+        view = null
+        store.active.apply(WbOpPayload.SetActiveState(activeNotebookId = notebookId, activeNoteId = noteId))
         reload()
-        if (activeSource == NotebookSource.ANDROID) {
-            server.broadcast(SyncMessage.SelectSection(notebookId, sectionId))
-        }
+        sendIfAndroid(SyncMessage.SelectNote(notebookId, noteId))
+    }
+
+    fun selectProblem(notebookId: String, problem: ItemMeta) {
+        view = View(notebookId, problem.noteId, problem.id)
+        reload()
     }
 
     // ---- notebooks --------------------------------------------------------------------------
@@ -557,15 +573,13 @@ class DesktopWhiteboardViewModel {
     fun createNotebook(name: String, color: String, workDir: String = "") {
         if (isActiveSourceReadOnly) return
         val nbId = WorkspaceDb.newId("nb")
-        val secId = WorkspaceDb.newId("sec")
+        val noteId = WorkspaceDb.newId("note")
         val trimmed = workDir.trim()
         store.active.createNotebook(nbId, name, color, trimmed)
-        store.active.createSection(secId, nbId, "Quick Notes")
-        if (activeSource == NotebookSource.ANDROID) {
-            server.broadcast(SyncMessage.CreateNotebook(nbId, name, color, trimmed))
-            server.broadcast(SyncMessage.CreateSection(secId, nbId, "Quick Notes"))
-        }
-        selectSection(nbId, secId)
+        store.active.createNote(noteId, nbId, DEFAULT_NOTE_NAME)
+        sendIfAndroid(SyncMessage.CreateNotebook(nbId, name, color, trimmed))
+        sendIfAndroid(SyncMessage.CreateNote(noteId, nbId, DEFAULT_NOTE_NAME))
+        selectNote(nbId, noteId)
     }
 
     fun setNotebookPath(notebookId: String, workDir: String) {
@@ -576,136 +590,151 @@ class DesktopWhiteboardViewModel {
         sendIfAndroid(SyncMessage.SetNotebookPath(notebookId, trimmed))
     }
 
-    fun createSection(notebookId: String, name: String) {
+    fun createNote(notebookId: String, name: String, type: NoteType) {
         if (isActiveSourceReadOnly) return
-        val secId = WorkspaceDb.newId("sec")
-        store.active.createSection(secId, notebookId, name)
-        if (activeSource == NotebookSource.ANDROID) {
-            server.broadcast(SyncMessage.CreateSection(secId, notebookId, name))
-        }
-        selectSection(notebookId, secId)
+        val noteId = WorkspaceDb.newId("note")
+        store.active.createNote(noteId, notebookId, name, type)
+        sendIfAndroid(SyncMessage.CreateNote(noteId, notebookId, name, type))
+        selectNote(notebookId, noteId)
     }
 
     fun deleteNotebook(notebookId: String) {
         if (isActiveSourceReadOnly) return
-        store.active.deleteNotebook(notebookId)
-        if (activeSource == NotebookSource.ANDROID) server.broadcast(SyncMessage.DeleteNotebook(notebookId))
-        afterStructuralDelete()
+        store.active.apply(WbOpPayload.DeleteNotebook(notebookId, now()))
+        sendIfAndroid(SyncMessage.DeleteNotebook(notebookId))
+        store.active.seedIfEmpty()
+        reload()
     }
 
-    fun deleteSection(notebookId: String, sectionId: String) {
+    fun deleteNote(notebookId: String, noteId: String) {
         if (isActiveSourceReadOnly) return
-        store.active.deleteSection(sectionId)
-        if (activeSource == NotebookSource.ANDROID) server.broadcast(SyncMessage.DeleteSection(notebookId, sectionId))
-        afterStructuralDelete()
+        store.active.apply(WbOpPayload.DeleteNote(noteId, now()))
+        sendIfAndroid(SyncMessage.DeleteNote(notebookId, noteId))
+        reload()
     }
 
-    private fun afterStructuralDelete() {
-        val db = store.active
-        db.seedIfEmpty()
-        val m = db.manifest()
-        if (m.notebooks.none { nb -> nb.sections.any { it.id == m.activeSectionId } }) {
-            val nb = m.notebooks.first { it.sections.isNotEmpty() }
-            db.setActive(nb.id, nb.sections.first().id)
-        }
+    /** A mirrored tablet restores its own pages: the Wi-Fi sync has no message for it. */
+    val canRestorePages: Boolean get() = activeSource == NotebookSource.LOCAL
+
+    fun deletedPages(docId: String): List<DeletedPage> = store.active.deletedPages(docId)
+
+    fun restorePage(pageId: String) {
+        if (!canRestorePages) return
+        store.active.apply(WbOpPayload.RestorePage(pageId))
         reload()
     }
 
     // ---- page / stroke operations (shared by UI + remote messages) ---------------------------
 
-    private fun viewing(source: NotebookSource, sectionId: String) =
-        activeSource == source && activeSectionId == sectionId
+    private fun viewing(source: NotebookSource, docId: String) =
+        activeSource == source && activeDocId == docId
 
     private fun updatePage(index: Int, transform: (WbPage) -> WbPage) {
         document = document.copy(pages = document.pages.mapIndexed { i, p -> if (i == index) transform(p) else p })
     }
 
-    private fun applyAddStrokes(source: NotebookSource, sectionId: String, pageIndex: Int, strokes: List<WbStroke>) {
-        val db = db(source)
-        db.insertStrokes(sectionId, db.pageId(sectionId, pageIndex), strokes)
-        if (viewing(source, sectionId)) updatePage(pageIndex) { it.copy(strokes = it.strokes + strokes) }
-    }
-
-    private fun applyEraseStrokes(source: NotebookSource, sectionId: String, pageIndex: Int, ids: Set<String>) {
-        db(source).deleteStrokes(sectionId, ids)
-        if (viewing(source, sectionId)) updatePage(pageIndex) { p -> p.copy(strokes = p.strokes.filter { it.id !in ids }) }
-    }
-
-    private fun applyAddPage(source: NotebookSource, sectionId: String, pageId: String, background: WbPaperTemplate) {
-        val db = db(source)
-        db.addPage(sectionId, pageId, background)
-        if (viewing(source, sectionId)) document = document.copy(pages = document.pages + WbPage(pageId, background))
-        if (activeSource == source) manifest = db.manifest()
-    }
-
-    private fun applyDeletePage(source: NotebookSource, sectionId: String, pageIndex: Int) {
-        val db = db(source)
-        db.deletePage(sectionId, pageIndex)
-        if (viewing(source, sectionId)) {
-            val pages = document.pages.filterIndexed { i, _ -> i != pageIndex }
-            val active = document.activePage.coerceAtMost(pages.lastIndex)
-            document = document.copy(pages = pages, activePage = active)
-            db.setActivePage(sectionId, active)
-        }
-        if (activeSource == source) manifest = db.manifest()
-    }
-
-    private fun applyClearPage(source: NotebookSource, sectionId: String, pageIndex: Int) {
-        db(source).clearPage(sectionId, pageIndex)
-        if (viewing(source, sectionId)) updatePage(pageIndex) { it.copy(strokes = emptyList(), images = emptyList()) }
-    }
-
-    private fun applyAddImage(source: NotebookSource, sectionId: String, pageIndex: Int, image: WbImage) {
-        val db = db(source)
-        db.insertPageImage(sectionId, db.pageId(sectionId, pageIndex), image)
-        if (viewing(source, sectionId)) {
-            updatePage(pageIndex) { p -> p.copy(images = p.images.filter { it.id != image.id } + image) }
-        }
-    }
-
-    private fun applyUpdateImage(
+    /**
+     * Changes one page in the database, and with [show] on the screen when it is there. A tablet can name
+     * a note or problem that it made after it sent its database. Those come with its next database.
+     */
+    private fun changePage(
         source: NotebookSource,
-        sectionId: String,
+        docId: String,
         pageIndex: Int,
-        imageId: String,
-        x: Float,
-        y: Float,
-        width: Float,
-        height: Float,
+        op: (pageId: String) -> WbOpPayload,
+        show: (WbPage) -> WbPage,
     ) {
-        db(source).updatePageImage(sectionId, imageId, x, y, width, height)
-        if (viewing(source, sectionId)) {
-            updatePage(pageIndex) { p ->
-                p.copy(
-                    images = p.images.map { img ->
-                        if (img.id == imageId) img.copy(x = x, y = y, width = width, height = height) else img
-                    },
-                )
-            }
+        val db = db(source)
+        val pageId = db.pageId(docId, pageIndex) ?: return
+        db.apply(op(pageId), touch(docId))
+        if (viewing(source, docId)) updatePage(pageIndex, show)
+    }
+
+    private fun touch(docId: String) = WbOpPayload.SetActiveState(docId = docId, workedAt = now())
+
+    private fun now() = System.currentTimeMillis()
+
+    private fun applyAddStrokes(source: NotebookSource, docId: String, pageIndex: Int, strokes: List<WbStroke>) =
+        changePage(source, docId, pageIndex, { WbOpPayload.AddStrokes(it, strokes) }) { it.copy(strokes = it.strokes + strokes) }
+
+    private fun applyEraseStrokes(source: NotebookSource, docId: String, pageIndex: Int, ids: Set<String>) =
+        changePage(source, docId, pageIndex, { WbOpPayload.EraseStrokes(it, ids.toList(), now()) }) { p ->
+            p.copy(strokes = p.strokes.filter { it.id !in ids })
+        }
+
+    private fun applyAddPage(source: NotebookSource, docId: String, pageId: String, background: WbPaperTemplate) {
+        val db = db(source)
+        val index = db.document(docId)?.pages?.size ?: return
+        val isProblem = db.isProblem(docId)
+        db.apply(
+            WbOpPayload.UpsertPage(
+                pageId, index, noteId = docId.takeIf { !isProblem }, problemId = docId.takeIf { isProblem }, background = background,
+            ),
+            touch(docId),
+        )
+        if (viewing(source, docId)) document = document.copy(pages = document.pages + WbPage(pageId, background))
+        if (activeSource == source) manifest = db.manifest()
+    }
+
+    private fun applyDeletePage(source: NotebookSource, docId: String, pageIndex: Int) {
+        val db = db(source)
+        val pageId = db.pageId(docId, pageIndex) ?: return
+        db.apply(WbOpPayload.DeletePage(pageId, now()), touch(docId))
+        if (viewing(source, docId)) {
+            val pages = document.pages.filterIndexed { i, _ -> i != pageIndex }.ifEmpty { listOf(WbPage()) }
+            document = document.copy(pages = pages, activePage = document.activePage.coerceAtMost(pages.lastIndex))
+            if (view == null) db.apply(WbOpPayload.SetActiveState(docId = docId, activePage = document.activePage))
+            view = view?.copy(pageIndex = document.activePage)
+        }
+        if (activeSource == source) manifest = db.manifest()
+    }
+
+    private fun applyClearPage(source: NotebookSource, docId: String, pageIndex: Int) =
+        changePage(source, docId, pageIndex, { WbOpPayload.ClearPage(it, now()) }) {
+            it.copy(strokes = emptyList(), images = emptyList())
+        }
+
+    private fun applyAddImage(source: NotebookSource, docId: String, pageIndex: Int, image: WbImage) {
+        val order = db(source).document(docId)?.pages?.getOrNull(pageIndex)?.images?.size ?: return
+        changePage(source, docId, pageIndex, { WbOpPayload.UpsertPageImage(it, image, order) }) { p ->
+            p.copy(images = p.images.filter { it.id != image.id } + image)
         }
     }
 
-    private fun applyDeleteImage(source: NotebookSource, sectionId: String, pageIndex: Int, imageId: String) {
-        db(source).deletePageImage(sectionId, imageId)
-        if (viewing(source, sectionId)) {
-            updatePage(pageIndex) { p -> p.copy(images = p.images.filter { it.id != imageId }) }
-        }
+    private fun applyUpdateImage(source: NotebookSource, msg: SyncMessage.UpdateImage) = changePage(
+        source, msg.docId, msg.pageIndex,
+        { WbOpPayload.UpdatePageImage(it, msg.imageId, msg.x, msg.y, msg.width, msg.height) },
+    ) { p ->
+        p.copy(
+            images = p.images.map {
+                if (it.id == msg.imageId) it.copy(x = msg.x, y = msg.y, width = msg.width, height = msg.height) else it
+            },
+        )
     }
 
-    private fun applySetBackground(source: NotebookSource, sectionId: String, pageIndex: Int, bg: WbPaperTemplate) {
-        db(source).setPageBackground(sectionId, pageIndex, bg)
-        if (viewing(source, sectionId)) {
-            document = document.copy(pages = document.pages.map { it.copy(background = bg) })
+    private fun applyDeleteImage(source: NotebookSource, docId: String, pageIndex: Int, imageId: String) =
+        changePage(source, docId, pageIndex, { WbOpPayload.DeletePageImage(it, imageId, now()) }) { p ->
+            p.copy(images = p.images.filter { it.id != imageId })
         }
+
+    /** All pages of a note have the same paper. */
+    private fun applySetBackground(source: NotebookSource, docId: String, bg: WbPaperTemplate) {
+        val db = db(source)
+        val pages = db.document(docId)?.pages ?: return
+        db.apply(*pages.mapIndexed { i, page -> WbOpPayload.UpsertPage(page.id, i, noteId = docId, background = bg) }.toTypedArray(), touch(docId))
+        if (viewing(source, docId)) document = document.copy(pages = document.pages.map { it.copy(background = bg) })
     }
 
-    private fun applySelectPage(source: NotebookSource, sectionId: String, pageIndex: Int) {
-        db(source).setActivePage(sectionId, pageIndex)
-        if (viewing(source, sectionId)) document = document.copy(activePage = pageIndex)
+    private fun applySelectPage(source: NotebookSource, docId: String, pageIndex: Int) {
+        db(source).apply(WbOpPayload.SetActiveState(docId = docId, activePage = pageIndex))
+        // Someone reading a problem here keeps their place.
+        if (viewing(source, docId) && view == null && pageIndex in document.pages.indices) {
+            document = document.copy(activePage = pageIndex)
+        }
     }
 
     private fun sendIfAndroid(msg: SyncMessage) {
-        if (activeSource == NotebookSource.ANDROID) server.broadcast(msg)
+        if (activeSource == NotebookSource.ANDROID) server.sendToTablet(msg)
     }
 
     private fun record(edit: Edit) {
@@ -718,20 +747,20 @@ class DesktopWhiteboardViewModel {
     // ---- UI actions -------------------------------------------------------------------------
 
     fun commitStroke(pageIndex: Int, stroke: WbStroke) {
-        if (isActiveSourceReadOnly) return
+        if (isReadOnly) return
         val page = document.pages[pageIndex]
-        applyAddStrokes(activeSource, activeSectionId, pageIndex, listOf(stroke))
+        applyAddStrokes(activeSource, activeDocId, pageIndex, listOf(stroke))
         record(Edit(page.id, listOf(stroke), emptyList()))
-        sendIfAndroid(SyncMessage.AddStrokes(activeSectionId, pageIndex, listOf(SyncStroke.fromWbStroke(stroke))))
+        sendIfAndroid(SyncMessage.AddStrokes(activeDocId, pageIndex, listOf(SyncStroke.fromWbStroke(stroke))))
     }
 
     fun eraseStrokes(pageIndex: Int, ids: Set<String>) {
-        if (isActiveSourceReadOnly) return
+        if (isReadOnly) return
         val page = document.pages[pageIndex]
         val removed = page.strokes.filter { it.id in ids }
-        applyEraseStrokes(activeSource, activeSectionId, pageIndex, ids)
+        applyEraseStrokes(activeSource, activeDocId, pageIndex, ids)
         record(Edit(page.id, emptyList(), removed))
-        sendIfAndroid(SyncMessage.EraseStrokes(activeSectionId, pageIndex, ids.toList()))
+        sendIfAndroid(SyncMessage.EraseStrokes(activeDocId, pageIndex, ids.toList()))
     }
 
     private fun applyEdit(edit: Edit, forward: Boolean) {
@@ -740,17 +769,17 @@ class DesktopWhiteboardViewModel {
         val toRemove = if (forward) edit.removed else edit.added
         if (toRemove.isNotEmpty()) {
             val ids = toRemove.map { it.id }.toSet()
-            applyEraseStrokes(activeSource, activeSectionId, pageIndex, ids)
-            sendIfAndroid(SyncMessage.EraseStrokes(activeSectionId, pageIndex, ids.toList()))
+            applyEraseStrokes(activeSource, activeDocId, pageIndex, ids)
+            sendIfAndroid(SyncMessage.EraseStrokes(activeDocId, pageIndex, ids.toList()))
         }
         if (toAdd.isNotEmpty()) {
-            applyAddStrokes(activeSource, activeSectionId, pageIndex, toAdd)
-            sendIfAndroid(SyncMessage.AddStrokes(activeSectionId, pageIndex, toAdd.map(SyncStroke::fromWbStroke)))
+            applyAddStrokes(activeSource, activeDocId, pageIndex, toAdd)
+            sendIfAndroid(SyncMessage.AddStrokes(activeDocId, pageIndex, toAdd.map(SyncStroke::fromWbStroke)))
         }
     }
 
     fun undo() {
-        if (isActiveSourceReadOnly) return
+        if (isReadOnly) return
         val h = histories[activePage.id] ?: return
         val edit = h.undo.removeLastOrNull() ?: return
         applyEdit(edit, forward = false)
@@ -759,7 +788,7 @@ class DesktopWhiteboardViewModel {
     }
 
     fun redo() {
-        if (isActiveSourceReadOnly) return
+        if (isReadOnly) return
         val h = histories[activePage.id] ?: return
         val edit = h.redo.removeLastOrNull() ?: return
         applyEdit(edit, forward = true)
@@ -768,46 +797,41 @@ class DesktopWhiteboardViewModel {
     }
 
     fun addPage() {
-        if (isActiveSourceReadOnly) return
-        val pageId = WorkspaceDb.newId("page")
+        if (isReadOnly) return
+        val pageId = newPageId()
         val bg = activePage.background
-        applyAddPage(activeSource, activeSectionId, pageId, bg)
-        sendIfAndroid(SyncMessage.AddPage(activeSectionId, pageId, bg))
+        applyAddPage(activeSource, activeDocId, pageId, bg)
+        sendIfAndroid(SyncMessage.AddPage(activeDocId, pageId, bg))
         setActivePage(document.pages.lastIndex)
     }
 
     fun deleteActivePage() {
-        if (isActiveSourceReadOnly) return
-        if (document.pages.size == 1) {
-            val i = activePageIndex
-            applyClearPage(activeSource, activeSectionId, i)
-            sendIfAndroid(SyncMessage.ClearPage(activeSectionId, i))
-            return
-        }
+        if (isReadOnly || document.pages.size == 1) return
         val i = activePageIndex
         histories.remove(activePage.id)
-        applyDeletePage(activeSource, activeSectionId, i)
-        sendIfAndroid(SyncMessage.DeletePage(activeSectionId, i))
+        applyDeletePage(activeSource, activeDocId, i)
+        sendIfAndroid(SyncMessage.DeletePage(activeDocId, i))
         historyTick++
     }
 
     fun setActivePage(index: Int) {
         val i = index.coerceIn(0, document.pages.lastIndex)
         if (i == document.activePage) return
-        if (isActiveSourceReadOnly) {
-            readOnlyPageIndex = i
+        val shown = view
+        if (shown != null) {
+            view = shown.copy(pageIndex = i)
             document = document.copy(activePage = i)
             return
         }
-        applySelectPage(activeSource, activeSectionId, i)
-        sendIfAndroid(SyncMessage.SelectPage(activeSectionId, i))
+        applySelectPage(activeSource, activeDocId, i)
+        sendIfAndroid(SyncMessage.SelectPage(activeDocId, i))
     }
 
     fun cyclePaper() {
-        if (isActiveSourceReadOnly) return
+        if (isReadOnly) return
         val bg = activePage.background.next()
-        applySetBackground(activeSource, activeSectionId, activePageIndex, bg)
-        sendIfAndroid(SyncMessage.SetBackground(activeSectionId, activePageIndex, bg))
+        applySetBackground(activeSource, activeDocId, bg)
+        sendIfAndroid(SyncMessage.SetBackground(activeDocId, activePageIndex, bg))
     }
 
     val strokeColorHex: String get() = INK_PALETTE[swatchIndex].hexFor(!isDark)
@@ -826,9 +850,7 @@ class DesktopWhiteboardViewModel {
     private fun onDeviceDatabaseLoaded(deviceName: String) {
         deviceLabel = deviceName
         store.activeSource = NotebookSource.ANDROID
-        readOnlyNotebookId = null
-        readOnlySectionId = null
-        readOnlyPageIndex = null
+        view = null
         reload()
         inFlightPdfRequests.clear()
         requestMissingSources()
@@ -841,78 +863,73 @@ class DesktopWhiteboardViewModel {
         val notebooks = m.notebooks.sortedByDescending { it.id == m.activeNotebookId }
         for (nb in notebooks) {
             val activeSha = nb.activeSource?.sha256
-            val orderedSources = nb.pdfSources.sortedByDescending { it.sha256 == activeSha }
+            val orderedSources = nb.sources.sortedByDescending { it.sha256 == activeSha }
             for (src in orderedSources) {
                 val sha = src.sha256
                 if (sha.isBlank()) continue
                 val target = File(pdfsDir, "$sha.pdf")
                 if (!target.exists() && sha !in inFlightPdfRequests) {
                     inFlightPdfRequests.add(sha)
-                    server.broadcast(SyncMessage.RequestSource(nb.id, sha))
+                    server.sendToTablet(SyncMessage.RequestSource(nb.id, sha))
                 }
             }
         }
     }
 
-    private fun onRemoteMessage(msg: SyncMessage) {
+    internal fun onRemoteMessage(msg: SyncMessage) {
         val src = NotebookSource.ANDROID
+        val device = store.device ?: return
         when (msg) {
-            is SyncMessage.SelectSection -> if (activeSource == src) {
-                store.device!!.setActive(msg.notebookId, msg.sectionId)
-                reload()
+            is SyncMessage.SelectNote -> {
+                device.apply(WbOpPayload.SetActiveState(activeNotebookId = msg.notebookId, activeNoteId = msg.noteId))
+                if (activeSource == src && view == null) reload()
             }
             is SyncMessage.StrokeBegin -> remoteStrokes = remoteStrokes + (
                 msg.strokeId to RemoteStroke(
-                    msg.sectionId, msg.pageIndex, msg.tool, msg.color, msg.size, listOf(msg.point.toWbPoint()),
+                    msg.docId, msg.pageIndex, msg.tool, msg.color, msg.size, listOf(msg.point.toWbPoint()),
                 )
                 )
             is SyncMessage.StrokePoints -> remoteStrokes[msg.strokeId]?.let { s ->
                 remoteStrokes = remoteStrokes + (msg.strokeId to s.copy(points = s.points + msg.points.map(SyncPoint::toWbPoint)))
             }
             is SyncMessage.AddStrokes -> {
-                applyAddStrokes(src, msg.sectionId, msg.pageIndex, msg.strokes.map(SyncStroke::toWbStroke))
+                applyAddStrokes(src, msg.docId, msg.pageIndex, msg.strokes.map(SyncStroke::toWbStroke))
                 remoteStrokes = remoteStrokes.filterKeys { it !in msg.strokes.map(SyncStroke::id) }
             }
-            is SyncMessage.EraseStrokes -> applyEraseStrokes(src, msg.sectionId, msg.pageIndex, msg.strokeIds.toSet())
-            is SyncMessage.AddPage -> applyAddPage(src, msg.sectionId, msg.pageId, msg.background)
-            is SyncMessage.DeletePage -> applyDeletePage(src, msg.sectionId, msg.pageIndex)
-            is SyncMessage.SelectPage -> applySelectPage(src, msg.sectionId, msg.pageIndex)
-            is SyncMessage.ClearPage -> applyClearPage(src, msg.sectionId, msg.pageIndex)
-            is SyncMessage.SetBackground -> applySetBackground(src, msg.sectionId, msg.pageIndex, msg.background)
+            is SyncMessage.EraseStrokes -> applyEraseStrokes(src, msg.docId, msg.pageIndex, msg.strokeIds.toSet())
+            is SyncMessage.AddPage -> applyAddPage(src, msg.docId, msg.pageId, msg.background)
+            is SyncMessage.DeletePage -> applyDeletePage(src, msg.docId, msg.pageIndex)
+            is SyncMessage.SelectPage -> applySelectPage(src, msg.docId, msg.pageIndex)
+            is SyncMessage.ClearPage -> applyClearPage(src, msg.docId, msg.pageIndex)
+            is SyncMessage.SetBackground -> applySetBackground(src, msg.docId, msg.background)
             is SyncMessage.SetNotebookPath -> {
-                store.device!!.setNotebookPath(msg.notebookId, msg.workDir)
-                if (activeSource == src) manifest = store.device!!.manifest()
+                device.setNotebookPath(msg.notebookId, msg.workDir)
+                if (activeSource == src) manifest = device.manifest()
             }
-            is SyncMessage.AddImage -> applyAddImage(src, msg.sectionId, msg.pageIndex, msg.image)
-            is SyncMessage.UpdateImage -> applyUpdateImage(
-                src, msg.sectionId, msg.pageIndex, msg.imageId, msg.x, msg.y, msg.width, msg.height,
-            )
-            is SyncMessage.DeleteImage -> applyDeleteImage(src, msg.sectionId, msg.pageIndex, msg.imageId)
+            is SyncMessage.AddImage -> applyAddImage(src, msg.docId, msg.pageIndex, msg.image)
+            is SyncMessage.UpdateImage -> applyUpdateImage(src, msg)
+            is SyncMessage.DeleteImage -> applyDeleteImage(src, msg.docId, msg.pageIndex, msg.imageId)
             is SyncMessage.SyncNotebookSources -> {
-                store.device!!.syncNotebookSources(
-                    msg.notebookId,
-                    msg.sources,
-                    msg.activeSourceSha256,
-                )
-                if (activeSource == src) manifest = store.device!!.manifest()
+                device.setNotebookSources(msg.notebookId, msg.sources, msg.activeSourceSha256)
+                if (activeSource == src) manifest = device.manifest()
                 requestMissingSources()
             }
             is SyncMessage.SetTheme -> isDark = msg.theme == "dark"
             is SyncMessage.OpenQalc -> {
-                val notebooks = (store.device?.manifest() ?: manifest).notebooks
+                val notebooks = device.manifest().notebooks
                 val matched = notebooks.firstOrNull { it.name == msg.notebookName }
                 val resolvedPath = msg.notebookPath.ifBlank {
                     (matched ?: notebooks.firstOrNull { it.id == activeNotebookId })?.workDir.orEmpty()
                 }
-                val error = QalcLauncher.open(deviceLabel, msg.notebookName, msg.sectionName, msg.pageIndex, resolvedPath)
+                val error = QalcLauncher.open(deviceLabel, msg.notebookName, msg.noteName, msg.pageIndex, resolvedPath)
                 if (error != null) {
                     qalcError = error
-                    server.broadcast(SyncMessage.QalcError(error))
+                    server.sendToTablet(SyncMessage.QalcError(error))
                 } else {
                     qalcError = null
                 }
             }
-            // Notebook/section structure changes arrive with the next full database presync.
+            // Changes of notebooks, notes and items arrive with the next full database presync.
             else -> Unit
         }
     }

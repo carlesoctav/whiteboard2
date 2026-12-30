@@ -50,6 +50,7 @@ import com.whiteboard2.ui.connect.InternetSyncCallbacks
 import com.whiteboard2.ui.connect.InternetSyncModal
 import com.whiteboard2.ui.connect.MirrorModalMode
 import com.whiteboard2.ui.connect.MirrorToDesktopModal
+import com.whiteboard2.ui.notebook.DeletedPagesDialog
 import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardTheme
@@ -67,14 +68,17 @@ fun main() = application {
     var showMirror by remember { mutableStateOf(false) }
     var showInternetSync by remember { mutableStateOf(false) }
     var showDeletePageConfirm by remember { mutableStateOf(false) }
-    DisposableEffect(Unit) { onDispose { vm.shutdown() } }
+    DisposableEffect(Unit) {
+        vm.start()
+        onDispose { vm.shutdown() }
+    }
 
     Window(
         onCloseRequest = {
             vm.shutdown()
             exitApplication()
         },
-        title = "Whiteboard 2",
+        title = "2Sigma",
         state = rememberWindowState(size = DpSize(1280.dp, 860.dp)),
         onPreviewKeyEvent = { ev ->
             if (ev.type != KeyEventType.KeyDown || showNotebooks || showMirror || showInternetSync || showDeletePageConfirm) {
@@ -82,19 +86,19 @@ fun main() = application {
             }
             when {
                 ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Z -> {
-                    if (!vm.isActiveSourceReadOnly) vm.redo(); true
+                    if (!vm.isReadOnly) vm.redo(); true
                 }
                 ev.isCtrlPressed && ev.key == Key.Z -> {
-                    if (!vm.isActiveSourceReadOnly) vm.undo(); true
+                    if (!vm.isReadOnly) vm.undo(); true
                 }
                 !ev.isCtrlPressed && ev.key == Key.One -> {
-                    if (!vm.isActiveSourceReadOnly) vm.tool = WbTool.PEN; true
+                    if (!vm.isReadOnly) vm.tool = WbTool.PEN; true
                 }
                 !ev.isCtrlPressed && ev.key == Key.Two -> {
-                    if (!vm.isActiveSourceReadOnly) vm.tool = WbTool.HIGHLIGHTER; true
+                    if (!vm.isReadOnly) vm.tool = WbTool.HIGHLIGHTER; true
                 }
                 !ev.isCtrlPressed && ev.key == Key.Three -> {
-                    if (!vm.isActiveSourceReadOnly) vm.tool = WbTool.ERASER; true
+                    if (!vm.isReadOnly) vm.tool = WbTool.ERASER; true
                 }
                 ev.key == Key.PageUp -> {
                     vm.setActivePage(vm.activePageIndex - 1); true
@@ -139,12 +143,13 @@ private fun DesktopWhiteboardApp(
 
     val ext = LocalWhiteboardColors.current
     val clipboard = LocalClipboardManager.current
+    var deletedPagesOf by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     fun saveActivePagePng() {
         val chooser = JFileChooser().apply {
             dialogTitle = "Export Page as PNG"
             fileFilter = FileNameExtensionFilter("PNG Image", "png")
-            selectedFile = File("whiteboard-page-${vm.activePageIndex + 1}.png")
+            selectedFile = File("2sigma-page-${vm.activePageIndex + 1}.png")
         }
         if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
             val f = chooser.selectedFile.let { if (it.name.endsWith(".png", ignoreCase = true)) it else File("${it.path}.png") }
@@ -206,7 +211,7 @@ private fun DesktopWhiteboardApp(
         )
 
         CanvasToolbar(
-            notebookSectionLabel = vm.sectionLabel,
+            title = vm.title,
             isVisible = true,
             activeTool = vm.tool,
             activeSwatchIndex = vm.swatchIndex,
@@ -219,17 +224,20 @@ private fun DesktopWhiteboardApp(
             isDark = vm.isDark,
             isExporting = false,
             syncState = vm.syncState,
-            onOpenNotebooks = { onShowNotebooksChange(true) },
-            onSelectTool = { if (!vm.isActiveSourceReadOnly) vm.tool = it },
-            onSelectSwatch = { if (!vm.isActiveSourceReadOnly) vm.swatchIndex = it },
-            onSelectSize = { if (!vm.isActiveSourceReadOnly) vm.sizeIndex = it },
+            onOpenNotebooks = {
+                vm.refreshNotebooks()
+                onShowNotebooksChange(true)
+            },
+            onSelectTool = { if (!vm.isReadOnly) vm.tool = it },
+            onSelectSwatch = { if (!vm.isReadOnly) vm.swatchIndex = it },
+            onSelectSize = { if (!vm.isReadOnly) vm.sizeIndex = it },
             onUndo = { vm.undo() },
             onRedo = { vm.redo() },
             onCyclePaper = { vm.cyclePaper() },
             onPrevPage = { vm.setActivePage(vm.activePageIndex - 1) },
             onNextPage = { vm.setActivePage(vm.activePageIndex + 1) },
             onAddPage = { vm.addPage() },
-            onRequestDeletePage = { if (!vm.isActiveSourceReadOnly) onShowDeletePageConfirmChange(true) },
+            onRequestDeletePage = { if (!vm.isReadOnly) onShowDeletePageConfirmChange(true) },
             onExportPng = ::saveActivePagePng,
             onOpenMirror = { onShowMirrorChange(true) },
             onOpenInternetSync = { onShowInternetSyncChange(true) },
@@ -245,23 +253,38 @@ private fun DesktopWhiteboardApp(
             NotebookLibrary(
                 notebooks = vm.manifest.notebooks,
                 activeNotebookId = vm.activeNotebookId,
-                activeSectionId = vm.activeSectionId,
+                activeNoteId = vm.activeNoteId,
+                activeProblemId = vm.activeProblemId,
                 syncState = vm.effectiveSyncState,
-                onSelectSection = { nbId, secId ->
-                    vm.selectSection(nbId, secId)
+                onSelectNote = { nbId, noteId ->
+                    vm.selectNote(nbId, noteId)
+                    onShowNotebooksChange(false)
+                },
+                onSelectProblem = { nbId, problem ->
+                    vm.selectProblem(nbId, problem)
                     onShowNotebooksChange(false)
                 },
                 onCreateNotebook = { name, color, workDir -> vm.createNotebook(name, color, workDir) },
                 onSetNotebookPath = { nbId, workDir -> vm.setNotebookPath(nbId, workDir) },
                 onDeleteNotebook = { vm.deleteNotebook(it) },
-                onCreateSection = { nbId, name -> vm.createSection(nbId, name) },
-                onDeleteSection = { nbId, secId -> vm.deleteSection(nbId, secId) },
+                onCreateNote = { nbId, name, type -> vm.createNote(nbId, name, type) },
+                onDeleteNote = { nbId, noteId -> vm.deleteNote(nbId, noteId) },
+                onShowDeletedPages = if (vm.canRestorePages) ({ docId, title -> deletedPagesOf = docId to title }) else null,
                 onDismiss = { onShowNotebooksChange(false) },
                 showSourceSwitcher = true,
                 selectedSource = vm.activeSource,
                 onSelectSource = { vm.selectSource(it) },
                 onPickPath = ::pickNotebookFolder,
                 readOnly = vm.isActiveSourceReadOnly,
+            )
+        }
+
+        deletedPagesOf?.let { (docId, title) ->
+            DeletedPagesDialog(
+                title = title,
+                pages = remember(docId, vm.manifest) { vm.deletedPages(docId) },
+                onRestore = vm::restorePage,
+                onDismiss = { deletedPagesOf = null },
             )
         }
 
@@ -298,7 +321,7 @@ private fun DesktopWhiteboardApp(
             )
         }
 
-        if (vm.isActiveSourceReadOnly) {
+        if (vm.isReadOnly) {
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -321,7 +344,7 @@ private fun DesktopWhiteboardApp(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "Read-only mirror (writer: ${vm.remoteWriterName})",
+                        text = if (vm.isActiveSourceReadOnly) "Read-only mirror (writer: ${vm.remoteWriterName})" else "Read-only problem",
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }

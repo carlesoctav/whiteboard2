@@ -1,15 +1,10 @@
 package com.whiteboard2.app.sync
 
-import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
-import com.whiteboard2.app.course.CourseFiles
-import com.whiteboard2.app.course.courseArrivalMessage
-import com.whiteboard2.app.course.isCourseKind
 import com.whiteboard2.app.data.AndroidWhiteboardStore
+import com.whiteboard2.app.data.BadHubOpException
 import com.whiteboard2.app.data.sha256Hex
-import com.whiteboard2.course.COURSE_CONTENT_TYPE
-import com.whiteboard2.course.KIND_COURSE_CHAPTER
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.sync.wire.BlobCompleteRequest
 import com.whiteboard2.sync.wire.BlobDeclareRequest
@@ -23,6 +18,7 @@ import com.whiteboard2.sync.wire.DeviceListResponse
 import com.whiteboard2.sync.wire.DeviceRole
 import com.whiteboard2.sync.wire.EpochTransitionResponse
 import com.whiteboard2.sync.wire.HandoffRequest
+import com.whiteboard2.sync.wire.INTERNET_SYNC_PROTOCOL_VERSION
 import com.whiteboard2.sync.wire.InternetSyncJson
 import com.whiteboard2.sync.wire.InvitationCodec
 import com.whiteboard2.sync.wire.InvitationKind
@@ -38,9 +34,9 @@ import com.whiteboard2.sync.wire.SetupClaimRequest
 import com.whiteboard2.sync.wire.SetupClaimResponse
 import com.whiteboard2.sync.wire.SourceOpEnvelope
 import com.whiteboard2.sync.wire.SourceOpType
-import com.whiteboard2.sync.wire.SourcePullResponse
 import com.whiteboard2.sync.wire.SyncErrorBody
 import com.whiteboard2.sync.wire.SyncErrorCode
+import com.whiteboard2.sync.wire.SyncFeaturesResponse
 import com.whiteboard2.sync.wire.SyncPaths
 import com.whiteboard2.sync.wire.SyncSseEvent
 import com.whiteboard2.sync.wire.TailAppendItem
@@ -65,6 +61,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -133,6 +136,26 @@ class SyncHttpException(
 
 /** The server answered, but the blob is gone or damaged. Trying again gives the same answer. */
 private class BadBlobException(message: String) : IOException(message)
+
+/** The server runs a version that doesn't know notes and problems. */
+class OldServerException : IOException("Update the server")
+
+/** One op of a pull, or null in [op] when this version of the app can't read it. */
+internal class PulledOp(val sourceSeq: Long, val op: SourceOpEnvelope?)
+
+/** Reads the ops one by one, so that one that is unreadable doesn't take the others with it. */
+internal fun decodeHubPull(body: String): Pair<List<PulledOp>, Boolean> {
+    val json = InternetSyncJson.parseToJsonElement(body).jsonObject
+    val ops = json.getValue("ops").jsonArray.map { element ->
+        val op = try {
+            InternetSyncJson.decodeFromJsonElement(SourceOpEnvelope.serializer(), element)
+        } catch (_: SerializationException) {
+            null
+        }
+        PulledOp((element as JsonObject).getValue("source_seq").jsonPrimitive.long, op)
+    }
+    return ops to (json["has_more"]?.jsonPrimitive?.boolean ?: false)
+}
 
 /**
  * Private SharedPreferences store for Internet Sync credentials (`wb2_internet_sync`).
@@ -210,14 +233,17 @@ class InternetSyncCredentialStore(private val prefs: SharedPreferences) {
  * - Debounces stroke ops 350ms after pen-up; pushes structural/PDF ops immediately.
  * - Reconciles uncertain network errors via `POST /sync/v1/tail/resolve`.
  * - On `409 STALE_WRITER_EPOCH`: immediately halts push, surfaces demoted warning, preserves local DB untouched.
- * - Subscribes to SSE `/sync/v1/events` and pulls hub-managed sources ONLY (`/sync/v1/sources/pull`, never strokes).
+ * - Subscribes to SSE `/sync/v1/events` and pulls what the hub added for the AI (`/sync/v1/sources/pull`, never strokes).
+ *   It then goes back to the server as an op of this writer.
+ * - Sends nothing to a server older than protocol 2. The outbox waits until the server is updated.
  * - Chunked 4 MiB upload for baseline snapshot, attached PDFs, and `page_images`.
  */
 class InternetWriterSyncClient(
-    context: Context,
+    prefs: SharedPreferences,
+    private val pdfsDir: File,
+    private val cacheDir: File,
     private val store: AndroidWhiteboardStore,
     private val deviceName: String,
-    private val courseFiles: CourseFiles,
     private val onManifestUpdated: (NotebookManifest) -> Unit = {},
     private val onToast: (String) -> Unit = {},
     private val httpClient: OkHttpClient = defaultHttpClient(),
@@ -225,12 +251,7 @@ class InternetWriterSyncClient(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val chunkSizeBytes: Int = DEFAULT_BLOB_CHUNK_BYTES,
 ) {
-    private val appContext = context.applicationContext
-    private val pdfsDir = File(appContext.filesDir, "pdfs")
-    private val cacheDir = appContext.cacheDir
-    private val credentialStore = InternetSyncCredentialStore(
-        appContext.getSharedPreferences(INTERNET_SYNC_PREFS_NAME, Context.MODE_PRIVATE),
-    )
+    private val credentialStore = InternetSyncCredentialStore(prefs)
 
     private val pushMutex = Mutex()
     private val sourceMutex = Mutex()
@@ -253,8 +274,15 @@ class InternetWriterSyncClient(
     @Volatile
     private var activeSseCall: Call? = null
 
+    /** The server that is known to be new enough. */
+    @Volatile
+    private var checkedOrigin: String? = null
+    private var toldToUpdateServer = false
+
+    private val onOutboxAppended: (String) -> Unit = ::schedulePushForOpType
+
     init {
-        store.onOutboxAppended = ::schedulePushForOpType
+        store.onOutboxAppended = onOutboxAppended
         val initial = _state.value.credentials
         store.recordOutboxOps = initial.isPaired && initial.role == DeviceRole.WRITER
         if (initial.isPaired) {
@@ -297,7 +325,8 @@ class InternetWriterSyncClient(
     }
 
     fun close() {
-        store.onOutboxAppended = null
+        // The next client may have started already.
+        if (store.onOutboxAppended === onOutboxAppended) store.onOutboxAppended = null
         pauseForBackground()
         invitePollJob?.cancel()
         debouncePushJob?.cancel()
@@ -323,6 +352,7 @@ class InternetWriterSyncClient(
 
         setBusy(true, clearError = true)
         try {
+            requireNewServer(decoded.server)
             val resp = postJson(
                 url = "${decoded.server}${SyncPaths.BOOTSTRAP_CLAIM}",
                 token = null,
@@ -525,7 +555,12 @@ class InternetWriterSyncClient(
 
             var totalPushed = 0
             while (true) {
-                val batch = store.peekOutbox(TAIL_BATCH_SIZE)
+                val batch = try {
+                    store.peekOutbox(TAIL_BATCH_SIZE).also { if (it.isNotEmpty()) requireNewServer(creds.serverOrigin) }
+                } catch (e: Exception) {
+                    recordError(e)
+                    throw e
+                }
                 if (batch.isEmpty()) break
 
                 val reqBody = TailAppendRequest(
@@ -600,6 +635,26 @@ class InternetWriterSyncClient(
             }
             totalPushed
         }
+    }
+
+    /** Throws [OldServerException] when the server must be updated first, and tells the user once. */
+    private fun requireNewServer(origin: String) {
+        if (checkedOrigin == origin) return
+        val version = try {
+            getJson("$origin${SyncPaths.FEATURES}", token = null, SyncFeaturesResponse.serializer()).protocolVersion
+        } catch (e: SyncHttpException) {
+            if (e.code != 404) throw e
+            1
+        }
+        if (version >= INTERNET_SYNC_PROTOCOL_VERSION) {
+            checkedOrigin = origin
+            return
+        }
+        if (!toldToUpdateServer) {
+            toldToUpdateServer = true
+            onToast("Update the server. Your notes are safe here and will sync after that.")
+        }
+        throw OldServerException()
     }
 
     private fun reconcileOutboxWithResolve(
@@ -729,11 +784,10 @@ class InternetWriterSyncClient(
         if (bytes.size > 12 && String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP") "image/webp" else "image/png"
 
     private fun uploadAllExistingBlobsAsync(creds: InternetSyncCredentials) {
-        for ((sha, kind) in store.listAllSourceBlobs()) {
-            val file = if (isCourseKind(kind)) courseFiles.file(sha) else File(pdfsDir, "$sha.pdf")
-            val contentType = if (isCourseKind(kind)) COURSE_CONTENT_TYPE else "application/pdf"
+        for (sha in store.listAllSourceBlobs()) {
+            val file = File(pdfsDir, "$sha.pdf")
             if (file.isFile) {
-                runCatching { uploadBlobFile(creds, sha, contentType, file) }
+                runCatching { uploadBlobFile(creds, sha, "application/pdf", file) }
             }
         }
         for (img in store.listAllPageImageBlobs()) {
@@ -836,7 +890,7 @@ class InternetWriterSyncClient(
     }
 
     // ---------------------------------------------------------------------------------------
-    // Hub-Managed Source Pull (Sources ONLY — never strokes!) + SSE Events
+    // What the hub added for the AI (never strokes) + SSE Events
     // ---------------------------------------------------------------------------------------
 
     private fun startSseLoop() {
@@ -953,99 +1007,44 @@ class InternetWriterSyncClient(
             if (!creds.isPaired) return@withLock 0
 
             var applied = 0
-            while (true) {
-                val resp = getJson(
-                    url = "${creds.serverOrigin}${SyncPaths.SOURCES_PULL}?after=${creds.lastSourceSeq}",
-                    token = creds.deviceToken,
-                    respSerializer = SourcePullResponse.serializer(),
-                )
-                if (resp.ops.isEmpty()) break
-
-                var maxSeq = creds.lastSourceSeq
-                var lastManifest: NotebookManifest? = null
-                var failure: Throwable? = null
-                for (op in resp.ops) {
+            var skipped = 0
+            try {
+                while (true) {
+                    val (ops, hasMore) = decodeHubPull(
+                        getText("${creds.serverOrigin}${SyncPaths.SOURCES_PULL}?after=${creds.lastSourceSeq}", creds.deviceToken),
+                    )
+                    if (ops.isEmpty()) break
+                    var maxSeq = creds.lastSourceSeq
+                    var manifest: NotebookManifest? = null
                     try {
-                        lastManifest = applyHubSourceOp(creds, op) ?: lastManifest
-                    } catch (t: Throwable) {
-                        failure = t // Tried again on the next pull. What came before it is kept.
-                        break
+                        for (pulled in ops) {
+                            try {
+                                val op = pulled.op ?: throw BadHubOpException("Op ${pulled.sourceSeq} is unreadable")
+                                if (op.opType == SourceOpType.ATTACH_SOURCE && op.kind == "pdf") {
+                                    downloadBlobIfMissing(creds, op.sha256, File(pdfsDir, "${op.sha256}.pdf"))
+                                }
+                                manifest = store.applyHub(op)
+                                applied += 1
+                            } catch (_: BadHubOpException) {
+                                skipped += 1
+                            } catch (_: BadBlobException) {
+                                skipped += 1
+                            }
+                            // Anything else, such as no network, stops here: the next pull tries this op again.
+                            maxSeq = maxOf(maxSeq, pulled.sourceSeq)
+                        }
+                    } finally {
+                        creds = credentialStore.updateSeqs(lastSourceSeq = maxSeq)
+                        _state.update { it.copy(credentials = creds) }
+                        manifest?.let(onManifestUpdated)
                     }
-                    if (op.sourceSeq > maxSeq) maxSeq = op.sourceSeq
-                    applied += 1
+                    if (!hasMore) break
                 }
-                creds = credentialStore.updateSeqs(lastSourceSeq = maxSeq)
-                _state.update { it.copy(credentials = creds) }
-                if (lastManifest != null) {
-                    onManifestUpdated(lastManifest)
-                }
-                if (failure != null) throw failure
-                if (!resp.hasMore) break
+            } finally {
+                if (skipped > 0) onToast("Couldn't add something from Claude. Ask Claude to send it again.")
             }
             applied
         }
-    }
-
-    /** Null when the op was skipped. */
-    private fun applyHubSourceOp(creds: InternetSyncCredentials, op: SourceOpEnvelope): NotebookManifest? {
-        return when (op.opType) {
-            SourceOpType.CREATE_NOTEBOOK -> {
-                store.mergeHubNotebook(
-                    id = op.notebookId,
-                    name = op.name,
-                    color = op.color,
-                    origin = op.origin,
-                )
-            }
-            SourceOpType.ATTACH_SOURCE -> if (isCourseKind(op.kind)) {
-                attachCourseBlob(creds, op)
-            } else {
-                downloadBlobIfMissing(creds, op.sha256, File(pdfsDir, "${op.sha256}.pdf"))
-                store.mergeHubSource(
-                    notebookId = op.notebookId,
-                    sha256 = op.sha256,
-                    name = op.filename,
-                    kind = op.kind,
-                    pageCount = op.pageCount,
-                    origin = op.origin,
-                    externalSourceId = op.externalSourceId,
-                    externalUrl = op.externalUrl,
-                )
-            }
-        }
-    }
-
-    /**
-     * Adds a chapter or check. One that is gone or can't be read is skipped with a message, so it
-     * never holds back later ops. The version that was here before then stays.
-     */
-    private fun attachCourseBlob(creds: InternetSyncCredentials, op: SourceOpEnvelope): NotebookManifest? {
-        val usable = try {
-            downloadBlobIfMissing(creds, op.sha256, courseFiles.file(op.sha256))
-            courseFiles.isReadable(op.sha256, op.kind)
-        } catch (_: BadBlobException) {
-            false
-        }
-        if (!usable) {
-            val what = if (op.kind == KIND_COURSE_CHAPTER) "chapter" else "check result"
-            onToast("Couldn't read a new $what. Ask Claude to send it again.")
-            return null
-        }
-        val before = store.loadManifest().notebooks.firstOrNull { it.id == op.notebookId }
-        val manifest = store.mergeHubSource(
-            notebookId = op.notebookId,
-            sha256 = op.sha256,
-            name = op.filename,
-            kind = op.kind,
-            pageCount = op.pageCount,
-            origin = op.origin,
-            externalSourceId = op.externalSourceId,
-            externalUrl = op.externalUrl,
-        )
-        if (before != null) {
-            courseArrivalMessage(courseFiles, before.sources, op.kind, op.sha256, op.externalSourceId)?.let(onToast)
-        }
-        return manifest
     }
 
     private fun downloadBlobIfMissing(creds: InternetSyncCredentials, sha256: String, destFile: File) {
@@ -1208,6 +1207,7 @@ class InternetWriterSyncClient(
             val creds = requirePaired()
             setBusy(true, clearError = true)
             try {
+                requireNewServer(creds.serverOrigin)
                 val resp = postJson(
                     url = "${creds.serverOrigin}${SyncPaths.PROMOTE}",
                     token = creds.deviceToken,
@@ -1432,13 +1432,15 @@ class InternetWriterSyncClient(
         url: String,
         token: String?,
         respSerializer: KSerializer<Resp>,
-    ): Resp {
+    ): Resp = InternetSyncJson.decodeFromString(respSerializer, getText(url, token))
+
+    private fun getText(url: String, token: String?): String {
         val builder = Request.Builder().url(url).get()
         if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
         return httpClient.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) throw parseHttpError(response.code, text)
-            InternetSyncJson.decodeFromString(respSerializer, text)
+            text
         }
     }
 

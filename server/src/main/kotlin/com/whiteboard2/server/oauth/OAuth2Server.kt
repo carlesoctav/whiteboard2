@@ -41,13 +41,19 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.io.encoding.Base64
 
+/** Sees the notes, problems and PDFs. */
+const val SCOPE_READ = "wb:read"
+
+/** Adds notebooks, notes, problems, marks and PDFs. The name is older than all but the last. */
+const val SCOPE_WRITE = "wb:sources"
+
 @Serializable
 data class ProtectedResourceMetadata(
     val resource: String,
     @SerialName("authorization_servers")
     val authorizationServers: List<String>,
     @SerialName("scopes_supported")
-    val scopesSupported: List<String> = listOf("wb:read", "wb:sources"),
+    val scopesSupported: List<String> = listOf(SCOPE_READ, SCOPE_WRITE),
     @SerialName("bearer_methods_supported")
     val bearerMethodsSupported: List<String> = listOf("header"),
 )
@@ -70,7 +76,7 @@ data class AuthorizationServerMetadata(
     @SerialName("token_endpoint_auth_methods_supported")
     val tokenEndpointAuthMethodsSupported: List<String> = listOf("none", "client_secret_post", "client_secret_basic"),
     @SerialName("scopes_supported")
-    val scopesSupported: List<String> = listOf("wb:read", "wb:sources"),
+    val scopesSupported: List<String> = listOf(SCOPE_READ, SCOPE_WRITE),
     @SerialName("client_id_metadata_document_supported")
     val clientIdMetadataDocumentSupported: Boolean = true,
 )
@@ -318,7 +324,7 @@ class OAuth2Server(
             val codeChallenge = q["code_challenge"].orEmpty()
             val codeChallengeMethod = q["code_challenge_method"].orEmpty()
             val state = q["state"].orEmpty()
-            val scope = q["scope"].orEmpty().ifBlank { "wb:read wb:sources" }
+            val scope = q["scope"].orEmpty().ifBlank { "$SCOPE_READ $SCOPE_WRITE" }
             val resource = q["resource"].orEmpty().ifBlank { mcpResourceUrl }
 
             val err = validateAuthorizeParams(responseType, clientId, redirectUri, codeChallenge, codeChallengeMethod, resource)
@@ -346,7 +352,7 @@ class OAuth2Server(
             val redirectUri = form["redirect_uri"].orEmpty()
             val codeChallenge = form["code_challenge"].orEmpty()
             val state = form["state"].orEmpty()
-            val scope = form["scope"].orEmpty().ifBlank { "wb:read wb:sources" }
+            val scope = form["scope"].orEmpty().ifBlank { "$SCOPE_READ $SCOPE_WRITE" }
             val resource = form["resource"].orEmpty().ifBlank { mcpResourceUrl }
             val passphrase = form["passphrase"].orEmpty()
             val action = form["action"].orEmpty()
@@ -458,7 +464,7 @@ class OAuth2Server(
             return McpPrincipal(
                 subject = "owner",
                 clientId = "pat",
-                scopes = setOf("wb:read", "wb:sources"),
+                scopes = setOf(SCOPE_READ, SCOPE_WRITE),
                 tenantId = tid,
                 vaultId = vid,
             )
@@ -500,7 +506,7 @@ class OAuth2Server(
 
     fun mintAccessTokenForTest(
         clientId: String = "test",
-        scope: String = "wb:read wb:sources",
+        scope: String = "$SCOPE_READ $SCOPE_WRITE",
         subject: String = "owner",
         tenantId: String = defaultTenantId,
         vaultId: String = defaultVaultId,
@@ -688,7 +694,7 @@ class OAuth2Server(
     fun mintAccessToken(
         clientId: String,
         resource: String = mcpResourceUrl,
-        scope: String = "wb:read wb:sources",
+        scope: String = "$SCOPE_READ $SCOPE_WRITE",
         ttlSeconds: Long = 3600L,
         subject: String = "owner",
         tenantId: String = defaultTenantId,
@@ -976,7 +982,7 @@ class OAuth2Server(
         <head>
           <meta charset="utf-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1" />
-          <title>Authorize Whiteboard2 MCP</title>
+          <title>Connect to 2Sigma</title>
           <style>
             body { font-family: system-ui, sans-serif; background: #111214; color: #eceef2; display: flex; justify-content: center; padding: 48px 16px; }
             .card { background: #1b1d22; border: 1px solid #2e333d; border-radius: 12px; max-width: 420px; width: 100%; padding: 24px; }
@@ -992,8 +998,8 @@ class OAuth2Server(
         </head>
         <body>
           <div class="card">
-            <h1>Authorize Whiteboard2 MCP</h1>
-            <p><strong>${htmlEsc(clientName)}</strong> requests access (<code>${htmlEsc(scope)}</code>) to your synced Whiteboard2 notebooks.</p>
+            <h1>Connect to 2Sigma</h1>
+            <p><strong>${htmlEsc(clientName)}</strong> wants to use your 2Sigma notebooks. It will be able to ${if (SCOPE_WRITE in scope.split(" ")) "read them, and add notebooks, PDFs, notes, problems and marks" else "read them"}. It can't change your handwriting.</p>
             ${if (error != null) "<div class=\"err\">${htmlEsc(error)}</div>" else ""}
             <form method="post" action="/oauth/authorize">
               <input type="hidden" name="client_id" value="${htmlEsc(clientId)}" />

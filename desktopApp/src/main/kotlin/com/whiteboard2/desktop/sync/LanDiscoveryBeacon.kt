@@ -38,7 +38,7 @@ class LanDiscoveryBeacon(
         }
         socket = sock
 
-        val hostname = runCatching { InetAddress.getLocalHost().hostName }.getOrDefault("Whiteboard Desktop")
+        val hostname = runCatching { InetAddress.getLocalHost().hostName }.getOrDefault("2Sigma")
         val payload = "$DISCOVERY_MAGIC|$hostname|$syncPort".toByteArray(Charsets.UTF_8)
 
         thread(isDaemon = true, name = "lan-discovery-beacon") {

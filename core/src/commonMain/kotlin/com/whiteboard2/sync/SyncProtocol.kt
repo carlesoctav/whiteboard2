@@ -1,6 +1,7 @@
 package com.whiteboard2.sync
 
 import com.whiteboard2.model.DEFAULT_PORTRAIT_SHEET_HEIGHT
+import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbDocument
@@ -219,6 +220,7 @@ sealed interface SyncMessage {
         @SerialName("notebook_id")
         val notebookId: String,
         val name: String,
+        val type: NoteType = NoteType.NOTE,
     ) : SyncMessage
 
     @Serializable

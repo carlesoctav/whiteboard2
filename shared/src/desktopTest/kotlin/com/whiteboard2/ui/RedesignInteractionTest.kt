@@ -16,8 +16,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.Notebook
-import com.whiteboard2.model.SectionMeta
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbTool
@@ -38,7 +38,7 @@ class RedesignInteractionTest {
 
     @Composable
     private fun Toolbar() = CanvasToolbar(
-        notebookSectionLabel = "Notes",
+        title = "Notes",
         isVisible = true,
         activeTool = WbTool.PEN,
         activeSwatchIndex = 0,
@@ -71,14 +71,16 @@ class RedesignInteractionTest {
     private fun Library(notebooks: List<Notebook>) = NotebookLibrary(
         notebooks = notebooks,
         activeNotebookId = "a",
-        activeSectionId = "a1",
+        activeNoteId = "a1",
+        activeProblemId = null,
         syncState = SyncConnectionState.Disconnected(),
-        onSelectSection = { nb, sec -> events += "open $nb/$sec" },
+        onSelectNote = { nb, note -> events += "open $nb/$note" },
+        onSelectProblem = { _, _ -> },
         onCreateNotebook = { _, _, _ -> },
         onSetNotebookPath = { _, _ -> },
         onDeleteNotebook = { events += "delete $it" },
-        onCreateSection = { _, _ -> },
-        onDeleteSection = { _, _ -> },
+        onCreateNote = { _, _, _ -> },
+        onDeleteNote = { _, _ -> },
         onDismiss = {},
         onAddSource = { events += "add pdf to $it" },
         onOpenSource = { nb, sha -> events += "open pdf $nb/$sha" },
@@ -86,7 +88,7 @@ class RedesignInteractionTest {
     )
 
     private fun notebook(id: String, name: String) =
-        Notebook(id, name, sections = listOf(SectionMeta("${id}1", id, "$name section")))
+        Notebook(id, name, notes = listOf(NoteMeta("${id}1", id, "$name note")))
 
     @Test
     fun pickingAColorReportsItAndClosesThePopup() = runComposeUiTest {
@@ -113,11 +115,11 @@ class RedesignInteractionTest {
     }
 
     @Test
-    fun browsingAnotherNotebookOnlyOpensItWhenASectionIsTapped() = runComposeUiTest {
+    fun browsingAnotherNotebookOnlyOpensItWhenANoteIsTapped() = runComposeUiTest {
         show { Library(listOf(notebook("a", "Algebra"), notebook("b", "Biology"))) }
         onNodeWithText("Biology").performClick()
         assertEquals(emptyList(), events)
-        onNodeWithText("Biology section").performClick()
+        onNodeWithText("Biology note").performClick()
         assertEquals(listOf("open b/b1"), events)
     }
 
@@ -148,6 +150,13 @@ class RedesignInteractionTest {
         assertEquals(listOf("add pdf to a", "open pdf a/sha"), events)
         onNodeWithText("Remove source").performClick()
         assertEquals("remove pdf a/sha", events.last())
+    }
+
+    @Test
+    fun aMessageCanOfferAnAction() = runComposeUiTest {
+        show { MessageBar("Page deleted", actionLabel = "Undo", onAction = { events += "undo" }) }
+        onNodeWithText("Undo").performClick()
+        assertEquals(listOf("undo"), events)
     }
 
     @Test

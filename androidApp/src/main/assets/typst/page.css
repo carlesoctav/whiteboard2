@@ -1,0 +1,52 @@
+/* The --colors come from the app's Material theme and the sizes from ItemPage.kt, see page.js. */
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--surface);
+  color: var(--on-surface);
+  font: 400 16px/1.5 Roboto, system-ui, sans-serif;
+  overflow-wrap: break-word;
+  user-select: none;
+  -webkit-user-select: none;
+}
+main { position: relative; width: var(--column); max-width: 100%; margin: 0 auto; }
+
+/* An item that isn't shown keeps its width, so its pictures are ready, but takes no room. */
+.sheet { position: absolute; top: 0; left: 0; right: 0; height: 0; overflow: hidden; visibility: hidden; padding: 28px 0 72px; }
+.sheet.shown { position: static; height: auto; overflow: visible; visibility: visible; }
+
+/* The pictures have a margin of their own, and everything else lines up with their text. */
+.sheet > :not(.typst, .statement), .statement > .hint, .problem { margin-left: var(--margin); margin-right: var(--margin); }
+
+.source { color: var(--on-surface-variant); font-size: .875em; margin: 0; }
+h1 { font-size: 1.5em; line-height: 1.3; font-weight: 600; margin: 4px 0 0; }
+.status { display: flex; align-items: center; gap: 6px; font-size: .875em; font-weight: 600; margin: 8px 0 0; }
+.status svg { width: 1.3em; height: 1.3em; flex: none; }
+.new { color: var(--on-surface-variant); }
+.correct { color: var(--success-text); }
+.partial, .again { color: var(--warning-text); }
+.wrong { color: var(--danger-text); }
+
+.statement { display: block; color: inherit; text-decoration: none; margin-top: 4px; }
+.statement:active { opacity: .7; }
+.hint { display: block; color: var(--on-surface-variant); font-size: .8125em; }
+
+h2 { font-size: 1em; font-weight: 600; margin: 28px 0 0; padding-top: 16px; border-top: 1px solid var(--outline-variant); }
+h2 + .status { margin-top: 4px; }
+.date { font-weight: 400; color: var(--on-surface-variant); }
+details { margin-top: 12px; }
+summary { display: flex; align-items: center; min-height: 48px; color: var(--primary); font-size: .875em; font-weight: 600; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; width: .45em; height: .45em; margin: 0 .8em 0 .2em; border: solid; border-width: 0 2px 2px 0; transform: rotate(-45deg); }
+details[open] > summary::before { transform: rotate(45deg); }
+details .typst { margin-left: calc(-1 * var(--margin)); margin-right: calc(-1 * var(--margin)); }
+
+.typst { min-height: 48px; }
+.typst img { display: block; max-width: 100%; height: auto; pointer-events: none; }
+.problem { padding: 12px 0; color: var(--on-surface-variant); font-size: .875em; }
+.problem p { margin: 0; }
+.problem code { display: block; margin-top: 4px; font: .9em/1.5 "Roboto Mono", monospace; white-space: pre-wrap; }
+/* Compiling usually takes a moment, and a message that flashes would only disturb. */
+.waiting { opacity: 0; animation: appear .2s .6s forwards; }
+@keyframes appear { to { opacity: 1; } }

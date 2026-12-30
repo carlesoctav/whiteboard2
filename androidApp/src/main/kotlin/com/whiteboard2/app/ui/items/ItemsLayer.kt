@@ -1,0 +1,240 @@
+package com.whiteboard2.app.ui.items
+
+import android.view.ViewGroup
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.whiteboard2.model.Item
+import com.whiteboard2.model.ItemType
+import com.whiteboard2.ui.common.MessageBar
+import com.whiteboard2.ui.common.PlatformBackHandler
+import com.whiteboard2.ui.theme.LocalWhiteboardColors
+import java.util.Locale
+import kotlin.math.abs
+
+/** How far the text must be pulled past its end or its top to leave it. */
+private val PULL_DISTANCE = 90.dp
+
+/** An item that makes the web process end more often than this isn't tried again by itself. */
+private const val MOST_STARTS = 3
+
+/** Fills the screen over the canvas. Shown while the caller composes it. */
+@Composable
+fun ItemsLayer(
+    /** All items of the note, in order. */
+    items: List<Item>,
+    /** The visible one; the caller holds this state. */
+    itemId: String,
+    isDark: Boolean,
+    /** After a sideways swipe. */
+    onShowItem: (itemId: String) -> Unit,
+    /** The statement was tapped: show its pages. */
+    onOpenProblem: (item: Item) -> Unit,
+    /** Swiped up at the end of the text. */
+    onOpenSource: (item: Item) -> Unit,
+    /** Swiped down at the top. */
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (items.isEmpty()) return
+    val index = items.indexOfFirst { it.id == itemId }.coerceAtLeast(0)
+    val item = items[index]
+    PlatformBackHandler(onBack = onClose)
+
+    Surface(modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+        Column(
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+        ) {
+            ItemPosition(
+                items = items,
+                index = index,
+                onShowItem = onShowItem,
+                onOpenProblem = onOpenProblem,
+                onOpenSource = onOpenSource,
+                onClose = onClose,
+            )
+            ItemsPage(items, index, isDark, onShowItem, { onOpenProblem(item) }) { target ->
+                when (target) {
+                    PullTarget.SOURCE -> onOpenSource(item)
+                    PullTarget.PAGE -> onClose()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ItemsPage(
+    items: List<Item>,
+    index: Int,
+    isDark: Boolean,
+    onShowItem: (itemId: String) -> Unit,
+    onOpenProblem: () -> Unit,
+    onPulled: (PullTarget) -> Unit,
+) {
+    val context = LocalContext.current
+    val webView = ItemsReader.webView
+    var starts by remember(items[index].id) { mutableIntStateOf(0) }
+    LaunchedEffect(webView, starts) {
+        if (webView != null || starts >= MOST_STARTS) return@LaunchedEffect
+        starts += 1
+        ItemsReader.start(context)
+    }
+
+    val pullDistance = with(LocalDensity.current) { PULL_DISTANCE.toPx() }
+    var pull by remember { mutableFloatStateOf(0f) }
+    val listener = object : ItemsWebView.Listener {
+        override fun canTurn(direction: Int) = index + direction in items.indices
+        override fun onTurn(direction: Int) {
+            items.getOrNull(index + direction)?.let { onShowItem(it.id) }
+        }
+        override fun onPull(px: Float) {
+            pull = px
+        }
+        override fun onPullReleased(px: Float) {
+            if (abs(px) >= pullDistance) PullTarget.of(px)?.let(onPulled)
+        }
+        override fun onStatementTapped() = onOpenProblem()
+    }
+    val colors = pageColors()
+    val background = MaterialTheme.colorScheme.surface.toArgb()
+
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val column = columnFor(maxWidth.value, LocalDensity.current.fontScale)
+        val webItems = remember(items, index, column, isDark) { itemsToDraw(items, index).map { webItem(it, column, isDark) } }
+        if (webView != null) {
+            key(webView) {
+                AndroidView(
+                    factory = {
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                        webView
+                    },
+                    update = {
+                        it.setBackgroundColor(background)
+                        it.listener = listener
+                        it.show(webItems, column, isDark, colors)
+                    },
+                    // The web view outlives this screen, and must not hold on to it.
+                    onRelease = { it.listener = null },
+                    // Follows the finger less and less, like the contents of the PDF reader.
+                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                        translationY = pullDistance * pull / (abs(pull) + pullDistance)
+                    },
+                )
+            }
+        } else if (starts >= MOST_STARTS) {
+            Column(
+                modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("This can't be shown right now.", style = MaterialTheme.typography.bodyLarge)
+                TextButton(onClick = { starts = 0 }) { Text("Try again") }
+            }
+        }
+        val target = PullTarget.of(pull)
+        MessageBar(
+            message = target?.message(isFarEnough = abs(pull) >= pullDistance),
+            modifier = Modifier
+                .align(if (target == PullTarget.PAGE) Alignment.TopCenter else Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(16.dp),
+        )
+    }
+}
+
+/** A thin line that shows which of the items this is. For TalkBack it also has every move that a swipe makes. */
+@Composable
+private fun ItemPosition(
+    items: List<Item>,
+    index: Int,
+    onShowItem: (itemId: String) -> Unit,
+    onOpenProblem: (item: Item) -> Unit,
+    onOpenSource: (item: Item) -> Unit,
+    onClose: () -> Unit,
+) {
+    val item = items[index]
+    val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    val thumb = MaterialTheme.colorScheme.primary
+    fun action(label: String, run: () -> Unit) = CustomAccessibilityAction(label) {
+        run()
+        true
+    }
+    Canvas(
+        Modifier.fillMaxWidth().height(3.dp).semantics {
+            contentDescription = "${item.type.label} ${index + 1} of ${items.size}"
+            customActions = listOfNotNull(
+                items.getOrNull(index + 1)?.let { action("Next") { onShowItem(it.id) } },
+                items.getOrNull(index - 1)?.let { action("Previous") { onShowItem(it.id) } },
+                action("Open your pages") { onOpenProblem(item) }.takeIf { item.type == ItemType.PROBLEM },
+                action(PullTarget.SOURCE.action) { onOpenSource(item) },
+                action(PullTarget.PAGE.action, onClose),
+            )
+        },
+    ) {
+        if (items.size < 2) return@Canvas
+        val length = (size.width / items.size).coerceAtLeast(24.dp.toPx())
+        drawRect(track)
+        drawRect(thumb, topLeft = Offset((size.width - length) * index / (items.size - 1), 0f), size = Size(length, size.height))
+    }
+}
+
+/** The CSS variables of page.css, from the current theme. */
+@Composable
+private fun pageColors(): Map<String, String> {
+    val scheme = MaterialTheme.colorScheme
+    val extended = LocalWhiteboardColors.current
+    return remember(scheme, extended) {
+        mapOf(
+            "surface" to scheme.surface,
+            "on-surface" to scheme.onSurface,
+            "on-surface-variant" to scheme.onSurfaceVariant,
+            "outline-variant" to scheme.outlineVariant,
+            "primary" to scheme.primary,
+            "success-text" to extended.successText,
+            "warning-text" to extended.warningText,
+            "danger-text" to extended.dangerText,
+        ).mapValues { it.value.toCss() }
+    }
+}
+
+private fun Color.toCss(): String = String.format(Locale.ROOT, "#%06x", toArgb() and 0xFFFFFF)

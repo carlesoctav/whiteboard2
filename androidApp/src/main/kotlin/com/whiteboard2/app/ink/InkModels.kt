@@ -1,5 +1,6 @@
 package com.whiteboard2.app.ink
 
+import com.whiteboard2.model.newPageId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -92,15 +93,15 @@ data class InkImage(
     val pngBytes: ByteArray,
 )
 
+/** A page as the canvas names it: ink is saved by [id], the desktop counts pages by [index]. */
+data class PageRef(val id: String, val index: Int)
+
 @Serializable
 data class InkPage(
     val strokes: List<InkStroke> = emptyList(),
-    val id: String = "page-1",
+    val id: String = newPageId(),
     val background: PaperTemplate = PaperTemplate.DOTS,
     val images: List<InkImage> = emptyList(),
-    /** The course problem this page answers, and which attempt it is. Blank and 0 for an ordinary page. */
-    val problemId: String = "",
-    val scratch: Int = 0,
 )
 
 @Serializable

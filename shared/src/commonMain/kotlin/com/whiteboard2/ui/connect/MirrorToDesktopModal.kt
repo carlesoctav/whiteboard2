@@ -243,7 +243,7 @@ private fun AndroidMirrorClientContent(
                     strokeWidth = 2.dp,
                 )
                 Text(
-                    text = "Scanning Wi-Fi for Whiteboard Desktop...",
+                    text = "Scanning Wi-Fi for 2Sigma on your computer...",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -318,7 +318,7 @@ private fun DesktopMirrorServerContent(
     mode: MirrorModalMode.DesktopServer,
 ) {
     Text(
-        text = "Connect from Whiteboard2 on your Android tablet using a LAN URL below, or tap USB adb reverse for zero-latency wired sync.",
+        text = "Connect from 2Sigma on your Android tablet using a LAN URL below, or tap USB adb reverse for zero-latency wired sync.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )

@@ -15,12 +15,13 @@ data class ServerConfig(
     val hmacSecret: String,
     val defaultTenantId: String = DEFAULT_TENANT_ID,
     val defaultVaultId: String = DEFAULT_VAULT_ID,
+    /** The Typst program, which checks the texts that the AI writes. */
+    val typstBinary: String = "typst",
 ) {
     val controlPlaneDbFile: File get() = File(dataDir, "sync-control.sqlite")
     val vaultsDir: File get() = File(dataDir, "vaults")
     val blobsDir: File get() = File(dataDir, "blobs")
     val cacheDir: File get() = File(dataDir, "cache")
-    val coursesDir: File get() = File(dataDir, "courses")
 
     companion object {
         const val DEFAULT_BIND_HOST = "127.0.0.1"
@@ -44,6 +45,7 @@ data class ServerConfig(
                 hmacSecret = hmac,
                 defaultTenantId = env["WB2_DEFAULT_TENANT_ID"] ?: DEFAULT_TENANT_ID,
                 defaultVaultId = env["WB2_DEFAULT_VAULT_ID"] ?: DEFAULT_VAULT_ID,
+                typstBinary = env["WB2_TYPST"]?.takeIf { it.isNotBlank() } ?: "typst",
             )
         }
 

@@ -1,6 +1,7 @@
 package com.whiteboard2.app.sync
 
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.core.content.edit
 import com.whiteboard2.model.WbPoint
 import com.whiteboard2.model.WbTool
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -43,17 +45,17 @@ private const val KEY_LAST_URL = "last_ws_url"
 private const val KEY_DEVICE_ID = "device_id"
 
 private class PendingPointBatch(
-    val sectionId: String,
+    val docId: String,
     val pageIndex: Int,
     val strokeId: String,
     val points: MutableList<SyncPoint>,
 )
 
 /**
- * OkHttp WebSocket client for Whiteboard Sync Protocol v4.
+ * OkHttp WebSocket client for Whiteboard Sync Protocol v5.
  *
  * On every open it sends `Hello` followed by ONE binary frame holding the whole `whiteboard.db`
- * (from [dbBytesProvider]) so the desktop mirrors every notebook/section/page/stroke bit-for-bit.
+ * (from [dbBytesProvider]) so the desktop mirrors every notebook, note, item, page and stroke bit-for-bit.
  */
 class AndroidSyncClient(
     private val prefs: SharedPreferences,
@@ -163,7 +165,7 @@ class AndroidSyncClient(
     }
 
     fun sendStrokeBegin(
-        sectionId: String,
+        docId: String,
         pageIndex: Int,
         strokeId: String,
         tool: WbTool,
@@ -174,7 +176,7 @@ class AndroidSyncClient(
         flushPendingPoints()
         send(
             SyncMessage.StrokeBegin(
-                sectionId = sectionId,
+                docId = docId,
                 pageIndex = pageIndex,
                 strokeId = strokeId,
                 tool = tool,
@@ -185,18 +187,18 @@ class AndroidSyncClient(
         )
     }
 
-    fun queueStrokePoints(sectionId: String, pageIndex: Int, strokeId: String, points: List<WbPoint>) {
+    fun queueStrokePoints(docId: String, pageIndex: Int, strokeId: String, points: List<WbPoint>) {
         val wire = points.map(SyncPoint::fromWbPoint)
         val toFlush: PendingPointBatch?
         synchronized(lock) {
             if (activeSocket == null) return
             val existing = pendingPoints
-            if (existing != null && existing.sectionId == sectionId && existing.pageIndex == pageIndex && existing.strokeId == strokeId) {
+            if (existing != null && existing.docId == docId && existing.pageIndex == pageIndex && existing.strokeId == strokeId) {
                 existing.points.addAll(wire)
                 toFlush = null
             } else {
                 toFlush = existing
-                pendingPoints = PendingPointBatch(sectionId, pageIndex, strokeId, wire.toMutableList())
+                pendingPoints = PendingPointBatch(docId, pageIndex, strokeId, wire.toMutableList())
             }
             if (flushPointsJob?.isActive != true) {
                 flushPointsJob = scope.launch {
@@ -208,9 +210,9 @@ class AndroidSyncClient(
         toFlush?.let(::sendBatch)
     }
 
-    fun sendStrokeEnd(sectionId: String, pageIndex: Int, strokeId: String) {
+    fun sendStrokeEnd(docId: String, pageIndex: Int, strokeId: String) {
         flushPendingPoints()
-        send(SyncMessage.StrokeEnd(sectionId = sectionId, pageIndex = pageIndex, strokeId = strokeId))
+        send(SyncMessage.StrokeEnd(docId = docId, pageIndex = pageIndex, strokeId = strokeId))
     }
 
     fun flushPendingPoints() {
@@ -225,7 +227,7 @@ class AndroidSyncClient(
     private fun sendBatch(batch: PendingPointBatch) {
         send(
             SyncMessage.StrokePoints(
-                sectionId = batch.sectionId,
+                docId = batch.docId,
                 pageIndex = batch.pageIndex,
                 strokeId = batch.strokeId,
                 points = batch.points,
@@ -266,7 +268,14 @@ class AndroidSyncClient(
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val current = synchronized(lock) { activeSocket === socketRef }
-                    if (current) handleInbound(ProtocolJson.decodeFromString(SyncMessage.serializer(), text))
+                    if (!current) return
+                    val message = try {
+                        ProtocolJson.decodeFromString(SyncMessage.serializer(), text)
+                    } catch (e: SerializationException) {
+                        Log.w("AndroidSyncClient", "The desktop runs another version", e)
+                        return
+                    }
+                    handleInbound(message)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

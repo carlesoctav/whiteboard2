@@ -216,7 +216,7 @@ fun Route.installSyncRoutes(service: SyncService, options: SyncRouteOptions = Sy
                 expectedSha256 = req.sha256,
                 expectedTotalBytes = session.totalBytes,
             )
-            service.projector.publishBaseline(auth.vault.vaultId, session.writerEpoch, assembled)
+            service.projector.publishBaseline(auth.vault.vaultId, session.writerEpoch, assembled, session.baseSeq)
             val published = service.store.markBootstrapPublished(sessionId, req.sha256, req.headSeq)
             service.cleanupBootstrapStage(sessionId)
             service.eventBus.emit(
@@ -579,7 +579,7 @@ fun Route.installSyncRoutes(service: SyncService, options: SyncRouteOptions = Sy
     }
 
     // -------------------------------------------------------------------------
-    // Hub-Managed Sources (Sources / PDFs ONLY — never strokes)
+    // What the hub adds for the AI: notebooks, sources, notes and items. Never strokes.
     // -------------------------------------------------------------------------
     get(SyncPaths.SOURCES_PULL) {
         call.handleSync(service) {

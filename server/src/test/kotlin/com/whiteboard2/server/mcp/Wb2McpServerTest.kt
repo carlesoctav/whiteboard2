@@ -1,21 +1,18 @@
 package com.whiteboard2.server.mcp
 
-import com.whiteboard2.db.WhiteboardSchema
-import com.whiteboard2.model.WbPaperTemplate
-import com.whiteboard2.model.WbPoint
-import com.whiteboard2.model.WbStroke
-import com.whiteboard2.model.WbTool
+import com.whiteboard2.model.Source
+import com.whiteboard2.model.WbImage
+import com.whiteboard2.model.firstPageId
+import com.whiteboard2.server.TestVault
 import com.whiteboard2.server.configureWb2Server
+import com.whiteboard2.server.lineStroke
 import com.whiteboard2.server.oauth.OAuth2Server
 import com.whiteboard2.server.render.Wb2Renderer
 import com.whiteboard2.server.render.sha256Hex
 import com.whiteboard2.server.source.SourceInspector
-import com.whiteboard2.server.sync.MirrorAccess
-import com.whiteboard2.server.sync.MirrorMeta
-import com.whiteboard2.server.sync.ServerConfig
 import com.whiteboard2.server.sync.SyncService
-import com.whiteboard2.sync.wire.SourceOpEnvelope
-import com.whiteboard2.sync.wire.SourceOpType
+import com.whiteboard2.server.testConfig
+import com.whiteboard2.sync.wire.WbOpPayload
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -63,232 +60,55 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.security.MessageDigest
-import java.sql.Connection
-import java.sql.DriverManager
 import javax.imageio.ImageIO
 import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+
+val READ_TOOLS = setOf(
+    "wb_context", "wb_list_notebooks", "wb_get_notebook", "wb_render_page",
+    "wb_list_sources", "wb_get_source", "wb_read_source_pages",
+    "wb_problem_list", "wb_problem_get", "wb_problem_render", "wb_explanation_get",
+    "wb_quiz_context", "wb_quiz_render", "wb_review_context", "wb_review_render",
+)
+
+val ALL_TOOLS = READ_TOOLS + setOf(
+    "wb_create_notebook", "wb_add_source", "wb_create_note",
+    "wb_problem_add", "wb_problem_edit", "wb_problem_delete", "wb_problem_mark", "wb_problem_unlock",
+    "wb_explanation_add", "wb_explanation_edit", "wb_explanation_delete",
+)
 
 class Wb2McpServerTest {
     private val json = Json { ignoreUnknownKeys = true }
 
-    private class FakeMirrorAccess(private val root: File) : MirrorAccess {
-        val dbFile = File(root, "vaults/v1/epoch-1.sqlite").apply { parentFile.mkdirs() }
-        val blobsDir = File(root, "blobs/t1").apply { mkdirs() }
-        private var sourceSeq = 0L
-        val createdNotebooks = mutableListOf<SourceOpEnvelope>()
-        val attachedSources = mutableListOf<SourceOpEnvelope>()
-
-        init {
-            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
-                c.createStatement().use { st ->
-                    st.execute(WhiteboardSchema.PRAGMA_WAL)
-                    st.execute(WhiteboardSchema.PRAGMA_FOREIGN_KEYS)
-                    WhiteboardSchema.ALL_DDL.forEach { st.execute(it) }
-                }
-            }
-        }
-
-        fun seedSampleData(pdfBytes: ByteArray, embeddedPngBytes: ByteArray): String {
-            val pdfSha = sha256Hex(pdfBytes)
-            putBlobBytes("t1", pdfSha, "application/pdf", pdfBytes)
-            val imgSha = sha256Hex(embeddedPngBytes)
-            putBlobBytes("t1", imgSha, "image/png", embeddedPngBytes)
-
-            val stroke = WbStroke(
-                id = "s-1",
-                color = "#eceef2",
-                size = 6f,
-                tool = WbTool.PEN,
-                points = listOf(
-                    WbPoint(100f, 100f, 0.5f, 0L),
-                    WbPoint(220f, 180f, 0.7f, 16L),
-                    WbPoint(340f, 260f, 0.6f, 32L),
-                ),
-            )
-            val payload = WhiteboardSchema.strokeToDbPayload(stroke)
-            val now = System.currentTimeMillis()
-
-            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
-                c.prepareStatement(
-                    """
-                    INSERT INTO notebooks(source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at, origin, external_notebook_id, external_synced_at, deleted_at)
-                    VALUES ('local', 'nb-math', 'Linear Algebra', '#7AA2CC', '', ?, 0, ?, 'local', '', 0, 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, pdfSha)
-                    ps.setLong(2, now)
-                    ps.executeUpdate()
-                }
-                c.prepareStatement(
-                    """
-                    INSERT INTO sources(source, notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order, origin, external_source_id, external_url, deleted_at)
-                    VALUES ('local', 'nb-math', ?, 'strang-ch1.pdf', 'pdf', 2, 0, '0,1', 0, 'local', '', '', 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, pdfSha)
-                    ps.executeUpdate()
-                }
-                c.prepareStatement(
-                    """
-                    INSERT INTO sections(source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at, deleted_at)
-                    VALUES ('local', 'sec-eig', 'nb-math', 'Eigenvalues', 0, 1216.0, 0, ?, 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setLong(1, now)
-                    ps.executeUpdate()
-                }
-                c.prepareStatement(
-                    """
-                    INSERT INTO pages(source, section_id, page_index, id, background, deleted_at)
-                    VALUES ('local', 'sec-eig', 0, 'page-1', ?, 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, WhiteboardSchema.paperTemplateToDb(WbPaperTemplate.DOTS))
-                    ps.executeUpdate()
-                }
-                c.prepareStatement(
-                    """
-                    INSERT INTO strokes(source, section_id, page_id, id, z_order, tool, color, size, inputs_blob, shape_points_json, deleted_at)
-                    VALUES ('local', 'sec-eig', 'page-1', 's-1', 0, 'pen', '#eceef2', 6.0, ?, ?, 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setBytes(1, payload.inputsBlob)
-                    ps.setString(2, payload.shapePointsJson)
-                    ps.executeUpdate()
-                }
-                c.prepareStatement(
-                    """
-                    INSERT INTO page_images(source, section_id, page_id, id, x, y, width, height, z_order, png_blob, image_sha256, deleted_at)
-                    VALUES ('local', 'sec-eig', 'page-1', 'img-1', 50.0, 300.0, 120.0, 80.0, 0, X'', ?, 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, imgSha)
-                    ps.executeUpdate()
-                }
-                c.prepareStatement("INSERT OR REPLACE INTO app_meta(key, value) VALUES (?, ?)").use { ps ->
-                    ps.setString(1, WhiteboardSchema.META_ACTIVE_NOTEBOOK_ID)
-                    ps.setString(2, "nb-math")
-                    ps.executeUpdate()
-                    ps.setString(1, WhiteboardSchema.META_ACTIVE_SECTION_ID)
-                    ps.setString(2, "sec-eig")
-                    ps.executeUpdate()
-                }
-            }
-            return pdfSha
-        }
-
-        override fun defaultVaultId(): String = "v1"
-
-        override fun getMirrorMeta(vaultId: String): MirrorMeta = MirrorMeta(
-            tenantId = "t1",
-            vaultId = vaultId,
-            writerDeviceId = "dev-tab",
-            writerDeviceName = "Galaxy Tab",
-            writerEpoch = 1L,
-            syncSeq = 42L,
-            sourceSeq = sourceSeq,
-            lastSyncedAt = 1_735_000_000_000L,
-            writerOnline = true,
+    /** One notebook with a PDF and a note with a stroke and a picture. */
+    private fun TestVault.seed(pdf: ByteArray, name: String = "Linear Algebra"): String {
+        val png = makeTinyPng()
+        val tenant = mirror.getMirrorMeta(vaultId).tenantId
+        mirror.putBlobBytes(tenant, sha256Hex(pdf), "application/pdf", pdf)
+        mirror.putBlobBytes(tenant, sha256Hex(png), "image/png", png)
+        val page = firstPageId("sec-eig")
+        push(
+            WbOpPayload.UpsertNotebook("nb-math", name, activeSourceSha256 = sha256Hex(pdf), updatedAt = 1000),
+            WbOpPayload.UpsertSource("nb-math", Source(sha256Hex(pdf), "strang-ch1.pdf", "pdf", 2, recentPages = listOf(0, 1))),
+            WbOpPayload.UpsertNote("sec-eig", "nb-math", "Eigenvalues", updatedAt = 1000),
+            WbOpPayload.AddStrokes(page, listOf(lineStroke("s-1"))),
+            WbOpPayload.UpsertPageImage(page, WbImage("img-1", 50f, 300f, 120f, 80f, pngBase64 = "", imageSha256 = sha256Hex(png))),
+            WbOpPayload.SetActiveState(activeNotebookId = "nb-math", activeNoteId = "sec-eig"),
         )
-
-        override fun mirrorDbFile(vaultId: String): File = dbFile
-
-        override fun openReadOnlyConnection(vaultId: String): Connection =
-            DriverManager.getConnection("jdbc:sqlite:file:${dbFile.absolutePath}?mode=ro").also { c ->
-                c.createStatement().use { it.execute("PRAGMA query_only=ON") }
-            }
-
-        override fun resolveBlobFile(tenantId: String, sha256: String): File? =
-            File(blobsDir, sha256).takeIf { it.exists() }
-
-        override fun putBlobBytes(tenantId: String, sha256: String, contentType: String, bytes: ByteArray): File =
-            File(blobsDir, sha256).apply { writeBytes(bytes) }
-
-        override fun appendCreateNotebookSourceOp(
-            vaultId: String,
-            notebookId: String,
-            name: String,
-            colorHex: String,
-            origin: String,
-        ): SourceOpEnvelope {
-            sourceSeq += 1
-            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
-                c.prepareStatement(
-                    """
-                    INSERT INTO notebooks(source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at, origin, external_notebook_id, external_synced_at, deleted_at)
-                    VALUES ('local', ?, ?, ?, '', '', 1, ?, ?, '', 0, 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, notebookId)
-                    ps.setString(2, name)
-                    ps.setString(3, colorHex)
-                    ps.setLong(4, System.currentTimeMillis())
-                    ps.setString(5, origin)
-                    ps.executeUpdate()
-                }
-            }
-            return SourceOpEnvelope(
-                sourceSeq = sourceSeq,
-                opId = "src-$sourceSeq",
-                opType = SourceOpType.CREATE_NOTEBOOK,
-                notebookId = notebookId,
-                name = name,
-                color = colorHex,
-                origin = origin,
-                createdAt = System.currentTimeMillis(),
-            ).also { createdNotebooks.add(it) }
-        }
-
-        override fun appendAttachSourceOp(
-            vaultId: String,
-            notebookId: String,
-            sha256: String,
-            filename: String,
-            pageCount: Int,
-            kind: String,
-            origin: String,
-            externalSourceId: String,
-            externalUrl: String,
-        ): SourceOpEnvelope {
-            sourceSeq += 1
-            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
-                c.prepareStatement(
-                    """
-                    INSERT OR REPLACE INTO sources(source, notebook_id, sha256, name, kind, page_count, last_page, recent_pages, sort_order, origin, external_source_id, external_url, deleted_at)
-                    VALUES ('local', ?, ?, ?, ?, ?, 0, '', 1, ?, ?, ?, 0)
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, notebookId)
-                    ps.setString(2, sha256)
-                    ps.setString(3, filename)
-                    ps.setString(4, kind)
-                    ps.setInt(5, pageCount)
-                    ps.setString(6, origin)
-                    ps.setString(7, externalSourceId)
-                    ps.setString(8, externalUrl)
-                    ps.executeUpdate()
-                }
-            }
-            return SourceOpEnvelope(
-                sourceSeq = sourceSeq,
-                opId = "src-$sourceSeq",
-                opType = SourceOpType.ATTACH_SOURCE,
-                notebookId = notebookId,
-                sha256 = sha256,
-                filename = filename,
-                kind = kind,
-                pageCount = pageCount,
-                origin = origin,
-                externalSourceId = externalSourceId,
-                externalUrl = externalUrl,
-                createdAt = System.currentTimeMillis(),
-            ).also { attachedSources.add(it) }
-        }
+        return sha256Hex(pdf)
     }
+
+    private fun oauth(service: SyncService, origin: String = "https://wb.example.test", pat: String = "test-pat") = OAuth2Server(
+        dataDir = service.config.dataDir,
+        publicOrigin = origin,
+        adminPassword = "owner-secret-passphrase",
+        mcpPat = pat,
+        hmacSecret = "0123456789abcdef0123456789abcdef",
+        defaultTenantId = service.config.defaultTenantId,
+        defaultVaultId = service.config.defaultVaultId,
+    )
 
     private fun makeSamplePdf(page1Text: String, page2Text: String): ByteArray {
         val out = ByteArrayOutputStream()
@@ -322,29 +142,23 @@ class Wb2McpServerTest {
     }
 
     @Test
-    fun `oauth discovery, 401 challenge, 405 on GET, PKCE flow, and all 9 MCP tools work end-to-end`(@TempDir tempDir: Path) = testApplication {
+    fun `oauth discovery, 401 challenge, 405 on GET, PKCE flow, and the notebook and source tools work end-to-end`(@TempDir tempDir: Path) = testApplication {
         System.setProperty("java.awt.headless", "true")
         val dataDir = tempDir.toFile()
         val cacheDir = File(dataDir, "cache").apply { mkdirs() }
-        val mirror = FakeMirrorAccess(dataDir)
+        val service = SyncService.open(testConfig(dataDir))
+        val vault = TestVault(service)
+        val mirror = vault.mirror
         val pdfBytes = makeSamplePdf(
             "Chapter 1: Eigenvalues and Eigenvectors of symmetric matrices",
             "Chapter 2: Singular Value Decomposition and spectral theorem",
         )
-        val pdfSha = mirror.seedSampleData(pdfBytes, makeTinyPng())
+        val pdfSha = vault.seed(pdfBytes)
 
         val origin = "https://wb.example.test"
         val renderer = Wb2Renderer(mirror, cacheDir)
         val sourceInspector = SourceInspector(cacheDir)
-        val oauth = OAuth2Server(
-            dataDir = dataDir,
-            publicOrigin = origin,
-            adminPassword = "owner-secret-passphrase",
-            mcpPat = "pat-test-secret",
-            hmacSecret = "0123456789abcdef0123456789abcdef",
-            defaultTenantId = "t1",
-            defaultVaultId = "v1",
-        )
+        val oauth = oauth(service)
         val mcpServer = Wb2McpServer(mirror, renderer, sourceInspector, oauth)
 
         application {
@@ -450,30 +264,15 @@ class Wb2McpServerTest {
             return json.parseToJsonElement(resp.bodyAsText()).jsonObject
         }
 
-        // 5. tools/list exposes exact 9 Notebook + Source tools (NO search tool!)
+        // 5. The PAT and OAuth have the same tools, and none that searches or touches handwriting
         val listTools = mcpRpc(1, "tools/list", "{}")
         val toolNames = listTools["result"]!!.jsonObject["tools"]!!.jsonArray.map {
             it.jsonObject["name"]!!.jsonPrimitive.content
-        }.toSet()
-        assertEquals(
-            setOf(
-                "wb_context",
-                "wb_list_notebooks",
-                "wb_get_notebook",
-                "wb_create_notebook",
-                "wb_render_page",
-                "wb_list_sources",
-                "wb_get_source",
-                "wb_read_source_pages",
-                "wb_add_source",
-            ),
-            toolNames,
-        )
-        assertFalse("wb_search_pdf" in toolNames)
-        assertFalse("wb_search_source" in toolNames)
+        }
+        assertEquals(ALL_TOOLS, toolNames.toSet())
 
         // 6. wb_context using static PAT
-        val ctxResp = mcpRpc(2, "tools/call", """{"name":"wb_context","arguments":{}}""", bearer = "pat-test-secret")
+        val ctxResp = mcpRpc(2, "tools/call", """{"name":"wb_context","arguments":{}}""", bearer = "test-pat")
         val ctxPayload = json.parseToJsonElement(
             ctxResp["result"]!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
         ).jsonObject
@@ -481,17 +280,17 @@ class Wb2McpServerTest {
         assertEquals(1, ctxPayload["recent_pages"]!!.jsonArray.size)
         assertEquals("strang-ch1.pdf", ctxPayload["active_source"]!!.jsonObject["name"]!!.jsonPrimitive.content)
 
-        // 7. wb_get_notebook returns full section + page breakdown and attached sources
+        // 7. wb_get_notebook returns full note + page breakdown and attached sources
         val getNbResp = mcpRpc(3, "tools/call", """{"name":"wb_get_notebook","arguments":{"notebook":"Linear Algebra"}}""")
         val getNbPayload = json.parseToJsonElement(
             getNbResp["result"]!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
         ).jsonObject
         val nbObj = getNbPayload["notebook"]!!.jsonObject
         assertEquals("nb-math", nbObj["id"]!!.jsonPrimitive.content)
-        val secObj = nbObj["sections"]!!.jsonArray[0].jsonObject
-        assertEquals("Eigenvalues", secObj["name"]!!.jsonPrimitive.content)
-        assertEquals(1, secObj["active_page"]!!.jsonPrimitive.int)
-        assertEquals(1, secObj["pages"]!!.jsonArray[0].jsonObject["stroke_count"]!!.jsonPrimitive.int)
+        val noteObj = nbObj["notes"]!!.jsonArray[0].jsonObject
+        assertEquals("Eigenvalues", noteObj["name"]!!.jsonPrimitive.content)
+        assertEquals(1, noteObj["active_page"]!!.jsonPrimitive.int)
+        assertEquals(1, noteObj["pages"]!!.jsonArray[0].jsonObject["stroke_count"]!!.jsonPrimitive.int)
         assertEquals("strang-ch1.pdf", nbObj["sources"]!!.jsonArray[0].jsonObject["name"]!!.jsonPrimitive.content)
 
         // 8. wb_render_page -> ImageContent PNG + signed /media URL + disk cache hit on 2nd call
@@ -543,7 +342,6 @@ class Wb2McpServerTest {
             createNb["result"]!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
         ).jsonObject
         val physicsId = createdNbJson["notebook_id"]!!.jsonPrimitive.content
-        assertEquals(1, mirror.createdNotebooks.size)
 
         val newPdfB64 = Base64.encode(makeSamplePdf("Quantum mechanics page one", "Schrodinger equation page two"))
         val addSrc = mcpRpc(
@@ -555,7 +353,6 @@ class Wb2McpServerTest {
             addSrc["result"]!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
         ).jsonObject
         assertEquals(2, addSrcJson["page_count"]!!.jsonPrimitive.int)
-        assertEquals(1, mirror.attachedSources.size)
 
         val listSources = mcpRpc(10, "tools/call", """{"name":"wb_list_sources","arguments":{"notebook":"Physics"}}""")
         val sourcesJson = json.parseToJsonElement(
@@ -570,9 +367,11 @@ class Wb2McpServerTest {
             """{"name":"wb_add_source","arguments":{"notebook":"$physicsId","filename":"evil.pdf","local_path":"/etc/passwd"}}""",
         )
         assertEquals(true, localPathAttempt["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(2, service.store.pullSourceOps(vault.vaultId, 0, 10).ops.size)
 
         mcpServer.close()
         oauth.close()
+        service.close()
     }
 
     @Test
@@ -581,8 +380,8 @@ class Wb2McpServerTest {
         val dataDir = tempDir.toFile()
         val cacheDir = File(dataDir, "cache").apply { mkdirs() }
         val renderOutDir = File(dataDir, "renders").apply { mkdirs() }
-        val mirror = FakeMirrorAccess(dataDir)
-        mirror.seedSampleData(makeSamplePdf("Local page one", "Local page two"), makeTinyPng())
+        val service = SyncService.open(testConfig(dataDir))
+        val mirror = TestVault(service).apply { seed(makeSamplePdf("Local page one", "Local page two")) }.mirror
 
         val renderer = Wb2Renderer(mirror, cacheDir)
         val sourceInspector = SourceInspector(cacheDir)
@@ -606,7 +405,7 @@ class Wb2McpServerTest {
                         options = ServerOptions(capabilities = ServerCapabilities(tools = ServerCapabilities.Tools(listChanged = false))),
                     ).apply {
                         registerWb2McpTools(
-                            vaultId = "v1",
+                            vaultId = mirror.defaultVaultId(),
                             mirrorAccess = mirror,
                             renderer = renderer,
                             sourceInspector = sourceInspector,
@@ -675,9 +474,11 @@ class Wb2McpServerTest {
         val addLocalJson = json.parseToJsonElement(addLocalRes["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content).jsonObject
         assertEquals("slides-week3.pdf", addLocalJson["filename"]!!.jsonPrimitive.content)
         assertEquals(2, addLocalJson["page_count"]!!.jsonPrimitive.int)
-        assertEquals(1, mirror.attachedSources.size)
+
+        assertEquals(1, service.store.pullSourceOps(mirror.defaultVaultId(), 0, 10).ops.size)
 
         fetchClient.close()
+        service.close()
     }
 
     @Test
@@ -685,28 +486,12 @@ class Wb2McpServerTest {
         System.setProperty("java.awt.headless", "true")
         val dataDir = tempDir.toFile()
         val origin = "https://wb.example.test"
-        val config = ServerConfig(
-            bindHost = "127.0.0.1",
-            bindPort = 8080,
-            dataDir = dataDir,
-            publicOrigin = origin,
-            mcpPat = "integration-pat",
-            adminPassword = "pass",
-            hmacSecret = "fedcba9876543210fedcba9876543210",
-        )
+        val config = testConfig(dataDir, pat = "integration-pat")
         val syncService = SyncService.open(config)
         val renderer = Wb2Renderer(syncService.mirrorAccess, config.cacheDir)
         val sourceInspector = SourceInspector(config.cacheDir)
-        val oauth = OAuth2Server(
-            dataDir = config.dataDir,
-            publicOrigin = config.publicOrigin,
-            adminPassword = config.adminPassword,
-            mcpPat = config.mcpPat,
-            hmacSecret = config.hmacSecret,
-            defaultTenantId = config.defaultTenantId,
-            defaultVaultId = config.defaultVaultId,
-        )
-        val mcpServer = Wb2McpServer(syncService.mirrorAccess, renderer, sourceInspector, oauth)
+        val oauth = oauth(syncService, origin, "integration-pat")
+        val mcpServer = Wb2McpServer(syncService.projector, renderer, sourceInspector, oauth)
 
         application {
             configureWb2Server(syncService, oauth, mcpServer)
@@ -881,20 +666,12 @@ class Wb2McpServerTest {
         System.setProperty("java.awt.headless", "true")
         val dataDir = tempDir.toFile()
         val cacheDir = File(dataDir, "cache").apply { mkdirs() }
-        val mirror = FakeMirrorAccess(dataDir)
-        mirror.seedSampleData(makeSamplePdf("Page 1", "Page 2"), makeTinyPng())
+        val service = SyncService.open(testConfig(dataDir))
+        val mirror = TestVault(service).apply { seed(makeSamplePdf("Page 1", "Page 2")) }.mirror
 
         val renderer = Wb2Renderer(mirror, cacheDir)
         val sourceInspector = SourceInspector(cacheDir)
-        val oauth = OAuth2Server(
-            dataDir = dataDir,
-            publicOrigin = "https://wb.example.test",
-            adminPassword = "pass",
-            mcpPat = "ssrf-pat",
-            hmacSecret = "0123456789abcdef0123456789abcdef",
-            defaultTenantId = "t1",
-            defaultVaultId = "v1",
-        )
+        val oauth = oauth(service, pat = "ssrf-pat")
         val mcpServer = Wb2McpServer(mirror, renderer, sourceInspector, oauth)
 
         application {
@@ -930,6 +707,7 @@ class Wb2McpServerTest {
 
         mcpServer.close()
         oauth.close()
+        service.close()
     }
 
     @Test
@@ -937,84 +715,18 @@ class Wb2McpServerTest {
         System.setProperty("java.awt.headless", "true")
         val dataDir = tempDir.toFile()
         val cacheDir = File(dataDir, "cache").apply { mkdirs() }
-        val vaultADir = File(dataDir, "vault-a").apply { mkdirs() }
-        val vaultBDir = File(dataDir, "vault-b").apply { mkdirs() }
-        val mirrorA = FakeMirrorAccess(vaultADir).apply {
-            seedSampleData(makeSamplePdf("Vault A p1", "Vault A p2"), makeTinyPng())
-            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
-                c.prepareStatement(
-                    """
-                    INSERT INTO pages(source, section_id, page_index, id, background, deleted_at)
-                    VALUES ('local', 'sec-eig', 1, 'page-2', 'grid', 0)
-                    """.trimIndent(),
-                ).use { it.executeUpdate() }
-            }
+        val service = SyncService.open(testConfig(dataDir))
+        // The default vault stays empty, so a tool that used it would find nothing.
+        TestVault(service, "vault-a", "tenant-vault-a", "Device-vault-a").apply {
+            seed(makeSamplePdf("Vault A p1", "Vault A p2"))
+            push(WbOpPayload.UpsertPage("page-2", 1, noteId = "sec-eig"))
         }
-        val mirrorB = FakeMirrorAccess(vaultBDir).apply {
-            seedSampleData(makeSamplePdf("Vault B p1", "Vault B p2"), makeTinyPng())
-            DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
-                c.prepareStatement("UPDATE notebooks SET name = 'Vault B Organic Chem' WHERE id = 'nb-math'").use { it.executeUpdate() }
-            }
-        }
+        TestVault(service, "vault-b", "tenant-vault-b", "Device-vault-b").seed(makeSamplePdf("Vault B p1", "Vault B p2"), "Vault B Organic Chem")
 
-        val multiMirror = object : MirrorAccess {
-            private fun pick(vaultId: String): FakeMirrorAccess = when (vaultId) {
-                "vault-a" -> mirrorA
-                "vault-b" -> mirrorB
-                else -> throw IllegalArgumentException("Unknown vaultId=$vaultId")
-            }
-            override fun defaultVaultId(): String = error("Tools must use principal.vaultId, never defaultVaultId()")
-            override fun getMirrorMeta(vaultId: String): MirrorMeta = pick(vaultId).getMirrorMeta(vaultId).copy(
-                tenantId = "tenant-$vaultId",
-                vaultId = vaultId,
-                writerDeviceName = "Device-$vaultId",
-            )
-            override fun mirrorDbFile(vaultId: String): File = pick(vaultId).mirrorDbFile(vaultId)
-            override fun openReadOnlyConnection(vaultId: String): Connection = pick(vaultId).openReadOnlyConnection(vaultId)
-            override fun resolveBlobFile(tenantId: String, sha256: String): File? =
-                if (tenantId == "tenant-vault-a") mirrorA.resolveBlobFile(tenantId, sha256) else mirrorB.resolveBlobFile(tenantId, sha256)
-            override fun putBlobBytes(tenantId: String, sha256: String, contentType: String, bytes: ByteArray): File =
-                if (tenantId == "tenant-vault-a") mirrorA.putBlobBytes(tenantId, sha256, contentType, bytes) else mirrorB.putBlobBytes(tenantId, sha256, contentType, bytes)
-            override fun appendCreateNotebookSourceOp(
-                vaultId: String,
-                notebookId: String,
-                name: String,
-                colorHex: String,
-                origin: String,
-            ): SourceOpEnvelope = pick(vaultId).appendCreateNotebookSourceOp(vaultId, notebookId, name, colorHex, origin)
-            override fun appendAttachSourceOp(
-                vaultId: String,
-                notebookId: String,
-                sha256: String,
-                filename: String,
-                pageCount: Int,
-                kind: String,
-                origin: String,
-                externalSourceId: String,
-                externalUrl: String,
-            ): SourceOpEnvelope = pick(vaultId).appendAttachSourceOp(
-                vaultId,
-                notebookId,
-                sha256,
-                filename,
-                pageCount,
-                kind,
-                origin,
-                externalSourceId,
-                externalUrl,
-            )
-        }
-
-        val renderer = Wb2Renderer(multiMirror, cacheDir)
+        val renderer = Wb2Renderer(service.projector, cacheDir)
         val sourceInspector = SourceInspector(cacheDir)
-        val oauth = OAuth2Server(
-            dataDir = dataDir,
-            publicOrigin = "https://saas.example.test",
-            adminPassword = "pass",
-            mcpPat = "",
-            hmacSecret = "0123456789abcdef0123456789abcdef",
-        )
-        val mcpServer = Wb2McpServer(multiMirror, renderer, sourceInspector, oauth)
+        val oauth = oauth(service, "https://saas.example.test", pat = "")
+        val mcpServer = Wb2McpServer(service.projector, renderer, sourceInspector, oauth)
 
         application {
             install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true; encodeDefaults = true }) }
@@ -1027,7 +739,7 @@ class Wb2McpServerTest {
         val tokenA = oauth.mintAccessToken(clientId = "c1", subject = "alice", tenantId = "tenant-vault-a", vaultId = "vault-a")
         val tokenB = oauth.mintAccessToken(clientId = "c2", subject = "bob", tenantId = "tenant-vault-b", vaultId = "vault-b")
 
-        // Token B sees Vault B's notebook (never calls defaultVaultId())
+        // Token B sees Vault B's notebook and nothing of A
         val listB = client.post("/mcp") {
             header(HttpHeaders.Authorization, "Bearer $tokenB")
             header(HttpHeaders.Accept, "application/json, text/event-stream")
@@ -1061,5 +773,6 @@ class Wb2McpServerTest {
 
         mcpServer.close()
         oauth.close()
+        service.close()
     }
 }

@@ -133,7 +133,7 @@ private fun UnpairedInternetSyncContent(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = "Pair with your self-hosted Whiteboard2 sync server by scanning its setup QR code or pasting an invitation token.",
+                text = "Pair with your self-hosted 2Sigma server by scanning its setup QR code or pasting an invitation token.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

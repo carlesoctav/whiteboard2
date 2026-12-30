@@ -35,8 +35,8 @@ fun InkImage.toWb() = WbImage(id, x, y, width, height, Base64.encode(pngBytes))
 @OptIn(ExperimentalEncodingApi::class)
 fun WbImage.toInk() = InkImage(id, x, y, width, height, Base64.decode(pngBase64))
 
-fun InkPage.toWb() = WbPage(id, background.toWb(), strokes.map { it.toWb() }, images.map { it.toWb() }, problemId, scratch)
-fun WbPage.toInk() = InkPage(strokes.map { it.toInk() }, id, background.toInk(), images.map { it.toInk() }, problemId, scratch)
+fun InkPage.toWb() = WbPage(id, background.toWb(), strokes.map { it.toWb() }, images.map { it.toWb() })
+fun WbPage.toInk() = InkPage(strokes.map { it.toInk() }, id, background.toInk(), images.map { it.toInk() })
 
 fun InkDocument.toWb() = WbDocument(version, activePage, pages.map { it.toWb() }, canvasWidth, canvasHeight)
 fun WbDocument.toInk() = InkDocument(version, activePage, pages.map { it.toInk() }, canvasWidth, canvasHeight)

@@ -21,16 +21,17 @@ import com.whiteboard2.app.ui.pdf.PdfStackPopover
 import com.whiteboard2.app.ui.pdf.PdfTocRow
 import com.whiteboard2.app.ui.pdf.PdfTopBar
 import com.whiteboard2.app.ui.pdf.TocNode
-import com.whiteboard2.model.NoteTag
+import com.whiteboard2.model.ItemMeta
+import com.whiteboard2.model.ItemType
+import com.whiteboard2.model.NoteMeta
+import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
-import com.whiteboard2.model.SectionMeta
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.canvas.InkStylePanel
 import com.whiteboard2.ui.canvas.ToolbarMenuContent
 import com.whiteboard2.ui.notebook.DeleteNotebookDialog
-import com.whiteboard2.ui.notebook.LibraryChapter
 import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.WhiteboardTheme
 
@@ -39,8 +40,8 @@ private val samplePdfs = listOf(
     Source("b", "Problem set 3.pdf", pageCount = 6, lastPage = 1),
 )
 
-private fun sections(notebookId: String, vararg names: Pair<String, Int>) = names.mapIndexed { i, (name, pages) ->
-    SectionMeta("$notebookId-$i", notebookId, name, pages)
+private fun notes(notebookId: String, vararg names: Pair<String, Int>) = names.mapIndexed { i, (name, pages) ->
+    NoteMeta("$notebookId-$i", notebookId, name, pageCount = pages)
 }
 
 private val sampleNotebooks = listOf(
@@ -48,15 +49,18 @@ private val sampleNotebooks = listOf(
         id = "la",
         name = "Linear Algebra",
         color = "#7AA2CC",
-        sections = sections(
+        notes = notes(
             "la", "Week 1: Vectors" to 8, "Week 2: Matrices" to 14, "Week 3: Eigenvalues and eigenvectors" to 5,
             "Exam prep" to 1,
-        ) + SectionMeta("la-ch", "la", "Vector spaces", 6, tag = NoteTag.CHAPTER, courseRef = "course/la/spaces"),
+        ) + NoteMeta(
+            "la-q", "la", "Quiz: vector spaces", NoteType.QUIZ, 6,
+            items = listOf(ItemMeta("la-p1", "la-q", ItemType.PROBLEM, "A basis of the plane", writtenPages = 1)),
+        ),
         sources = samplePdfs,
     ),
-    Notebook("ml", "Machine Learning", "#34D399", sections = sections("ml", "Quick Notes" to 3)),
-    Notebook("res", "Research ideas", "#F0C966", sections = sections("res", "Quick Notes" to 1, "Papers" to 22)),
-    Notebook("gen", "General", "#E85D75", sections = sections("gen", "Quick Notes" to 1)),
+    Notebook("ml", "Machine Learning", "#34D399", notes = notes("ml", "Quick Notes" to 3)),
+    Notebook("res", "Research ideas", "#F0C966", notes = notes("res", "Quick Notes" to 1, "Papers" to 22)),
+    Notebook("gen", "General", "#E85D75", notes = notes("gen", "Quick Notes" to 1)),
 )
 
 @Composable
@@ -64,24 +68,22 @@ private fun LibrarySample(dark: Boolean, activeId: String = "la") = WhiteboardTh
     NotebookLibrary(
         notebooks = sampleNotebooks,
         activeNotebookId = activeId,
-        activeSectionId = "la-2",
+        activeNoteId = "la-2",
+        activeProblemId = null,
         syncState = SyncConnectionState.Connected("ws://preview", "desktop"),
-        onSelectSection = { _, _ -> },
+        onSelectNote = { _, _ -> },
+        onSelectProblem = { _, _ -> },
         onCreateNotebook = { _, _, _ -> },
         onSetNotebookPath = { _, _ -> },
         onDeleteNotebook = {},
-        onCreateSection = { _, _ -> },
-        onDeleteSection = { _, _ -> },
+        onCreateNote = { _, _, _ -> },
+        onDeleteNote = { _, _ -> },
         onDismiss = {},
         onRenameNotebook = { _, _ -> },
-        onRenameSection = { _, _, _ -> },
+        onRenameNote = { _, _, _ -> },
         onAddSource = {},
         onOpenSource = { _, _ -> },
         onRemoveSource = { _, _ -> },
-        chapters = mapOf(
-            "la" to listOf(LibraryChapter("course/la/spaces", "Vector spaces"), LibraryChapter("course/la/maps", "Linear maps")),
-        ),
-        onOpenChapter = { _, _ -> },
     )
 }
 

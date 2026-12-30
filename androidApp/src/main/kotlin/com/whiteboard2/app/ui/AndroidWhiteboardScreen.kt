@@ -48,9 +48,6 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,7 +56,6 @@ import com.whiteboard2.app.BuildConfig
 import com.whiteboard2.app.ink.INK_PALETTE
 import com.whiteboard2.app.ink.INK_SIZES
 import com.whiteboard2.app.ink.InkCanvasView
-import com.whiteboard2.app.ink.InkDocument
 import com.whiteboard2.app.ink.InkTool
 import com.whiteboard2.app.ink.PaperTemplate
 import com.whiteboard2.app.ink.PenButtonAction
@@ -71,10 +67,8 @@ import com.whiteboard2.app.notebooklm.NotebookLmSyncDialog
 import com.whiteboard2.app.toInk
 import com.whiteboard2.app.toWb
 import com.whiteboard2.app.ui.canvas.PenButtonLearnModal
-import com.whiteboard2.app.ui.course.CourseLayer
-import com.whiteboard2.app.ui.course.CoursePanelState
-import com.whiteboard2.app.ui.course.toolbarEndInset
 import com.whiteboard2.app.ui.export.PageSelectionModal
+import com.whiteboard2.app.ui.items.ItemsLayer
 import com.whiteboard2.app.ui.pdf.PdfReaderOverlay
 import com.whiteboard2.app.ui.pdf.importPdfFromUri
 import com.whiteboard2.sync.DEFAULT_USB_SYNC_URL
@@ -88,6 +82,7 @@ import com.whiteboard2.ui.connect.InternetSyncCallbacks
 import com.whiteboard2.ui.connect.InternetSyncModal
 import com.whiteboard2.ui.connect.MirrorModalMode
 import com.whiteboard2.ui.connect.MirrorToDesktopModal
+import com.whiteboard2.ui.notebook.DeletedPagesDialog
 import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import kotlinx.coroutines.Dispatchers
@@ -112,21 +107,12 @@ fun AndroidWhiteboardScreen(
     val notebookLmTestStatus by viewModel.notebookLmTestStatus.collectAsStateWithLifecycle()
     val notebookLmIsTesting by viewModel.notebookLmIsTesting.collectAsStateWithLifecycle()
     val discoveredHosts by viewModel.discoveredHosts.collectAsStateWithLifecycle()
-    val docLoadEvent by viewModel.documentLoadEvent.collectAsStateWithLifecycle()
+    val nextDocument by viewModel.nextDocument.collectAsStateWithLifecycle()
     val extendedColors = LocalWhiteboardColors.current
-    val courseNote by viewModel.course.note.collectAsStateWithLifecycle()
-    val libraryChapters by viewModel.course.libraryChapters.collectAsStateWithLifecycle()
-    val coursePanel = remember { CoursePanelState() }
-    val containerSize = LocalWindowInfo.current.containerSize
-    val screenSize = with(LocalDensity.current) { containerSize.toSize().toDpSize() }
-    val coursePanelSize = coursePanel.size(courseNote, screenSize)
-    LaunchedEffect(uiState.activeSectionId) { coursePanel.onNoteShown(uiState.activeSectionId) }
-
     val penConfigStore = remember(context) { PenConfigStore(context) }
     var penBindings by remember { mutableStateOf(penConfigStore.load()) }
 
     var canvasViewRef by remember { mutableStateOf<InkCanvasView?>(null) }
-    var lastAppliedDocVersion by remember { mutableLongStateOf(-1L) }
 
     var activeTool by remember { mutableStateOf(InkTool.PEN) }
     var previousNonEraserTool by remember { mutableStateOf(InkTool.PEN) }
@@ -144,10 +130,13 @@ fun AndroidWhiteboardScreen(
     var pageToastText by remember { mutableStateOf<String?>(null) }
     var pageToastNonce by remember { mutableLongStateOf(0L) }
     var pageToastDurationMs by remember { mutableLongStateOf(1600L) }
+    /** The deleted page that Undo in the message bar brings back. */
+    var undoPageId by remember { mutableStateOf<String?>(null) }
 
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     var showPenConfigModal by remember { mutableStateOf(false) }
-    var showPdfReader by remember { mutableStateOf(false) }
+    var layers by remember { mutableStateOf(Layers()) }
+    var pdfTarget by remember { mutableStateOf<PdfTarget?>(null) }
     var isImportingPdf by remember { mutableStateOf(false) }
     // Saved because Android may recreate the activity while the file picker is open.
     var pdfImportNotebookId by rememberSaveable { mutableStateOf("") }
@@ -177,8 +166,11 @@ fun AndroidWhiteboardScreen(
     var learningTarget by remember { mutableStateOf<String?>(null) }
     var lastDetectedNote by remember { mutableStateOf<String?>(null) }
 
-    fun showPageToast(msg: String?, durationMs: Long = 1600L) {
+    fun showPageToast(msg: String?, durationMs: Long = 1600L, undoPage: String? = null) {
         if (msg.isNullOrBlank()) return
+        // Turning a page must not take Undo away.
+        if (undoPageId != null && undoPage == null && durationMs < 4000L) return
+        undoPageId = undoPage
         pageToastDurationMs = durationMs
         pageToastText = msg
         pageToastNonce += 1L
@@ -188,6 +180,7 @@ fun AndroidWhiteboardScreen(
         if (pageToastText != null) {
             delay(pageToastDurationMs)
             pageToastText = null
+            undoPageId = null
         }
     }
 
@@ -258,30 +251,26 @@ fun AndroidWhiteboardScreen(
         }
     }
 
-    fun applyDocumentToCanvas(canvas: InkCanvasView, doc: InkDocument) {
-        canvas.loadDocument(doc)
-        refreshCanvasCounters(canvas)
+    LaunchedEffect(canvasViewRef, nextDocument) {
+        val canvas = canvasViewRef ?: return@LaunchedEffect
+        val next = nextDocument ?: return@LaunchedEffect
+        if (viewModel.takeDocument(next)) refreshCanvasCounters(canvas)
     }
 
-    LaunchedEffect(canvasViewRef, docLoadEvent) {
-        val canvas = canvasViewRef ?: return@LaunchedEffect
-        val event = docLoadEvent ?: return@LaunchedEffect
-        if (event.version != lastAppliedDocVersion) {
-            lastAppliedDocVersion = event.version
-            applyDocumentToCanvas(canvas, event.document)
-            viewModel.markDocumentApplied(event.sectionKey)
-        }
-    }
+    val hasItems = uiState.items.isNotEmpty()
+    LaunchedEffect(canvasViewRef, hasItems) { canvasViewRef?.swipeUpLabel = if (hasItems) "Items" else "Sources" }
+    LaunchedEffect(uiState.items) { layers = layers.without(uiState.items) }
 
     // Apply inbound real-time sync deltas directly to InkCanvasView
     LaunchedEffect(canvasViewRef) {
         val canvas = canvasViewRef ?: return@LaunchedEffect
-        viewModel.remoteCanvasEvents.collect { msg ->
+        viewModel.remoteCanvasEvents.collect { (docId, msg) ->
+            if (viewModel.shownDocId != docId) return@collect
             val currentPages = canvas.pageCount()
             when (msg) {
                 is SyncMessage.StrokeBegin -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteWetBegin(
                             pageIndex = msg.pageIndex,
@@ -295,7 +284,7 @@ fun AndroidWhiteboardScreen(
                 }
                 is SyncMessage.StrokePoints -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteWetPoints(
                             pageIndex = msg.pageIndex,
@@ -306,17 +295,17 @@ fun AndroidWhiteboardScreen(
                 }
                 is SyncMessage.StrokeEnd -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         val committed = canvas.applyRemoteWetEnd(msg.pageIndex, msg.strokeId)
                         if (committed != null) {
-                            viewModel.persistRemoteStroke(msg.sectionId, msg.pageIndex, committed)
+                            viewModel.persistRemoteStroke(committed.first, committed.second)
                         }
                     }
                 }
                 is SyncMessage.AddStrokes -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteStrokes(
                             pageIndex = msg.pageIndex,
@@ -326,7 +315,7 @@ fun AndroidWhiteboardScreen(
                 }
                 is SyncMessage.EraseStrokes -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteErase(msg.pageIndex, msg.strokeIds)
                     }
@@ -337,15 +326,16 @@ fun AndroidWhiteboardScreen(
                 }
                 is SyncMessage.DeletePage -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
+                        canvas.commitPendingStrokes()
                         canvas.applyRemoteDeletePage(msg.pageIndex)
                         refreshCanvasCounters(canvas)
                     }
                 }
                 is SyncMessage.SelectPage -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteSelectPage(msg.pageIndex)
                         refreshCanvasCounters(canvas)
@@ -353,14 +343,14 @@ fun AndroidWhiteboardScreen(
                 }
                 is SyncMessage.ClearPage -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteClearPage(msg.pageIndex)
                     }
                 }
                 is SyncMessage.SetBackground -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteSetBackground(msg.pageIndex, msg.background.toInk())
                         refreshCanvasCounters(canvas)
@@ -368,21 +358,21 @@ fun AndroidWhiteboardScreen(
                 }
                 is SyncMessage.AddImage -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteAddImage(msg.pageIndex, msg.image.toInk())
                     }
                 }
                 is SyncMessage.UpdateImage -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteUpdateImage(msg.pageIndex, msg.imageId, msg.x, msg.y, msg.width, msg.height)
                     }
                 }
                 is SyncMessage.DeleteImage -> {
                     if (msg.pageIndex !in 0 until currentPages) {
-                        viewModel.requestActiveSectionResync()
+                        viewModel.resyncDocument()
                     } else {
                         canvas.applyRemoteDeleteImage(msg.pageIndex, msg.imageId)
                     }
@@ -413,9 +403,8 @@ fun AndroidWhiteboardScreen(
     val currentLearningTarget by rememberUpdatedState(learningTarget)
     val currentShowPenConfig by rememberUpdatedState(showPenConfigModal)
     val currentShowDeleteConfirm by rememberUpdatedState(showDeletePageConfirm)
-    val currentShowPdfReader by rememberUpdatedState(showPdfReader)
+    val currentLayer by rememberUpdatedState(layers.top)
     val currentShowQrScanner by rememberUpdatedState(showQrScanner)
-    val currentCourseCoversCanvas by rememberUpdatedState(coursePanelSize == screenSize)
 
     DisposableEffect(Unit) {
         onRegisterPenKeyHandler { event ->
@@ -451,8 +440,8 @@ fun AndroidWhiteboardScreen(
                 !currentUiState.showNotebookLmAuthDialog &&
                 !currentShowPenConfig &&
                 !currentShowDeleteConfirm &&
-                !currentShowPdfReader &&
-                !currentCourseCoversCanvas &&
+                currentLayer == Layer.CANVAS &&
+                currentUiState.deletedPages == null &&
                 !currentShowQrScanner
             if (!onCanvas) {
                 return@onRegisterPenKeyHandler false
@@ -467,10 +456,7 @@ fun AndroidWhiteboardScreen(
         }
         onDispose {
             onRegisterPenKeyHandler(null)
-            viewModel.activeDocumentProvider = null
-            viewModel.activeSyncDocumentProvider = null
-            viewModel.commitCanvasStrokes = null
-            viewModel.markDocumentApplied(null)
+            canvasViewRef?.let(viewModel::detachCanvas)
         }
     }
 
@@ -487,7 +473,8 @@ fun AndroidWhiteboardScreen(
 
     val anyOverlayOpen = showDeletePageConfirm ||
         showPenConfigModal ||
-        showPdfReader ||
+        layers.top != Layer.CANVAS ||
+        uiState.deletedPages != null ||
         showQrScanner ||
         uiState.exportPreviewDocument != null ||
         uiState.showMirrorModal ||
@@ -495,6 +482,8 @@ fun AndroidWhiteboardScreen(
         uiState.showNotebooksDrawer ||
         uiState.showNotebookLmDialog ||
         uiState.showNotebookLmAuthDialog
+
+    PlatformBackHandler(enabled = !anyOverlayOpen && uiState.activeProblemId != null) { viewModel.closeProblem() }
 
     PlatformBackHandler(enabled = anyOverlayOpen) {
         when {
@@ -504,7 +493,8 @@ fun AndroidWhiteboardScreen(
                 learningTarget = null
                 showPenConfigModal = false
             }
-            showPdfReader -> showPdfReader = false
+            uiState.deletedPages != null -> viewModel.dismissDeletedPages()
+            layers.top != Layer.CANVAS -> layers = layers.down()
             uiState.showNotebookLmAuthDialog -> viewModel.dismissNotebookLmAuthDialog()
             uiState.showNotebookLmDialog -> viewModel.dismissNotebookLmDialog()
             uiState.exportPreviewDocument != null -> viewModel.dismissExportModal()
@@ -568,15 +558,11 @@ fun AndroidWhiteboardScreen(
                         isToolbarVisible = true
                         showQuickUtils = true
                     }
-                    // In a course note the course is the reader. Any other note has its PDFs.
                     onSwipeUpRequested = {
-                        val course = viewModel.course.note.value
-                        if (course != null) {
-                            commitPendingStrokes()
-                            coursePanel.swipeUp(course, activeScratchTag().problemId)
-                        } else if (!viewModel.isCourseNoteOpen()) {
-                            showPdfReader = true
-                        }
+                        commitPendingStrokes()
+                        val state = viewModel.uiState.value
+                        pdfTarget = null
+                        layers = layers.swipeUpOnCanvas(state.items, state.activeProblemId)
                     }
                     onSwipeDownRequested = null
                     onStylusButtonTriggered = { action ->
@@ -589,57 +575,56 @@ fun AndroidWhiteboardScreen(
                     }
 
                     // Outbound real-time sync hooks
-                    onWetStrokeBegin = { pageIdx, strokeId, tool, color, size, point ->
+                    onWetStrokeBegin = { page, strokeId, tool, color, size, point ->
                         showQuickUtils = false
-                        viewModel.sendWetStrokeBegin(pageIdx, strokeId, tool, color, size, point)
+                        viewModel.sendWetStrokeBegin(page, strokeId, tool, color, size, point)
                     }
-                    onWetStrokePoints = { pageIdx, strokeId, points ->
-                        viewModel.sendWetStrokePoints(pageIdx, strokeId, points)
+                    onWetStrokePoints = { page, strokeId, points ->
+                        viewModel.sendWetStrokePoints(page, strokeId, points)
                     }
-                    onWetStrokeEnd = { pageIdx, strokeId ->
-                        viewModel.sendWetStrokeEnd(pageIdx, strokeId)
+                    onWetStrokeEnd = { page, strokeId ->
+                        viewModel.sendWetStrokeEnd(page, strokeId)
                     }
-                    onStrokeCommitted = { pageIdx, stroke ->
-                        viewModel.sendStrokeCommitted(pageIdx, stroke)
+                    onStrokeCommitted = { page, stroke ->
+                        viewModel.sendStrokeCommitted(page, stroke)
                     }
-                    onStrokesErased = { pageIdx, strokeIds ->
-                        viewModel.sendStrokesErased(pageIdx, strokeIds)
+                    onStrokesErased = { page, strokeIds ->
+                        viewModel.sendStrokesErased(page, strokeIds)
                     }
-                    onUndoRedoDelta = { pageIdx, added, removedIds ->
-                        viewModel.sendUndoRedoDelta(pageIdx, added, removedIds)
+                    onUndoRedoDelta = { page, added, removedIds ->
+                        viewModel.sendUndoRedoDelta(page, added, removedIds)
                     }
-                    onPageAdded = { pageId, bg, tag ->
-                        viewModel.sendPageAdded(pageId, bg, tag)
+                    onPageAdded = { pageId, bg ->
+                        viewModel.sendPageAdded(pageId, bg)
                     }
-                    onPageDeleted = { pageIdx ->
-                        viewModel.sendPageDeleted(pageIdx)
+                    onPageDeleted = { page, wasEmpty ->
+                        viewModel.sendPageDeleted(page)
+                        if (!wasEmpty) showPageToast("Page deleted", durationMs = 8000L, undoPage = page.id)
                     }
-                    onPageSelectedByUser = { pageIdx ->
-                        viewModel.sendPageSelected(pageIdx)
+                    onPageSelectedByUser = { page ->
+                        viewModel.sendPageSelected(page)
                     }
-                    onPageCleared = { pageIdx ->
-                        viewModel.sendPageCleared(pageIdx)
+                    onPageCleared = { page, strokeIds ->
+                        viewModel.sendStrokesErased(page, strokeIds)
                     }
-                    onPaperTemplateChanged = { pageIdx, bg ->
-                        viewModel.sendPaperTemplateChanged(pageIdx, bg)
+                    onPaperTemplateChanged = { page, bg ->
+                        viewModel.sendPaperTemplateChanged(page, bg)
                     }
-                    onImageAdded = { pageIdx, image ->
-                        viewModel.sendImageAdded(pageIdx, image)
+                    onImageAdded = { page, image ->
+                        viewModel.sendImageAdded(page, image)
                     }
-                    onImageUpdated = { pageIdx, image ->
-                        viewModel.sendImageUpdated(pageIdx, image)
+                    onImageUpdated = { page, image ->
+                        viewModel.sendImageUpdated(page, image)
                     }
-                    onImageDeleted = { pageIdx, imageId ->
-                        viewModel.sendImageDeleted(pageIdx, imageId)
+                    onImageDeleted = { page, imageId ->
+                        viewModel.sendImageDeleted(page, imageId)
                     }
-                    onImageMovedAcrossPages = { fromIdx, toIdx, image ->
-                        viewModel.sendImageMovedAcrossPages(fromIdx, toIdx, image)
+                    onImageMovedAcrossPages = { from, to, image ->
+                        viewModel.sendImageMovedAcrossPages(from, to, image)
                     }
 
                     canvasViewRef = this
-                    viewModel.activeDocumentProvider = { exportDocument() }
-                    viewModel.activeSyncDocumentProvider = { exportSyncDocument() }
-                    viewModel.commitCanvasStrokes = { commitPendingStrokes() }
+                    viewModel.attachCanvas(this)
                 }
             },
         )
@@ -664,7 +649,7 @@ fun AndroidWhiteboardScreen(
 
         // Top Floating Canvas Toolbar
         CanvasToolbar(
-            notebookSectionLabel = uiState.notebookSectionLabel,
+            title = uiState.docTitle,
             isVisible = isToolbarVisible && canvasFocused,
             activeTool = activeTool.toWb(),
             activeSwatchIndex = activeSwatchIndex,
@@ -779,7 +764,6 @@ fun AndroidWhiteboardScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(end = toolbarEndInset(coursePanelSize, screenSize))
                 .padding(top = 8.dp, start = 12.dp, end = 12.dp)
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
@@ -884,34 +868,49 @@ fun AndroidWhiteboardScreen(
             }
         }
 
-        courseNote?.let { note ->
-            CourseLayer(
-                note = note,
-                state = coursePanel,
-                screen = screenSize,
-                activePageIndex = activePageIndex,
-                canvas = canvasViewRef,
-                viewModel = viewModel,
-                enabled = !anyOverlayOpen,
+        val layerItem = uiState.items.firstOrNull { it.id == layers.itemId }
+        if (layers.top == Layer.ITEMS && layerItem != null) {
+            ItemsLayer(
+                items = uiState.items,
+                itemId = layerItem.id,
+                isDark = uiState.isDark,
+                onShowItem = { layers = layers.showItem(it) },
+                onOpenProblem = { item ->
+                    layers = layers.toCanvas()
+                    viewModel.openProblem(uiState.activeNotebookId, item.noteId, item.id)
+                },
+                onOpenSource = { item ->
+                    val notebook = uiState.activeNotebook
+                    val target = notebook?.let { Layers.pdfFor(item, it) }
+                    if (target != null && target.sha256 != notebook.activeSource?.sha256) {
+                        viewModel.selectNotebookSource(notebook.id, target.sha256)
+                    }
+                    pdfTarget = target
+                    layers = layers.openPdf()
+                },
+                onClose = { layers = layers.down() },
             )
         }
 
-        // Unified Notebooks & Sections Drawer Sheet
+        // Notebooks
         if (uiState.showNotebooksDrawer) {
             Box(modifier = Modifier.fillMaxSize()) {
                 NotebookLibrary(
                     notebooks = uiState.notebooks,
                     activeNotebookId = uiState.activeNotebookId,
-                    activeSectionId = uiState.activeSectionId,
+                    activeNoteId = uiState.activeNoteId,
+                    activeProblemId = uiState.activeProblemId,
                     syncState = syncState,
-                    onSelectSection = viewModel::selectSection,
+                    onSelectNote = viewModel::selectNote,
+                    onSelectProblem = { notebookId, problem -> viewModel.openProblem(notebookId, problem.noteId, problem.id) },
                     onCreateNotebook = viewModel::createNotebook,
                     onSetNotebookPath = viewModel::setNotebookPath,
                     onDeleteNotebook = viewModel::deleteNotebook,
-                    onCreateSection = viewModel::createSection,
-                    onDeleteSection = viewModel::deleteSection,
+                    onCreateNote = viewModel::createNote,
+                    onDeleteNote = { _, noteId -> viewModel.deleteNote(noteId) },
                     onRenameNotebook = viewModel::renameNotebook,
-                    onRenameSection = viewModel::renameSection,
+                    onRenameNote = { _, noteId, name -> viewModel.renameNote(noteId, name) },
+                    onShowDeletedPages = viewModel::showDeletedPages,
                     onAddSource = { notebookId ->
                         pdfImportNotebookId = notebookId
                         pdfImportLauncher.launch(arrayOf("application/pdf"))
@@ -919,13 +918,12 @@ fun AndroidWhiteboardScreen(
                     onOpenSource = { notebookId, sha256 ->
                         viewModel.openNotebookSource(notebookId, sha256) {
                             viewModel.dismissNotebooksDrawer()
-                            showPdfReader = true
+                            pdfTarget = null
+                            layers = layers.openPdf()
                         }
                     },
                     onRemoveSource = viewModel::removeNotebookSource,
                     isImportingSource = isImportingPdf,
-                    chapters = libraryChapters,
-                    onOpenChapter = viewModel::openChapter,
                     onDismiss = viewModel::dismissNotebooksDrawer,
                 )
                 if (BuildConfig.ENABLE_NOTEBOOKLM) {
@@ -1032,7 +1030,7 @@ fun AndroidWhiteboardScreen(
         if (exportDoc != null) {
             PageSelectionModal(
                 document = exportDoc,
-                title = "Export PDF · ${uiState.notebookSectionLabel}",
+                title = "Export PDF · ${uiState.docTitle}",
                 confirmLabel = "Export PDF",
                 onConfirmSelectedIndices = { indices ->
                     viewModel.confirmExportPdf(context, indices)
@@ -1048,7 +1046,7 @@ fun AndroidWhiteboardScreen(
                 onConfirm = {
                     showDeletePageConfirm = false
                     canvasViewRef?.let { canvas ->
-                        if (canvas.deletePage(canvas.activePageIndex(), "Page deleted")) {
+                        if (canvas.deletePage(canvas.activePageIndex())) {
                             activePageIndex = canvas.activePageIndex()
                             pageCount = canvas.pageCount()
                         }
@@ -1092,14 +1090,15 @@ fun AndroidWhiteboardScreen(
         }
 
         // ReadEra-Style Stacked PDF Reader Overlay
-        if (showPdfReader) {
-            val activeNotebook = uiState.notebooks.firstOrNull { it.id == uiState.activeNotebookId }
+        if (layers.top == Layer.PDF) {
+            val activeNotebook = uiState.activeNotebook
             if (activeNotebook != null) {
                 PdfReaderOverlay(
                     notebookId = activeNotebook.id,
                     notebookName = activeNotebook.name,
-                    pdfs = activeNotebook.pdfSources,
+                    pdfs = activeNotebook.sources,
                     activePdf = activeNotebook.activeSource,
+                    target = pdfTarget,
                     onAddPdf = { name, sha256, count ->
                         viewModel.addNotebookSource(activeNotebook.id, name, sha256, count)
                     },
@@ -1125,16 +1124,32 @@ fun AndroidWhiteboardScreen(
                                 },
                             )
                         }
-                        showPdfReader = false
+                        layers = layers.toCanvas()
                     },
-                    onClose = { showPdfReader = false },
+                    onClose = { layers = layers.down() },
                 )
             }
         }
 
+        uiState.deletedPages?.let { deleted ->
+            DeletedPagesDialog(
+                title = deleted.title,
+                pages = deleted.pages,
+                onRestore = viewModel::restorePage,
+                onDismiss = viewModel::dismissDeletedPages,
+            )
+        }
+
         // Every message in the app shows here. Last in the Box, so open dialogs don't cover it.
         MessageBar(
-            message = pageToastText,
+            message = pageToastText ?: uiState.notice,
+            actionLabel = "Undo".takeIf { undoPageId != null },
+            onAction = {
+                undoPageId?.let(viewModel::restorePage)
+                undoPageId = null
+                pageToastText = null
+            },
+            onDismiss = viewModel::dismissNotice.takeIf { pageToastText == null && uiState.notice != null },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()

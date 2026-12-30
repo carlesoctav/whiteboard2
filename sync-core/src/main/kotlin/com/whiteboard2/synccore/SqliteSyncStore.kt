@@ -92,6 +92,9 @@ interface SyncStore : AutoCloseable {
     ): TailAppendResult
 
     fun pullTailOps(vaultId: String, afterSeq: Long, limit: Int): TailPullResult
+
+    /** All ops of these types, in order. */
+    fun tailOpsOfTypes(vaultId: String, opTypes: Set<String>): List<VaultOpRecord>
     fun resolveTailOps(vaultId: String, opIds: List<String>): TailResolveResult
 
     fun appendSourceOp(
@@ -835,18 +838,8 @@ class SqliteSyncStore(
             vaultId,
             afterSeq,
             capped + 1,
-        ) { rs ->
-            VaultOpRecord(
-                vaultId = rs.getString(1),
-                seq = rs.getLong(2),
-                opId = rs.getString(3),
-                deviceId = rs.getString(4),
-                writerEpoch = rs.getLong(5),
-                opType = rs.getString(6),
-                payloadJson = rs.getString(7),
-                createdAt = rs.getLong(8),
-            )
-        }
+            map = ::readVaultOp,
+        )
         val hasMore = rows.size > capped
         return TailPullResult(
             vault = vault,
@@ -854,6 +847,30 @@ class SqliteSyncStore(
             hasMore = hasMore,
         )
     }
+
+    @Synchronized
+    override fun tailOpsOfTypes(vaultId: String, opTypes: Set<String>): List<VaultOpRecord> = query(
+        """
+        SELECT vault_id, seq, op_id, device_id, writer_epoch, op_type, payload_json, created_at
+        FROM vault_ops
+        WHERE vault_id = ? AND op_type IN (${opTypes.joinToString { "?" }})
+        ORDER BY seq ASC
+        """.trimIndent(),
+        vaultId,
+        *opTypes.toTypedArray(),
+        map = ::readVaultOp,
+    )
+
+    private fun readVaultOp(rs: ResultSet) = VaultOpRecord(
+        vaultId = rs.getString(1),
+        seq = rs.getLong(2),
+        opId = rs.getString(3),
+        deviceId = rs.getString(4),
+        writerEpoch = rs.getLong(5),
+        opType = rs.getString(6),
+        payloadJson = rs.getString(7),
+        createdAt = rs.getLong(8),
+    )
 
     @Synchronized
     override fun resolveTailOps(vaultId: String, opIds: List<String>): TailResolveResult {

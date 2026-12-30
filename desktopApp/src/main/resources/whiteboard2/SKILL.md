@@ -1,85 +1,50 @@
 ---
 name: whiteboard2
 description: |
-  Read and inspect the user's Whiteboard2 handwritten notes (from their synced
-  Android tablet or local desktop notebooks) by inspecting recent context with
-  `wb2 context`, listing notebooks/sections/pages with `wb2 ls`, and rendering
-  pages to PNG with `wb2 render`, then viewing the PNG with `read_file`. Use
-  whenever the user asks to read, look at, check, or transcribe their
-  whiteboard, tablet notes, or a specific notebook/section/page.
+  Read the user's handwritten notes in 2Sigma (their tablet notebook, once
+  called Whiteboard2) with the `wb` command, and make quizzes, problems,
+  reviews and explanations there. Start with `wb context`, render pages to PNG
+  with `wb render`, then look at the PNG. Use whenever the user asks to read,
+  look at, check, mark or transcribe their notes, whiteboard, quiz or problems,
+  or asks for a quiz, a review or problems in their notebook.
 ---
 
-## Overview
+`wb` (also installed as `wb2`) works in two ways:
 
-`wb2` is a headless CLI for inspecting Whiteboard2 SQLite notebooks stored under
-`~/.local/share/whiteboard2/` (both the synced Android tablet mirror and local
-desktop notebooks).
+- `wb context`, `wb ls` and `wb render` read the copy on this computer. They work offline.
+- All other commands run on the user's 2Sigma server. `wb help` lists them.
 
-## Commands
+A notebook has PDFs and notes. A note has a type: note, quiz, review or missing semester. It can have problems and explanations, and each problem has its own pages for the user's work.
 
-### 1. Get recent context
-
-```bash
-wb2 context [--source android|local]
-```
-
-- Defaults to `android` if a synced tablet DB exists, else `local`.
-- Shows the source/device name, the last 5 most recently updated pages (with active `*` marker, notebook/section/page number, stroke count, and exact `wb2 render ...` command), `active pdf:` (the active notebook's active PDF marked with `*`) and stacked `other pdfs:` across notebooks (each showing filename, page count, last 5 opened 1-based PDF page numbers, and the synced local PDF file path under `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` which you can inspect directly with `read_file`), and the `.qalc` companion folder (`/home/carlesoctav/personal/wb2`) with up to 10 most recently modified `.qalc` files.
-
-### 2. List notebooks, sections, and pages
+## Look at the handwriting
 
 ```bash
-wb2 ls [--source android|local]
+wb context [--source android|local]
+wb ls [--source android|local]
+wb render [--source android|local] [--notebook <name|id>] [--note <name|id>] [--problem <title|id>] \
+          [--page <N|start-end|a,b-c>] [--theme dark|light] [-o <path.png>]
 ```
 
-- Lists available sources (`android` if a synced tablet DB exists, plus `local`),
-  all notebooks and sections with their IDs, page counts, and active markers (`*`,
-  1-based page numbers).
+- `android` is the tablet's copy, and the default when there is one. `local` is the desktop's own notebooks.
+- `wb context` shows the last pages with the `wb render` command for each, the open PDF and the other PDFs with their file paths and last pages, and the newest `.qalc` files.
+- `wb ls` shows all notebooks, notes and problems with their ids. `*` marks what is open.
+- `wb render` without options draws the open page of the open note. Pages count from 1. It prints the path of each PNG, by default `/tmp/wb2-page.png`, or `/tmp/wb2-page-p10.png` and so on for several pages. Open the PNG to see the page. Try `--theme light` when it is hard to read.
 
-### 3. Render page(s) to PNG
+## Quizzes, problems and reviews
+
+These need `WB2_MCP_TOKEN`, and `WB2_SERVER_URL` unless this computer is paired. Before you make or mark anything, run the command that explains how:
 
 ```bash
-wb2 render [--source android|local] \
-           [--notebook <name|id>] \
-           [--section <name|id>] \
-           [--page <N|start-end|a,b-c>] \
-           [--theme dark|light] \
-           [-o <path.png>]
+wb quiz context        # or: wb review context
 ```
 
-- Defaults:
-  - `--source`: `android` if a synced tablet DB exists, else `local`
-  - `--notebook` / `--section`: active notebook and section in that DB (matches exact ID or case-insensitive name)
-  - `--page`: active page (1-based)
-  - `--theme`: `dark`
-  - `-o`: `/tmp/wb2-page.png`
-- Multi-page `--page` specs:
-  - Single page: `--page 5` (writes to `-o`, e.g. `/tmp/wb2-page.png`)
-  - Inclusive range: `--page 10-13`
-  - Comma-separated mix: `--page 2,5-7,12` (deduplicated in order)
-  - When rendering multiple pages, numbered filenames are derived from `-o` (e.g. `/tmp/wb2-page-p10.png`, `/tmp/wb2-page-p11.png`, ...) and each absolute path is printed on its own line to stdout.
-
-### 4. Print or install this skill
+`wb help problem add` shows the arguments of one command. Give long texts from a file, or from stdin with `-`. Math stays intact that way:
 
 ```bash
-wb2 skill [--install]
+wb problem add "Quiz 1" --title "Limits" --body @body.typ --solution @solution.typ
+wb problem render "Limits"
 ```
 
-- Prints the bundled `SKILL.md` to stdout, or with `--install` / `install` writes it to `~/.agents/skills/whiteboard2/SKILL.md`.
+Pictures in an answer are saved, and their paths are printed. Open them. `--out <folder>` chooses the folder. An error goes to stderr with exit code 1.
 
-## Workflow
-
-1. For a quick overview of recent pages, attached notebook PDFs, and companion `.qalc` files, run:
-   ```bash
-   wb2 context
-   ```
-   Then run the printed `wb2 render ...` command (or a range like `wb2 render --page 10-13` or `--page 2,5-7`), inspect the `active pdf:` or any stacked `other pdfs:` directly with `read_file` on their printed `~/.local/share/whiteboard2/pdfs/<sha256>.pdf` path (using the printed last 5 PDF pages for context), or read any relevant `.qalc` file under `/home/carlesoctav/personal/wb2`.
-2. If the user asks about "my whiteboard" or "current page", render directly:
-   ```bash
-   wb2 render -o /tmp/wb2-page.png
-   ```
-   Then call `read_file` on `/tmp/wb2-page.png` to visually inspect the notes.
-3. If the user names a notebook, section, or page (or wants to browse what exists),
-   run `wb2 ls` first to see exact names/IDs and page counts, then render the
-   target page(s) and call `read_file` on each rendered PNG.
-4. For light-mode contrast or if dark ink is hard to read, pass `--theme light`.
+`wb skill --install` writes this text to `~/.agents/skills/whiteboard2/SKILL.md`.

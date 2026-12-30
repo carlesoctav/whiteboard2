@@ -1,19 +1,21 @@
 package com.whiteboard2.desktop.cli
 
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
+import com.whiteboard2.desktop.data.hubChange
+import com.whiteboard2.desktop.data.problemOp
+import com.whiteboard2.desktop.data.stroke
 import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.InternetSyncConfig
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_NAME
-import com.whiteboard2.model.WbPoint
-import com.whiteboard2.model.WbStroke
-import com.whiteboard2.model.WbTool
 import com.whiteboard2.sync.wire.DeviceRole
 import com.whiteboard2.sync.wire.InternetSyncJson
+import com.whiteboard2.sync.wire.WbOpPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -44,22 +46,11 @@ class Wb2StdioMcpTest {
     private fun seedWorkspace(rootDir: Path) {
         val store = DesktopWhiteboardStore(rootDir)
         try {
-            val manifest = store.local.manifest()
-            val secId = manifest.activeSectionId
-            val pageId = store.local.pageId(secId, 0)
-            store.local.insertStrokes(
-                secId,
-                pageId,
-                listOf(
-                    WbStroke(
-                        id = "stroke-1",
-                        color = "#ECEEF2",
-                        size = 4f,
-                        tool = WbTool.PEN,
-                        points = listOf(WbPoint(100f, 100f, 0.5f, 0L), WbPoint(220f, 180f, 0.5f, 16L)),
-                    ),
-                ),
-            )
+            val local = store.local
+            val noteId = local.manifest().activeNoteId
+            local.apply(WbOpPayload.AddStrokes(local.pageId(noteId, 0)!!, listOf(stroke("stroke-1"))))
+            local.applySourceOps(listOf(hubChange(1, problemOp("p1", noteId))))
+            local.apply(WbOpPayload.AddStrokes(local.pageId("p1", 0)!!, listOf(stroke("stroke-2"))))
         } finally {
             store.device?.close()
             store.local.close()
@@ -68,7 +59,7 @@ class Wb2StdioMcpTest {
 
     private fun runStdioExchange(
         rootDir: Path,
-        beforeReadSync: (suspend () -> String?)? = null,
+        hub: HubClient? = null,
         block: (send: (String) -> Unit, readJson: () -> JsonObject) -> Unit,
     ) = runBlocking {
         val clientToServerOut = PipedOutputStream()
@@ -81,7 +72,7 @@ class Wb2StdioMcpTest {
                 input = clientToServerIn,
                 output = serverToClientOut,
                 rootDir = rootDir,
-                beforeReadSync = beforeReadSync,
+                hub = hub,
             )
         }
 
@@ -117,38 +108,45 @@ class Wb2StdioMcpTest {
         send("""{"jsonrpc":"2.0","method":"notifications/initialized"}""")
     }
 
-    @Test
-    fun `stdio initialize and tools list expose exact 9 Notebook and Source tools without search`(@TempDir rootDir: Path) {
-        seedWorkspace(rootDir)
+    private fun toolNames(send: (String) -> Unit, readJson: () -> JsonObject): List<String> {
+        send("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""")
+        return readJson()["result"]!!.jsonObject["tools"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }
+    }
 
+    @Test
+    fun `without a server there are only the tools that read, and those for PDFs`(@TempDir rootDir: Path) {
+        seedWorkspace(rootDir)
         runStdioExchange(rootDir) { send, readJson ->
             initializeSession(send, readJson)
+            val names = toolNames(send, readJson)
+            assertTrue(names.containsAll(listOf("wb_context", "wb_render_page", "wb_problem_list", "wb_problem_render", "wb_quiz_context", "wb_add_source")), "$names")
+            assertFalse("wb_problem_add" in names)
+        }
+    }
 
-            send("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""")
-            val listResp = readJson()
-            val tools = listResp["result"]!!.jsonObject["tools"]!!.jsonArray
-            val toolNames = tools.map { it.jsonObject["name"]!!.jsonPrimitive.content }.toSet()
+    @Test
+    fun `tools that only the server has are passed on to it`(@TempDir rootDir: Path) {
+        seedWorkspace(rootDir)
+        FakeHub().use { hub ->
+            runStdioExchange(rootDir, HubClient.fromSettings(hub.env, rootDir)) { send, readJson ->
+                initializeSession(send, readJson)
+                val names = toolNames(send, readJson)
+                assertTrue("wb_problem_add" in names)
+                assertEquals(names.distinct(), names)
 
-            val expected = setOf(
-                "wb_context",
-                "wb_list_notebooks",
-                "wb_get_notebook",
-                "wb_create_notebook",
-                "wb_render_page",
-                "wb_list_sources",
-                "wb_get_source",
-                "wb_read_source_pages",
-                "wb_add_source",
-            )
-            assertEquals(expected, toolNames)
-            assertFalse("wb_search_source" in toolNames)
-            assertFalse("wb_search_pdf" in toolNames)
+                fun call(name: String, arguments: String): JsonObject {
+                    send("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"$name","arguments":$arguments}}""")
+                    return readJson()["result"]!!.jsonObject
+                }
+                val result = call("wb_problem_add", """{"note":"Quiz","source_page":3}""")
+                assertEquals("done", result["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content)
+                assertEquals("wb_problem_add", hub.lastTool)
+                assertEquals<JsonElement>(json.parseToJsonElement("""{"note":"Quiz","source_page":3}"""), hub.lastArguments!!)
 
-            val addSourceProps = tools
-                .first { it.jsonObject["name"]!!.jsonPrimitive.content == "wb_add_source" }
-                .jsonObject["inputSchema"]!!.jsonObject["properties"]!!.jsonObject
-            assertTrue("local_path" in addSourceProps, "stdio wb_add_source must support local_path")
-            assertTrue("url" in addSourceProps, "stdio wb_add_source must support url")
+                val list = call("wb_problem_list", "{}")["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+                assertTrue("Problem p1" in list && "\"needs_mark\":true" in list, list)
+                assertEquals("wb_problem_add", hub.lastTool, "reading stays on this computer")
+            }
         }
     }
 

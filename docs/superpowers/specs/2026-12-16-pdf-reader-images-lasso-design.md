@@ -1,5 +1,7 @@
 # Whiteboard 2: ReadEra-Style PDF Reader, Screenshot-to-Canvas, Image Drag/Resize, Lasso & `wb2` PDF Context
 
+> **Changed since this was written.** The app is now called 2Sigma, and the command `wb` (`wb2` still works). A section is now a *note*, which has a type (note, quiz, review, missing semester) and can hold problems and explanations. Each problem has its own pages. Ink and pictures belong to a page by its id alone, so `section_id` is gone from their tables, and sync messages name a note or problem with `doc_id`. The tables are in `core/src/commonMain/kotlin/com/whiteboard2/db/WhiteboardSchema.kt`. The AI courses that came later were removed.
+
 **Date:** 2026-12-16  
 **Repo:** `/home/carlesoctav/personal/whiteboard2/`
 

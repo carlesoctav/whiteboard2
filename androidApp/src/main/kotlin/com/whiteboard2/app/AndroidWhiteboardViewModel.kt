@@ -4,55 +4,52 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.database.sqlite.SQLiteException
 import android.os.Build
+import android.util.Log
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.whiteboard2.app.course.CourseController
-import com.whiteboard2.app.course.CourseFiles
-import com.whiteboard2.app.course.CourseNote
-import com.whiteboard2.app.course.OpenNote
-import com.whiteboard2.app.course.ScratchTag
-import com.whiteboard2.app.course.checkPrompt
-import com.whiteboard2.app.course.isCourseKind
-import com.whiteboard2.app.data.AndroidWhiteboardStore
 import com.whiteboard2.app.export.buildWhiteboardShareContext
 import com.whiteboard2.app.export.cleanupStaleExports
 import com.whiteboard2.app.export.copyWhiteboardContextToClipboard
 import com.whiteboard2.app.export.exportWhiteboardToPdf
 import com.whiteboard2.app.export.shareWhiteboardPdf
+import com.whiteboard2.app.ink.InkCanvasView
 import com.whiteboard2.app.ink.InkDocument
 import com.whiteboard2.app.ink.InkImage
 import com.whiteboard2.app.ink.InkPoint
 import com.whiteboard2.app.ink.InkStroke
 import com.whiteboard2.app.ink.InkTool
+import com.whiteboard2.app.ink.PageRef
 import com.whiteboard2.app.ink.PaperTemplate
 import com.whiteboard2.app.notebooklm.NotebookLmAuthConfig
 import com.whiteboard2.app.notebooklm.NotebookLmAuthStore
 import com.whiteboard2.app.notebooklm.NotebookLmSyncManager
 import com.whiteboard2.app.notebooklm.NotebookLmSyncProgress
 import com.whiteboard2.app.sync.AndroidSyncClient
+import com.whiteboard2.app.sync.INTERNET_SYNC_PREFS_NAME
 import com.whiteboard2.app.sync.InternetWriterSyncClient
 import com.whiteboard2.app.sync.InternetWriterSyncState
 import com.whiteboard2.app.sync.LanDiscoveryClient
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
-import com.whiteboard2.model.NoteTag
+import com.whiteboard2.db.DeletedPage
+import com.whiteboard2.model.Item
+import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookManifest
-import com.whiteboard2.model.WbDocument
 import com.whiteboard2.sync.DiscoveredHost
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.sync.SyncMessage
 import com.whiteboard2.sync.SyncPage
 import com.whiteboard2.sync.SyncStroke
 import com.whiteboard2.sync.wire.DeviceRole
-import com.whiteboard2.sync.wire.WbOpPayload
 import com.whiteboard2.ui.connect.InternetSyncDeviceItem
 import com.whiteboard2.ui.connect.InternetSyncUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -67,10 +64,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -80,18 +75,20 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
-data class SectionKey(val notebookId: String, val sectionId: String)
-
-data class DocumentLoadEvent(val version: Long, val sectionKey: SectionKey, val document: InkDocument)
+/** The list of deleted pages that is open. */
+data class DeletedPagesState(val docId: String, val title: String, val pages: List<DeletedPage>)
 
 data class AndroidWhiteboardUiState(
     val notebooks: List<Notebook> = emptyList(),
     val activeNotebookId: String = "",
-    val activeSectionId: String = "",
+    val activeNoteId: String = "",
+    /** Set while the canvas shows the pages of a problem. They are not the pages of its note. */
+    val activeProblemId: String? = null,
+    /** What the AI attached to the open note. */
+    val items: List<Item> = emptyList(),
     val isDark: Boolean = true,
     val showNotebooksDrawer: Boolean = false,
     val showMirrorModal: Boolean = false,
@@ -101,23 +98,24 @@ data class AndroidWhiteboardUiState(
     val exportPreviewDocument: InkDocument? = null,
     val isExporting: Boolean = false,
     val snackbarMessage: String? = null,
+    /** Stays on the screen until the user closes it. */
+    val notice: String? = null,
+    val deletedPages: DeletedPagesState? = null,
 ) {
-    val notebookSectionLabel: String
+    val activeNotebook: Notebook? get() = notebooks.firstOrNull { it.id == activeNotebookId }
+
+    val docTitle: String
         get() {
-            val notebook = notebooks.firstOrNull { it.id == activeNotebookId }
-            val section = notebook?.sections?.firstOrNull { it.id == activeSectionId }
-            return when {
-                notebook != null && section != null -> "${notebook.name} · ${section.name}"
-                notebook != null -> notebook.name
-                else -> "Whiteboard 2"
-            }
+            val note = activeNotebook?.notes?.firstOrNull { it.id == activeNoteId }
+            val problem = note?.items?.firstOrNull { it.id == activeProblemId }
+            return listOfNotNull(activeNotebook?.name, note?.name, problem?.title).joinToString(" · ").ifEmpty { "2Sigma" }
         }
 }
 
-class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(application) {
+class AndroidWhiteboardViewModel(application: Application, private val notes: Notes) : AndroidViewModel(application) {
 
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    val store = AndroidWhiteboardStore(application)
+    private val store = notes.store
     val syncClient = AndroidSyncClient(
         prefs = prefs,
         deviceName = Build.MODEL,
@@ -125,14 +123,13 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     )
     private val lanDiscovery = LanDiscoveryClient(application)
 
-    private val courseFiles = CourseFiles(File(application.filesDir, "course"))
-
     val internetSyncClient = InternetWriterSyncClient(
-        context = application,
+        prefs = application.getSharedPreferences(INTERNET_SYNC_PREFS_NAME, Context.MODE_PRIVATE),
+        pdfsDir = File(application.filesDir, "pdfs"),
+        cacheDir = application.cacheDir,
         store = store,
         deviceName = Build.MODEL,
-        courseFiles = courseFiles,
-        onManifestUpdated = { refreshNotebooks() },
+        onManifestUpdated = { refresh() },
         onToast = { msg ->
             _pdfTransferToasts.trySend(msg)
         },
@@ -144,27 +141,32 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         store = store,
         pdfFileResolver = ::pdfFileFor,
         onManifestUpdated = { manifest ->
-            applyManifestToState(manifest)
-            viewModelScope.launch {
+            launchChange {
+                applyManifest(manifest)
                 pushWorkspaceSync(manifest)
                 syncClient.sendDatabaseSnapshot()
             }
         },
     )
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val dbDispatcher = Dispatchers.IO.limitedParallelism(1)
-
-    private val _uiState = MutableStateFlow(AndroidWhiteboardUiState(isDark = prefs.getBoolean(KEY_IS_DARK, true)))
+    private val _uiState = MutableStateFlow(
+        AndroidWhiteboardUiState(
+            isDark = prefs.getBoolean(KEY_IS_DARK, true),
+            notice = prefs.getString(KEY_CONVERSION_NOTICE, null),
+        ),
+    )
     val uiState: StateFlow<AndroidWhiteboardUiState> = _uiState.asStateFlow()
 
-    val course = CourseController(
-        store = store,
-        files = courseFiles,
-        openNote = _uiState.map { OpenNote(it.notebooks, it.activeNotebookId, it.activeSectionId) },
-        scope = viewModelScope,
-        dbDispatcher = dbDispatcher,
+    /** The view that shows the pages. Null while there is no screen. */
+    private var canvas: InkCanvasView? = null
+
+    private val switcher = DocSwitcher(
+        commitInk = { canvas?.commitPendingStrokes() },
+        load = { docId -> readNotes { store.document(docId)?.toInk() } },
     )
+
+    /** The document that the canvas must take now, with [takeDocument]. */
+    val nextDocument: StateFlow<DocumentLoad?> = switcher.next
 
     val syncState: StateFlow<SyncConnectionState> = syncClient.connectionState
     val discoveredHosts: StateFlow<List<DiscoveredHost>> = lanDiscovery.discoveredHosts
@@ -184,11 +186,8 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     private val _notebookLmIsTesting = MutableStateFlow(false)
     val notebookLmIsTesting: StateFlow<Boolean> = _notebookLmIsTesting.asStateFlow()
 
-    private val _documentLoadEvent = MutableStateFlow<DocumentLoadEvent?>(null)
-    val documentLoadEvent: StateFlow<DocumentLoadEvent?> = _documentLoadEvent.asStateFlow()
-
-    private val _remoteCanvasEvents = MutableSharedFlow<SyncMessage>(extraBufferCapacity = 256)
-    val remoteCanvasEvents: SharedFlow<SyncMessage> = _remoteCanvasEvents.asSharedFlow()
+    private val _remoteCanvasEvents = MutableSharedFlow<Pair<String, SyncMessage>>(extraBufferCapacity = 256)
+    val remoteCanvasEvents: SharedFlow<Pair<String, SyncMessage>> = _remoteCanvasEvents.asSharedFlow()
 
     private val _qalcErrors = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val qalcErrors: SharedFlow<String> = _qalcErrors.asSharedFlow()
@@ -203,52 +202,61 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private val docVersionCounter = AtomicLong(0L)
     private val snapshotRevCounter = AtomicLong(0L)
-    private var appliedSectionKey: SectionKey? = null
-
-    @Volatile
-    private var pendingSnapshotKey: SectionKey? = null
-
-    @Volatile
-    var activeDocumentProvider: (() -> InkDocument)? = null
-
-    @Volatile
-    var activeSyncDocumentProvider: (() -> InkDocument)? = null
-
-    /** Commits canvas strokes that ink still holds. Runs on Main, before the active section changes. */
-    @Volatile
-    var commitCanvasStrokes: (() -> Unit)? = null
 
     init {
-        viewModelScope.launch(dbDispatcher) {
-            cleanupStaleExports(application)
-            val manifest = store.loadManifest()
-            val key = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
-            val doc = store.loadSectionDocument(key.sectionId)
-            applyManifestToState(manifest)
-            emitDocumentLoad(key, doc)
+        viewModelScope.launch(Dispatchers.IO) { cleanupStaleExports(application) }
+
+        launchChange { applyManifest(readNotes { store.loadManifest() }) }
+
+        viewModelScope.launch {
+            for (problem in notes.saver.problems) showSnackbar(problem)
         }
 
         viewModelScope.launch {
-            syncClient.connectedEvents.collect { pushAuthoritativeWorkspaceAndSnapshot() }
+            syncClient.connectedEvents.collect {
+                pushWorkspaceSync(readNotes { store.loadManifest() })
+                resyncDocument()
+            }
         }
 
         viewModelScope.launch {
-            syncClient.inboundMessages.collect { handleInbound(it) }
+            syncClient.inboundMessages.collect {
+                try {
+                    handleInbound(it)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.e(TAG, "Can't apply what the desktop sent", e)
+                    showSnackbar("Couldn't save a change from the desktop.")
+                }
+            }
         }
     }
 
-    fun markDocumentApplied(key: SectionKey?) {
-        appliedSectionKey = key
-        if (key != null && pendingSnapshotKey == key) {
-            pendingSnapshotKey = null
-            if (syncClient.isConnected()) {
-                val doc = activeSyncDocumentProvider!!.invoke().toWb()
-                val title = sectionTitle(_uiState.value.notebooks, key)
-                viewModelScope.launch(Dispatchers.IO) { sendSectionSnapshot(key, title, doc) }
-            }
-        }
+    fun attachCanvas(view: InkCanvasView) {
+        canvas = view
+        viewModelScope.launch { switcher.reload() }
+    }
+
+    fun detachCanvas(view: InkCanvasView) {
+        if (canvas !== view) return
+        view.commitPendingStrokes()
+        canvas = null
+        switcher.canvasClosed()
+    }
+
+    /** Puts [load] on the canvas, unless something else was opened in the meantime. */
+    fun takeDocument(load: DocumentLoad): Boolean {
+        val canvas = canvas ?: return false
+        return switcher.take(load) { canvas.loadDocument(it) }.also { if (it) resyncDocument() }
+    }
+
+    /** The note or problem on the canvas. */
+    val shownDocId: String? get() = switcher.shown?.docId
+
+    private suspend fun <T> readNotes(read: () -> T): T = withContext(notes.dispatcher) {
+        notes.saver.retry() // What is read must include every stroke so far.
+        read()
     }
 
     fun savedSyncUrl(): String = syncClient.savedUrl()
@@ -277,6 +285,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun onAppForegrounded() {
+        notes.saver.save {} // What couldn't be saved before may fit now.
         syncClient.resumeFromBackground()
         internetSyncClient.resumeFromBackground()
     }
@@ -357,7 +366,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun unbindInternetSync() {
-        viewModelScope.launch(dbDispatcher) {
+        viewModelScope.launch(notes.dispatcher) {
             internetSyncClient.unpair()
             showSnackbar("Unbound from sync server. Local notes stay safe.")
         }
@@ -365,7 +374,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     fun copyTextToClipboard(text: String) {
         val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("Whiteboard2", text))
+        clipboard.setPrimaryClip(ClipData.newPlainText("2Sigma", text))
         showSnackbar("Copied to clipboard")
     }
 
@@ -447,7 +456,12 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     // UI overlays & theme
     // ---------------------------------------------------------------------------------------
 
-    fun openNotebooksDrawer() = _uiState.update { it.copy(showNotebooksDrawer = true) }
+    fun openNotebooksDrawer() {
+        canvas?.commitPendingStrokes()
+        _uiState.update { it.copy(showNotebooksDrawer = true) }
+        refresh() // Writing on a problem changes how it is listed.
+    }
+
     fun dismissNotebooksDrawer() = _uiState.update { it.copy(showNotebooksDrawer = false) }
     fun openMirrorModal() = _uiState.update { it.copy(showMirrorModal = true, showInternetSyncModal = false) }
     fun dismissMirrorModal() = _uiState.update { it.copy(showMirrorModal = false) }
@@ -460,6 +474,10 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     fun dismissInternetSyncModal() = _uiState.update { it.copy(showInternetSyncModal = false) }
     fun showSnackbar(message: String) = _uiState.update { it.copy(snackbarMessage = message) }
     fun clearSnackbar() = _uiState.update { it.copy(snackbarMessage = null) }
+    fun dismissNotice() {
+        prefs.edit { remove(KEY_CONVERSION_NOTICE) }
+        _uiState.update { it.copy(notice = null) }
+    }
 
     fun toggleTheme() {
         val next = !_uiState.value.isDark
@@ -467,215 +485,196 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         prefs.edit { putBoolean(KEY_IS_DARK, next) }
         _uiState.update { it.copy(isDark = next) }
         syncClient.send(SyncMessage.SetTheme(theme = themeStr))
-        if (store.recordOutboxOps) {
-            viewModelScope.launch(dbDispatcher) {
-                store.enqueueOutboxOp(WbOpPayload.SetActiveState(theme = themeStr))
-            }
+        notes.saver.save { store.setTheme(themeStr) }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Notebooks, notes and problems (Android-authoritative)
+    // ---------------------------------------------------------------------------------------
+
+    fun selectNote(notebookId: String, noteId: String) {
+        dismissNotebooksDrawer()
+        launchChange { openNote(notebookId, noteId) }
+    }
+
+    /** Opens the pages of a problem. Its note becomes the open note, and Back returns to it. */
+    fun openProblem(notebookId: String, noteId: String, problemId: String) {
+        dismissNotebooksDrawer()
+        launchChange {
+            if (switcher.wanted?.noteId != noteId) openNote(notebookId, noteId)
+            openDoc(DocKey(notebookId, noteId, problemId))
         }
     }
 
-    // ---------------------------------------------------------------------------------------
-    // Notebook & section CRUD (Android-authoritative)
-    // ---------------------------------------------------------------------------------------
-
-    fun selectSection(notebookId: String, sectionId: String) {
-        _uiState.update { it.copy(showNotebooksDrawer = false) }
-        viewModelScope.launch { activateSection(withContext(dbDispatcher) { store.setActiveSection(notebookId, sectionId) }) }
-    }
+    fun closeProblem() = launchChange { switcher.wanted?.let { openDoc(it.copy(problemId = null)) } }
 
     fun createNotebook(name: String, color: String, workDir: String = "") {
         if (name.isBlank()) return
-        mutateHierarchy { store.createNotebook(name = name, color = color, workDir = workDir) }
+        changeNotebooks { store.createNotebook(name = name, color = color, workDir = workDir) }
     }
 
-    fun setNotebookPath(notebookId: String, workDir: String) {
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.setNotebookPath(notebookId, workDir) }
-            applyManifestToState(manifest)
-            pushWorkspaceSync(manifest)
-            syncClient.sendDatabaseSnapshot()
-        }
+    fun setNotebookPath(notebookId: String, workDir: String) = changeNotebooks { store.setNotebookPath(notebookId, workDir) }
+
+    fun renameNotebook(notebookId: String, name: String) {
+        if (name.isNotBlank()) changeNotebooks { store.renameNotebook(notebookId, name) }
     }
 
-    fun addNotebookSource(notebookId: String, sourceName: String, sourceSha256: String, pageCount: Int, kind: String = "pdf") {
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) {
-                store.addNotebookSource(
-                    notebookId = notebookId,
-                    sha256 = sourceSha256,
-                    name = sourceName,
-                    kind = kind,
-                    pageCount = pageCount,
-                )
-            }
-            applyManifestToState(manifest)
-            val nb = manifest.notebooks.first { it.id == notebookId }
-            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
-            syncClient.sendDatabaseSnapshot()
-            internetSyncClient.uploadSourceBlobAsync(notebookId, sourceSha256)
-        }
+    fun deleteNotebook(notebookId: String) = changeNotebooks { store.deleteNotebook(notebookId) }
+
+    fun createNote(notebookId: String, name: String, type: NoteType) {
+        if (name.isNotBlank()) changeNotebooks { store.createNote(notebookId, name, type) }
     }
 
-    fun selectNotebookSource(notebookId: String, sourceSha256: String) {
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.selectNotebookSource(notebookId, sourceSha256) }
-            applyManifestToState(manifest)
-            val nb = manifest.notebooks.first { it.id == notebookId }
-            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
+    fun renameNote(noteId: String, name: String) {
+        if (name.isNotBlank()) changeNotebooks { store.renameNote(noteId, name) }
+    }
+
+    fun deleteNote(noteId: String) = changeNotebooks { store.deleteNote(noteId) }
+
+    fun addNotebookSource(notebookId: String, sourceName: String, sourceSha256: String, pageCount: Int) = launchChange {
+        changeSources(notebookId) {
+            store.addNotebookSource(notebookId = notebookId, sha256 = sourceSha256, name = sourceName, pageCount = pageCount)
         }
+        syncClient.sendDatabaseSnapshot()
+        internetSyncClient.uploadSourceBlobAsync(notebookId, sourceSha256)
+    }
+
+    fun selectNotebookSource(notebookId: String, sourceSha256: String) = launchChange {
+        changeSources(notebookId) { store.selectNotebookSource(notebookId, sourceSha256) }
     }
 
     /**
      * Makes [sourceSha256] the current PDF and its notebook the open one, because the reader and its
      * crop-to-canvas action both work on the open notebook. [onReady] runs once both are in place.
      */
-    fun openNotebookSource(notebookId: String, sourceSha256: String, onReady: () -> Unit) {
+    fun openNotebookSource(notebookId: String, sourceSha256: String, onReady: () -> Unit) = launchChange {
+        if (notebookId != _uiState.value.activeNotebookId) {
+            val notebook = _uiState.value.notebooks.first { it.id == notebookId }
+            openNote(notebookId, notebook.notes.firstOrNull()?.id.orEmpty())
+        }
+        changeSources(notebookId) { store.selectNotebookSource(notebookId, sourceSha256) }
+        onReady()
+    }
+
+    fun removeNotebookSource(notebookId: String, sourceSha256: String) = launchChange {
+        changeSources(notebookId) { store.removeNotebookSource(notebookId, sourceSha256) }
+        syncClient.sendDatabaseSnapshot()
+    }
+
+    fun recordSourcePageOpened(notebookId: String, sourceSha256: String, pageIndex: Int) = launchChange {
+        changeSources(notebookId) { store.recordSourcePageOpened(notebookId, sourceSha256, pageIndex) }
+    }
+
+    /** Runs a change of the database. One that fails changes nothing and is reported. */
+    private fun launchChange(block: suspend () -> Unit) {
         viewModelScope.launch {
-            if (notebookId != _uiState.value.activeNotebookId) {
-                val sectionId = _uiState.value.notebooks.first { it.id == notebookId }.sections.first().id
-                activateSection(withContext(dbDispatcher) { store.setActiveSection(notebookId, sectionId) })
+            try {
+                block()
+            } catch (e: SQLiteException) {
+                Log.e(TAG, "Can't change the notes", e)
+                showSnackbar("Couldn't do that. The tablet may be full. (${e.message})")
             }
-            val manifest = withContext(dbDispatcher) { store.selectNotebookSource(notebookId, sourceSha256) }
-            applyManifestToState(manifest)
-            val nb = manifest.notebooks.first { it.id == notebookId }
-            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
-            onReady()
         }
     }
 
-    fun removeNotebookSource(notebookId: String, sourceSha256: String) {
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.removeNotebookSource(notebookId, sourceSha256) }
-            applyManifestToState(manifest)
-            val nb = manifest.notebooks.first { it.id == notebookId }
-            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
-            syncClient.sendDatabaseSnapshot()
+    private fun changeNotebooks(change: () -> NotebookManifest) = launchChange {
+        canvas?.commitPendingStrokes() // Before a note with ink that is still wet can go away.
+        val manifest = readNotes(change)
+        applyManifest(manifest)
+        pushWorkspaceSync(manifest)
+        syncClient.sendDatabaseSnapshot()
+    }
+
+    private suspend fun changeSources(notebookId: String, change: () -> NotebookManifest) {
+        val manifest = readNotes(change)
+        applyManifest(manifest)
+        val notebook = manifest.notebooks.firstOrNull { it.id == notebookId } ?: return
+        syncClient.send(SyncMessage.SyncNotebookSources(notebook.id, notebook.sources, notebook.activeSourceSha256))
+    }
+
+    /** Shows what the database has now, for example after the hub changed something. */
+    private fun refresh() = launchChange {
+        applyManifest(readNotes { store.loadManifest() })
+        loadItems()
+    }
+
+    /** Shows the notebooks. Opens the active note if another one was open, or if what was open is gone. */
+    private suspend fun applyManifest(manifest: NotebookManifest) {
+        _uiState.update { it.copy(notebooks = manifest.notebooks) }
+        val open = switcher.wanted
+        val note = manifest.notebooks.firstOrNull { it.id == open?.notebookId }?.notes?.firstOrNull { it.id == open?.noteId }
+        val isThere = note?.id == manifest.activeNoteId &&
+            (open?.problemId == null || note.items.any { it.id == open.problemId })
+        if (!isThere) openDoc(DocKey(manifest.activeNotebookId, manifest.activeNoteId))
+    }
+
+    private suspend fun openNote(notebookId: String, noteId: String) {
+        val manifest = readNotes { store.setActiveNote(notebookId, noteId) }
+        _uiState.update { it.copy(notebooks = manifest.notebooks) }
+        syncClient.send(SyncMessage.SelectNote(manifest.activeNotebookId, manifest.activeNoteId))
+        openDoc(DocKey(manifest.activeNotebookId, manifest.activeNoteId))
+    }
+
+    private suspend fun openDoc(key: DocKey) {
+        _uiState.update {
+            it.copy(
+                activeNotebookId = key.notebookId,
+                activeNoteId = key.noteId,
+                activeProblemId = key.problemId,
+                items = if (it.activeNoteId == key.noteId) it.items else emptyList(),
+            )
         }
-    }
-
-    fun recordSourcePageOpened(notebookId: String, sourceSha256: String, pageIndex: Int) {
-        if (notebookId.isBlank() || sourceSha256.isBlank()) return
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.recordSourcePageOpened(notebookId, sourceSha256, pageIndex) }
-            applyManifestToState(manifest)
-            val nb = manifest.notebooks.firstOrNull { it.id == notebookId } ?: return@launch
-            syncClient.send(SyncMessage.SyncNotebookSources(nb.id, nb.sources, nb.activeSourceSha256))
-        }
-    }
-
-    fun renameNotebook(notebookId: String, name: String) {
-        if (name.isBlank()) return
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.renameNotebook(notebookId, name) }
-            applyManifestToState(manifest)
-            pushWorkspaceSync(manifest)
-            syncClient.sendDatabaseSnapshot()
-        }
-    }
-
-    fun deleteNotebook(notebookId: String) = mutateHierarchy { store.deleteNotebook(notebookId) }
-
-    fun createSection(notebookId: String, name: String) {
-        if (name.isBlank()) return
-        mutateHierarchy { store.createSection(notebookId, name) }
-    }
-
-    fun renameSection(notebookId: String, sectionId: String, name: String) {
-        if (name.isBlank()) return
-        viewModelScope.launch {
-            val manifest = withContext(dbDispatcher) { store.renameSection(notebookId, sectionId, name) }
-            applyManifestToState(manifest)
-            pushWorkspaceSync(manifest)
-            syncClient.sendDatabaseSnapshot()
-        }
-    }
-
-    fun deleteSection(notebookId: String, sectionId: String) =
-        mutateHierarchy { store.deleteSection(notebookId, sectionId) }
-
-    // ---------------------------------------------------------------------------------------
-    // Courses
-    // ---------------------------------------------------------------------------------------
-
-    /** Opens the note of a published chapter, or makes it the first time. */
-    fun openChapter(notebookId: String, courseRef: String) {
-        dismissNotebooksDrawer()
-        val title = course.libraryChapters.value[notebookId]?.firstOrNull { it.ref == courseRef }?.title ?: return
-        mutateHierarchy { store.openCourseSection(notebookId, courseRef, NoteTag.CHAPTER, title) }
-    }
-
-    /** Opens the quiz note of the chapter that is open, or makes it the first time. */
-    fun startQuiz() {
-        val state = _uiState.value
-        val section = state.notebooks.firstOrNull { it.id == state.activeNotebookId }
-            ?.sections?.firstOrNull { it.id == state.activeSectionId } ?: return
-        mutateHierarchy {
-            store.openCourseSection(state.activeNotebookId, section.courseRef, NoteTag.QUIZ, "Quiz: ${section.name}")
-        }
-    }
-
-    /** Also true in the moment before [CourseController.note] has loaded. */
-    fun isCourseNoteOpen(): Boolean = with(_uiState.value) {
-        OpenNote(notebooks, activeNotebookId, activeSectionId).section?.tag?.isNotBlank() == true
-    }
-
-    /** False while another note is still loading. Pages must not be added then. */
-    fun isOnCanvas(sectionId: String): Boolean =
-        appliedSectionKey?.sectionId == sectionId && _uiState.value.activeSectionId == sectionId
-
-    /**
-     * Copies the prompt that asks Claude to check, sends the newest strokes to the server, then calls
-     * [onReady] so the prompt can be shared.
-     */
-    fun checkWithClaude(note: CourseNote, kpId: String?, onReady: (prompt: String) -> Unit) {
-        val prompt = checkPrompt(note, kpId)
-        commitCanvasStrokes?.invoke()
-        val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("Whiteboard2", prompt))
-        viewModelScope.launch {
-            withContext(dbDispatcher) {} // the strokes above are in the outbox after this
-            val sync = internetSyncClient.state.value
-            val problem = when {
-                !sync.credentials.isPaired -> "Internet Sync is off, so Claude can't see this note."
-                sync.credentials.role != DeviceRole.WRITER -> "Another device is the writer, so Claude can't see this note."
-                else -> {
-                    val sent = viewModelScope.async(Dispatchers.IO) {
-                        runCatching { internetSyncClient.flushOutboxNow() }.isSuccess && store.countOutbox() == 0
-                    }
-                    if (withTimeoutOrNull(SEND_WAIT_MS) { sent.await() } == true) {
-                        null
-                    } else {
-                        "Your last strokes aren't on the server yet. Wait for sync before you send this."
-                    }
-                }
+        if (!switcher.open(key)) {
+            if (key.problemId != null) {
+                showSnackbar("This problem isn't there any more.")
+                openDoc(key.copy(problemId = null))
+            } else {
+                showSnackbar("Couldn't open this note.")
             }
-            showSnackbar(problem ?: "Copied. Send it to Claude.")
-            onReady(prompt)
+            return
         }
+        loadItems()
     }
 
-    private fun mutateHierarchy(mutation: () -> NotebookManifest) {
-        viewModelScope.launch {
-            val prevKey = currentSectionKey()
-            applyHierarchyMutation(withContext(dbDispatcher) { mutation() }, prevKey)
-            syncClient.sendDatabaseSnapshot()
-        }
+    private suspend fun loadItems() {
+        val noteId = _uiState.value.activeNoteId
+        val items = readNotes { store.items(noteId) }
+        _uiState.update { if (it.activeNoteId == noteId) it.copy(items = items) else it }
     }
 
     // ---------------------------------------------------------------------------------------
-    // Persistence (O(1) incremental SQLite WAL)
+    // Deleted pages
     // ---------------------------------------------------------------------------------------
 
+    fun showDeletedPages(docId: String, title: String) = launchChange {
+        val pages = readNotes { store.deletedPages(docId) }
+        _uiState.update { it.copy(deletedPages = DeletedPagesState(docId, title, pages)) }
+    }
+
+    fun dismissDeletedPages() = _uiState.update { it.copy(deletedPages = null) }
+
+    fun restorePage(pageId: String) = launchChange {
+        val restored = readNotes { store.restorePage(pageId) } ?: return@launchChange
+        if (shownDocId == restored.docId) {
+            canvas?.insertPage(restored.index, restored.page.toInk())
+        } else {
+            switcher.reload()
+            showSnackbar("Page restored")
+        }
+        applyManifest(readNotes { store.loadManifest() })
+        val dialog = _uiState.value.deletedPages
+        if (dialog != null) showDeletedPages(dialog.docId, dialog.title)
+        syncClient.sendDatabaseSnapshot()
+        resyncDocument()
+    }
+
+    /** Saves what only the screen knows. */
     fun flushActiveDocument() {
-        val key = appliedSectionKey ?: return
-        val doc = activeDocumentProvider?.invoke() ?: return
-        viewModelScope.launch(dbDispatcher) { store.updatePortraitSheetHeight(key.sectionId, doc.canvasHeight) }
-    }
-
-    fun persistRemoteStroke(sectionId: String, pageIndex: Int, stroke: InkStroke) {
-        viewModelScope.launch(dbDispatcher) {
-            store.insertStrokesAtPageIndex(sectionId, pageIndex, listOf(stroke.toWb()))
-        }
+        val canvas = canvas ?: return
+        canvas.commitPendingStrokes()
+        val docId = shownDocId ?: return
+        val height = canvas.pageHeight()
+        notes.saver.save { store.setPageHeight(docId, height) }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -683,7 +682,9 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     // ---------------------------------------------------------------------------------------
 
     fun requestExportPdf() {
-        val doc = activeDocumentProvider?.invoke() ?: return
+        val canvas = canvas ?: return
+        canvas.commitPendingStrokes()
+        val doc = canvas.exportDocument()
         _uiState.update { it.copy(exportPreviewDocument = doc) }
     }
 
@@ -692,8 +693,8 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     fun confirmExportPdf(context: Context, selectedPageIndices: List<Int>) {
         val state = _uiState.value
         val doc = state.exportPreviewDocument!!
-        val title = state.notebookSectionLabel
-        val notebook = state.notebooks.first { it.id == state.activeNotebookId }
+        val title = state.docTitle
+        val notebook = state.activeNotebook ?: return
         val shareContext = buildWhiteboardShareContext(notebook)
         _uiState.update { it.copy(exportPreviewDocument = null, isExporting = true) }
         viewModelScope.launch {
@@ -712,61 +713,61 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     // Outbound: local InkCanvasView -> SQLite + desktop + internet outbox
     // ---------------------------------------------------------------------------------------
 
-    private fun sectionId(): String = _uiState.value.activeSectionId
+    // Ink is saved by the id of its page. The desktop counts pages instead, and gets the id of the
+    // note or problem that is on the canvas, also while another one is being opened.
+    private val docId: String get() = shownDocId.orEmpty()
 
-    fun sendWetStrokeBegin(pageIndex: Int, strokeId: String, tool: InkTool, color: String, size: Float, point: InkPoint) =
-        syncClient.sendStrokeBegin(sectionId(), pageIndex, strokeId, tool.toWb(), color, size, point.toWb())
+    fun sendWetStrokeBegin(page: PageRef, strokeId: String, tool: InkTool, color: String, size: Float, point: InkPoint) =
+        syncClient.sendStrokeBegin(docId, page.index, strokeId, tool.toWb(), color, size, point.toWb())
 
-    fun sendWetStrokePoints(pageIndex: Int, strokeId: String, points: List<InkPoint>) =
-        syncClient.queueStrokePoints(sectionId(), pageIndex, strokeId, points.map { it.toWb() })
+    fun sendWetStrokePoints(page: PageRef, strokeId: String, points: List<InkPoint>) =
+        syncClient.queueStrokePoints(docId, page.index, strokeId, points.map { it.toWb() })
 
-    fun sendWetStrokeEnd(pageIndex: Int, strokeId: String) =
-        syncClient.sendStrokeEnd(sectionId(), pageIndex, strokeId)
+    fun sendWetStrokeEnd(page: PageRef, strokeId: String) = syncClient.sendStrokeEnd(docId, page.index, strokeId)
 
-    fun sendStrokeCommitted(pageIndex: Int, stroke: InkStroke) {
-        val section = sectionId()
+    fun sendStrokeCommitted(page: PageRef, stroke: InkStroke) {
         val wb = stroke.toWb()
-        viewModelScope.launch(dbDispatcher) { store.insertStrokesAtPageIndex(section, pageIndex, listOf(wb)) }
-        syncClient.send(SyncMessage.AddStrokes(section, pageIndex, listOf(SyncStroke.fromWbStroke(wb))))
+        notes.saver.save { store.addStrokes(page.id, listOf(wb)) }
+        syncClient.send(SyncMessage.AddStrokes(docId, page.index, listOf(SyncStroke.fromWbStroke(wb))))
     }
 
-    fun sendStrokesErased(pageIndex: Int, strokeIds: List<String>) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) { store.deleteStrokes(section, strokeIds) }
-        syncClient.send(SyncMessage.EraseStrokes(section, pageIndex, strokeIds))
+    /** Also for a cleared page. `ClearPage` would remove its pictures too. */
+    fun sendStrokesErased(page: PageRef, strokeIds: List<String>) {
+        notes.saver.save { store.deleteStrokes(page.id, strokeIds) }
+        syncClient.send(SyncMessage.EraseStrokes(docId, page.index, strokeIds))
     }
 
-    fun sendImageAdded(pageIndex: Int, image: InkImage) {
-        val section = sectionId()
+    fun sendUndoRedoDelta(page: PageRef, added: List<InkStroke>, removedIds: List<String>) {
+        val wbAdded = added.map { it.toWb() }
+        notes.saver.save { store.replaceStrokes(page.id, removedIds, wbAdded) }
+        if (removedIds.isNotEmpty()) syncClient.send(SyncMessage.EraseStrokes(docId, page.index, removedIds))
+        if (wbAdded.isNotEmpty()) {
+            syncClient.send(SyncMessage.AddStrokes(docId, page.index, wbAdded.map(SyncStroke::fromWbStroke)))
+        }
+    }
+
+    fun sendImageAdded(page: PageRef, image: InkImage) {
         val wb = image.toWb()
-        viewModelScope.launch(dbDispatcher) {
-            val sha = store.insertPageImage(section, pageIndex, wb)
+        notes.saver.save {
+            val sha = store.addImage(page.id, wb)
             internetSyncClient.uploadImageBlobAsync(sha, image.pngBytes)
         }
-        syncClient.send(SyncMessage.AddImage(section, pageIndex, wb))
+        syncClient.send(SyncMessage.AddImage(docId, page.index, wb))
     }
 
-    fun sendImageMovedAcrossPages(fromPageIndex: Int, toPageIndex: Int, image: InkImage) {
-        val section = sectionId()
+    fun sendImageMovedAcrossPages(from: PageRef, to: PageRef, image: InkImage) {
         val wb = image.toWb()
-        viewModelScope.launch(dbDispatcher) {
-            store.deletePageImage(section, image.id)
-            val sha = store.insertPageImage(section, toPageIndex, wb)
-            internetSyncClient.uploadImageBlobAsync(sha, image.pngBytes)
-        }
-        syncClient.send(SyncMessage.DeleteImage(section, fromPageIndex, image.id))
-        syncClient.send(SyncMessage.AddImage(section, toPageIndex, wb))
+        notes.saver.save { store.moveImageToPage(from.id, to.id, wb) }
+        syncClient.send(SyncMessage.DeleteImage(docId, from.index, image.id))
+        syncClient.send(SyncMessage.AddImage(docId, to.index, wb))
     }
 
-    fun sendImageUpdated(pageIndex: Int, image: InkImage) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) {
-            store.updatePageImage(section, image.id, image.x, image.y, image.width, image.height)
-        }
+    fun sendImageUpdated(page: PageRef, image: InkImage) {
+        notes.saver.save { store.moveImage(page.id, image.id, image.x, image.y, image.width, image.height) }
         syncClient.send(
             SyncMessage.UpdateImage(
-                sectionId = section,
-                pageIndex = pageIndex,
+                docId = docId,
+                pageIndex = page.index,
                 imageId = image.id,
                 x = image.x,
                 y = image.y,
@@ -776,121 +777,69 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         )
     }
 
-    fun sendImageDeleted(pageIndex: Int, imageId: String) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) { store.deletePageImage(section, imageId) }
-        syncClient.send(SyncMessage.DeleteImage(section, pageIndex, imageId))
+    fun sendImageDeleted(page: PageRef, imageId: String) {
+        notes.saver.save { store.deleteImage(page.id, imageId) }
+        syncClient.send(SyncMessage.DeleteImage(docId, page.index, imageId))
     }
 
-    fun sendUndoRedoDelta(pageIndex: Int, added: List<InkStroke>, removedIds: List<String>) {
-        val section = sectionId()
-        val wbAdded = added.map { it.toWb() }
-        viewModelScope.launch(dbDispatcher) {
-            if (removedIds.isNotEmpty()) store.deleteStrokes(section, removedIds)
-            if (wbAdded.isNotEmpty()) store.insertStrokesAtPageIndex(section, pageIndex, wbAdded)
-        }
-        if (removedIds.isNotEmpty()) syncClient.send(SyncMessage.EraseStrokes(section, pageIndex, removedIds))
-        if (wbAdded.isNotEmpty()) {
-            syncClient.send(SyncMessage.AddStrokes(section, pageIndex, wbAdded.map(SyncStroke::fromWbStroke)))
-        }
+    fun sendPageAdded(pageId: String, background: PaperTemplate) {
+        val docId = docId
+        notes.saver.save { store.addPage(docId, pageId, background.toWb(), select = true) }
+        syncClient.send(SyncMessage.AddPage(docId, pageId, background.toWb()))
+        refresh()
     }
 
-    fun sendPageAdded(pageId: String, background: PaperTemplate, tag: ScratchTag) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) {
-            store.addPage(section, pageId, background.toWb(), selectNewPage = true, tag = tag)
-            applyManifestToState(store.loadManifest())
-        }
-        syncClient.send(SyncMessage.AddPage(section, pageId, background.toWb()))
-        // AddPage can't say which problem the page is for, a snapshot can.
-        // Posted, because the canvas may be in the middle of moving a picture to this page.
-        if (tag.isScratch) viewModelScope.launch(Dispatchers.Main) { requestActiveSectionResync() }
-    }
-
-    fun sendPageDeleted(pageIndex: Int) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) {
-            store.deletePage(section, pageIndex)
-            applyManifestToState(store.loadManifest())
-        }
-        syncClient.send(SyncMessage.DeletePage(section, pageIndex))
+    fun sendPageDeleted(page: PageRef) {
+        notes.saver.save { store.deletePage(page.id) }
+        syncClient.send(SyncMessage.DeletePage(docId, page.index))
+        refresh()
     }
 
     fun sendPageSelected(pageIndex: Int) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) { store.setActivePage(section, pageIndex) }
-        syncClient.send(SyncMessage.SelectPage(section, pageIndex))
-    }
-
-    fun sendPageCleared(pageIndex: Int) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) { store.clearPage(section, pageIndex) }
-        syncClient.send(SyncMessage.ClearPage(section, pageIndex))
+        val docId = docId
+        notes.saver.save { store.setActivePage(docId, pageIndex) }
+        syncClient.send(SyncMessage.SelectPage(docId, pageIndex))
     }
 
     fun sendPaperTemplateChanged(pageIndex: Int, background: PaperTemplate) {
-        val section = sectionId()
-        viewModelScope.launch(dbDispatcher) { store.setPageBackground(section, pageIndex, background.toWb()) }
-        syncClient.send(SyncMessage.SetBackground(section, pageIndex, background.toWb()))
+        val docId = docId
+        notes.saver.save { store.setBackground(docId, background.toWb()) }
+        syncClient.send(SyncMessage.SetBackground(docId, pageIndex, background.toWb()))
     }
 
     fun openQalcOnDesktop(pageIndex: Int) {
         if (!syncClient.isConnected()) return
-        val state = _uiState.value
-        val notebook = state.notebooks.first { it.id == state.activeNotebookId }
-        val section = notebook.sections.first { it.id == state.activeSectionId }
+        val notebook = _uiState.value.activeNotebook ?: return
+        val note = notebook.notes.firstOrNull { it.id == _uiState.value.activeNoteId } ?: return
         syncClient.send(
             SyncMessage.OpenQalc(
                 notebookName = notebook.name,
-                sectionName = section.name,
+                noteName = note.name,
                 pageIndex = pageIndex,
                 notebookPath = notebook.workDir,
             ),
         )
     }
 
-    fun requestActiveSectionResync() {
-        val key = currentSectionKey()
+    /** Sends the desktop everything that is on the canvas. */
+    fun resyncDocument() {
         if (!syncClient.isConnected()) return
-        viewModelScope.launch {
-            val doc = withContext(Dispatchers.Main.immediate) { activeSyncDocumentProvider!!.invoke().toWb() }
-            withContext(Dispatchers.IO) { sendSectionSnapshot(key, sectionTitle(_uiState.value.notebooks, key), doc) }
-        }
-    }
-
-    // ---------------------------------------------------------------------------------------
-    // Android -> desktop authoritative sync helpers
-    // ---------------------------------------------------------------------------------------
-
-    private fun currentSectionKey(): SectionKey =
-        _uiState.value.let { SectionKey(it.activeNotebookId, it.activeSectionId) }
-
-    private fun sectionTitle(notebooks: List<Notebook>, key: SectionKey): String =
-        notebooks.first { it.id == key.notebookId }.sections.first { it.id == key.sectionId }.name
-
-    private fun sendSectionSnapshot(key: SectionKey, title: String, document: WbDocument) {
-        syncClient.send(
-            SyncMessage.SectionSnapshot(
-                notebookId = key.notebookId,
-                sectionId = key.sectionId,
-                title = title,
-                activePage = document.activePage,
-                pages = document.pages.map(SyncPage::fromWbPage),
-                rev = snapshotRevCounter.incrementAndGet(),
-                portraitSheetHeight = document.canvasHeight,
-            ),
-        )
-    }
-
-    private suspend fun pushAuthoritativeWorkspaceAndSnapshot() {
-        val manifest = withContext(dbDispatcher) { store.loadManifest() }
-        applyManifestToState(manifest)
-        pushWorkspaceSync(manifest)
-        val key = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
-        if (appliedSectionKey == key) {
-            requestActiveSectionResync()
-        } else {
-            pendingSnapshotKey = key
+        val key = switcher.shown ?: return
+        val document = canvas?.exportSyncDocument() ?: return
+        val title = _uiState.value.docTitle
+        viewModelScope.launch(Dispatchers.IO) {
+            val wb = document.toWb()
+            syncClient.send(
+                SyncMessage.DocSnapshot(
+                    notebookId = key.notebookId,
+                    docId = key.docId,
+                    title = title,
+                    activePage = wb.activePage,
+                    pages = wb.pages.map(SyncPage::fromWbPage),
+                    rev = snapshotRevCounter.incrementAndGet(),
+                    portraitSheetHeight = wb.canvasHeight,
+                ),
+            )
         }
     }
 
@@ -902,41 +851,10 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
                 SyncMessage.WorkspaceSync(
                     notebooks = manifest.notebooks,
                     activeNotebookId = manifest.activeNotebookId,
-                    activeSectionId = manifest.activeSectionId,
+                    activeNoteId = manifest.activeNoteId,
                     theme = theme,
                 ),
             )
-        }
-    }
-
-    private suspend fun activateSection(manifest: NotebookManifest) {
-        val key = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
-        if (key != currentSectionKey()) commitCanvasStrokes?.invoke()
-        applyManifestToState(manifest)
-        if (syncClient.isConnected()) {
-            syncClient.send(SyncMessage.SelectSection(key.notebookId, key.sectionId))
-        }
-        if (appliedSectionKey == key) {
-            requestActiveSectionResync()
-        } else {
-            val doc = withContext(dbDispatcher) { store.loadSectionDocument(key.sectionId) }
-            if (syncClient.isConnected()) pendingSnapshotKey = key
-            emitDocumentLoad(key, doc)
-        }
-    }
-
-    private suspend fun applyHierarchyMutation(manifest: NotebookManifest, prevKey: SectionKey) {
-        val nextKey = SectionKey(manifest.activeNotebookId, manifest.activeSectionId)
-        val prevSectionExists = manifest.notebooks.any { nb ->
-            nb.id == prevKey.notebookId && nb.sections.any { it.id == prevKey.sectionId }
-        }
-        if (nextKey != prevKey && prevSectionExists) commitCanvasStrokes?.invoke()
-        applyManifestToState(manifest)
-        pushWorkspaceSync(manifest)
-        if (nextKey != prevKey) {
-            val doc = withContext(dbDispatcher) { store.loadSectionDocument(nextKey.sectionId) }
-            if (syncClient.isConnected()) pendingSnapshotKey = nextKey
-            emitDocumentLoad(nextKey, doc)
         }
     }
 
@@ -946,112 +864,58 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
 
     private suspend fun handleInbound(message: SyncMessage) {
         when (message) {
-            is SyncMessage.CreateNotebook -> {
-                val prevKey = currentSectionKey()
-                val manifest = withContext(dbDispatcher) {
-                    store.createNotebook(
-                        name = message.name,
-                        color = message.color,
-                        workDir = message.workDir,
-                        id = message.id,
-                    )
-                }
-                applyHierarchyMutation(manifest, prevKey)
+            is SyncMessage.CreateNotebook -> inboundNotebooks {
+                store.createNotebook(name = message.name, color = message.color, workDir = message.workDir, id = message.id)
             }
-            is SyncMessage.SetNotebookPath -> {
-                val manifest = withContext(dbDispatcher) { store.setNotebookPath(message.notebookId, message.workDir) }
-                applyManifestToState(manifest)
-                pushWorkspaceSync(manifest)
+            is SyncMessage.SetNotebookPath -> inboundNotebooks { store.setNotebookPath(message.notebookId, message.workDir) }
+            is SyncMessage.RenameNotebook -> inboundNotebooks { store.renameNotebook(message.notebookId, message.name) }
+            is SyncMessage.DeleteNotebook -> inboundNotebooks { store.deleteNotebook(message.notebookId) }
+            is SyncMessage.CreateNote -> inboundNotebooks {
+                store.createNote(message.notebookId, message.name, id = message.id)
             }
-            is SyncMessage.RenameNotebook -> {
-                val manifest = withContext(dbDispatcher) { store.renameNotebook(message.notebookId, message.name) }
-                applyManifestToState(manifest)
-                pushWorkspaceSync(manifest)
-            }
-            is SyncMessage.DeleteNotebook -> {
-                val prevKey = currentSectionKey()
-                applyHierarchyMutation(withContext(dbDispatcher) { store.deleteNotebook(message.notebookId) }, prevKey)
-            }
-            is SyncMessage.CreateSection -> {
-                val prevKey = currentSectionKey()
-                val manifest = withContext(dbDispatcher) {
-                    store.createSection(message.notebookId, message.name, message.id)
-                }
-                applyHierarchyMutation(manifest, prevKey)
-            }
-            is SyncMessage.RenameSection -> {
-                val manifest = withContext(dbDispatcher) {
-                    store.renameSection(message.notebookId, message.sectionId, message.name)
-                }
-                applyManifestToState(manifest)
-                pushWorkspaceSync(manifest)
-            }
-            is SyncMessage.DeleteSection -> {
-                val prevKey = currentSectionKey()
-                val manifest = withContext(dbDispatcher) { store.deleteSection(message.notebookId, message.sectionId) }
-                applyHierarchyMutation(manifest, prevKey)
-            }
-            is SyncMessage.SelectSection ->
-                activateSection(withContext(dbDispatcher) { store.setActiveSection(message.notebookId, message.sectionId) })
+            is SyncMessage.RenameNote -> inboundNotebooks { store.renameNote(message.noteId, message.name) }
+            is SyncMessage.DeleteNote -> inboundNotebooks { store.deleteNote(message.noteId) }
+            is SyncMessage.SelectNote -> openNote(message.notebookId, message.noteId)
             is SyncMessage.SetTheme -> {
                 val dark = message.theme != "light"
                 prefs.edit { putBoolean(KEY_IS_DARK, dark) }
                 _uiState.update { it.copy(isDark = dark) }
             }
-            is SyncMessage.StrokeBegin -> emitIfActiveSection(message.sectionId, message)
-            is SyncMessage.StrokePoints -> emitIfActiveSection(message.sectionId, message)
-            is SyncMessage.StrokeEnd -> emitIfActiveSection(message.sectionId, message)
-            is SyncMessage.AddStrokes -> {
-                withContext(dbDispatcher) {
-                    store.insertStrokesAtPageIndex(message.sectionId, message.pageIndex, message.strokes.map { it.toWbStroke() })
-                }
-                emitIfActiveSection(message.sectionId, message)
+            is SyncMessage.StrokeBegin -> showInbound(message.docId, message)
+            is SyncMessage.StrokePoints -> showInbound(message.docId, message)
+            is SyncMessage.StrokeEnd -> showInbound(message.docId, message)
+            is SyncMessage.AddStrokes -> inboundPage(message.docId, message.pageIndex, message) { pageId ->
+                store.addStrokes(pageId, message.strokes.map { it.toWbStroke() })
             }
-            is SyncMessage.EraseStrokes -> {
-                withContext(dbDispatcher) { store.deleteStrokes(message.sectionId, message.strokeIds) }
-                emitIfActiveSection(message.sectionId, message)
+            is SyncMessage.EraseStrokes -> inboundPage(message.docId, message.pageIndex, message) { pageId ->
+                store.deleteStrokes(pageId, message.strokeIds)
             }
             is SyncMessage.AddPage -> {
-                val manifest = withContext(dbDispatcher) {
-                    store.addPage(message.sectionId, message.pageId, message.background, selectNewPage = false)
-                    store.loadManifest()
-                }
-                applyManifestToState(manifest)
-                emitIfActiveSection(message.sectionId, message)
+                readNotes { store.addPage(message.docId, message.pageId, message.background, select = false) }
+                showInbound(message.docId, message)
+                refresh()
             }
             is SyncMessage.DeletePage -> {
-                val manifest = withContext(dbDispatcher) {
-                    store.deletePage(message.sectionId, message.pageIndex)
-                    store.loadManifest()
-                }
-                applyManifestToState(manifest)
-                emitIfActiveSection(message.sectionId, message)
+                inboundPage(message.docId, message.pageIndex, message) { pageId -> store.deletePage(pageId) }
+                refresh()
             }
             is SyncMessage.SelectPage -> {
-                withContext(dbDispatcher) { store.setActivePage(message.sectionId, message.pageIndex) }
-                emitIfActiveSection(message.sectionId, message)
+                readNotes { store.setActivePage(message.docId, message.pageIndex) }
+                showInbound(message.docId, message)
             }
-            is SyncMessage.ClearPage -> {
-                withContext(dbDispatcher) { store.clearPage(message.sectionId, message.pageIndex) }
-                emitIfActiveSection(message.sectionId, message)
-            }
+            is SyncMessage.ClearPage -> inboundPage(message.docId, message.pageIndex, message) { pageId -> store.clearInk(pageId) }
             is SyncMessage.SetBackground -> {
-                withContext(dbDispatcher) { store.setPageBackground(message.sectionId, message.pageIndex, message.background) }
-                emitIfActiveSection(message.sectionId, message)
+                readNotes { store.setBackground(message.docId, message.background) }
+                showInbound(message.docId, message)
             }
-            is SyncMessage.AddImage -> {
-                withContext(dbDispatcher) { store.insertPageImage(message.sectionId, message.pageIndex, message.image) }
-                emitIfActiveSection(message.sectionId, message)
+            is SyncMessage.AddImage -> inboundPage(message.docId, message.pageIndex, message) { pageId ->
+                store.addImage(pageId, message.image)
             }
-            is SyncMessage.UpdateImage -> {
-                withContext(dbDispatcher) {
-                    store.updatePageImage(message.sectionId, message.imageId, message.x, message.y, message.width, message.height)
-                }
-                emitIfActiveSection(message.sectionId, message)
+            is SyncMessage.UpdateImage -> inboundPage(message.docId, message.pageIndex, message) { pageId ->
+                store.moveImage(pageId, message.imageId, message.x, message.y, message.width, message.height)
             }
-            is SyncMessage.DeleteImage -> {
-                withContext(dbDispatcher) { store.deletePageImage(message.sectionId, message.imageId) }
-                emitIfActiveSection(message.sectionId, message)
+            is SyncMessage.DeleteImage -> inboundPage(message.docId, message.pageIndex, message) { pageId ->
+                store.deleteImage(pageId, message.imageId)
             }
             is SyncMessage.RequestSource -> {
                 viewModelScope.launch(Dispatchers.IO) {
@@ -1061,7 +925,7 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
             is SyncMessage.QalcError -> _qalcErrors.emit(message.message)
             is SyncMessage.SyncNotebookSources,
             is SyncMessage.WorkspaceSync,
-            is SyncMessage.SectionSnapshot,
+            is SyncMessage.DocSnapshot,
             is SyncMessage.Hello,
             is SyncMessage.Ping,
             is SyncMessage.Pong,
@@ -1070,6 +934,30 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         }
     }
 
+    private suspend fun inboundNotebooks(change: () -> NotebookManifest) {
+        canvas?.commitPendingStrokes()
+        val manifest = readNotes(change)
+        applyManifest(manifest)
+        pushWorkspaceSync(manifest)
+    }
+
+    /** Saves a change of a page, then shows it. A page that doesn't exist here is left out. */
+    private suspend fun inboundPage(docId: String, pageIndex: Int, message: SyncMessage, change: (pageId: String) -> Unit) {
+        val found = readNotes { store.pageIdAt(docId, pageIndex)?.also(change) != null }
+        if (found) showInbound(docId, message)
+    }
+
+    /** The canvas may show something else by now. Its collector compares [shownDocId] again. */
+    private suspend fun showInbound(docId: String, message: SyncMessage) {
+        if (shownDocId == docId) {
+            _remoteCanvasEvents.emit(docId to message)
+        } else {
+            switcher.reload() // It may have been read already, without this change.
+        }
+    }
+
+    fun persistRemoteStroke(pageId: String, stroke: InkStroke) = notes.saver.save { store.addStrokes(pageId, listOf(stroke.toWb())) }
+
     private fun pdfFileFor(notebookId: String, sha256: String): File {
         val pdfsDir = File(getApplication<Application>().filesDir, "pdfs")
         val bySha = File(pdfsDir, "$sha256.pdf")
@@ -1077,9 +965,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
     }
 
     private fun streamPdfToDesktop(notebookId: String, expectedSha256: String) {
-        val source = _uiState.value.notebooks.firstOrNull { it.id == notebookId }
-            ?.sources?.firstOrNull { it.sha256 == expectedSha256 }
-        if (source != null && isCourseKind(source.kind)) return
         val pdfFile = pdfFileFor(notebookId, expectedSha256)
         if (!pdfFile.isFile) return
         val baseUrl = syncClient.currentHttpBaseUrl() ?: return
@@ -1097,35 +982,6 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         } catch (_: IOException) {
             _pdfTransferToasts.trySend("Couldn't sync the source to desktop")
         }
-    }
-
-    private suspend fun emitIfActiveSection(sectionId: String, message: SyncMessage) {
-        if (sectionId == _uiState.value.activeSectionId) _remoteCanvasEvents.emit(message)
-    }
-
-    private fun applyManifestToState(manifest: NotebookManifest) {
-        _uiState.update {
-            it.copy(
-                notebooks = manifest.notebooks,
-                activeNotebookId = manifest.activeNotebookId,
-                activeSectionId = manifest.activeSectionId,
-            )
-        }
-    }
-
-    /**
-     * Shows notebooks and sources that the hub changed. The open note is left alone: it may be changing
-     * right now, and strokes are saved to the note that the state names.
-     */
-    private fun refreshNotebooks() {
-        viewModelScope.launch(dbDispatcher) {
-            val manifest = store.loadManifest()
-            _uiState.update { it.copy(notebooks = manifest.notebooks) }
-        }
-    }
-
-    private fun emitDocumentLoad(key: SectionKey, doc: WbDocument) {
-        _documentLoadEvent.value = DocumentLoadEvent(docVersionCounter.incrementAndGet(), key, doc.toInk())
     }
 
     private fun toInternetSyncUiState(s: InternetWriterSyncState): InternetSyncUiState {
@@ -1169,14 +1025,11 @@ class AndroidWhiteboardViewModel(application: Application) : AndroidViewModel(ap
         lanDiscovery.stop()
         syncClient.close()
         internetSyncClient.close()
-        store.close()
         super.onCleared()
     }
 
     private companion object {
-        const val PREFS_NAME = "whiteboard2_app_prefs"
-        const val KEY_IS_DARK = "is_dark"
-        const val SEND_WAIT_MS = 8_000L
+        const val TAG = "Whiteboard"
     }
 }
 

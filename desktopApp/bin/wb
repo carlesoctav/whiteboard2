@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The 2Sigma command line. Build it with: ./gradlew :desktopApp:createDistributable
+# To install, link it: ln -sf "$PWD/desktopApp/bin/wb" ~/.local/bin/wb (and the same for wb2, its old name).
+set -euo pipefail
+APP_DIR="$(dirname "$(readlink -f "$0")")/../build/compose/binaries/main/app/desktopApp/lib/app"
+exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" \
+  -Djava.awt.headless=true \
+  -Dslf4j.internal.verbosity=ERROR \
+  -cp "$APP_DIR/*" \
+  com.whiteboard2.desktop.cli.Wb2CliKt "$@"

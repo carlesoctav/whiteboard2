@@ -194,6 +194,19 @@ class WbReader(private val db: SqlDb, private val source: String = WhiteboardSch
         source, docId, docId,
     ) { DeletedPage(it.string(0), it.int(1), it.long(2), it.int(3), it.int(4)) }
 
+    /** The page of a note or a problem that is at [pageIndex] now, from 0. */
+    fun pageId(docId: String, pageIndex: Int): String? = db.stringOf(
+        "SELECT id FROM pages WHERE source = ? AND (note_id = ? OR problem_id = ?) AND page_index = ? AND deleted_at = 0",
+        source, docId, docId, pageIndex,
+    )
+
+    /** The place of a notebook that is added to the end. */
+    fun nextNotebookOrder(): Int = db.intOf("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM notebooks WHERE source = ?", source)
+
+    /** The place of a note that is added to the end of a notebook. */
+    fun nextNoteOrder(notebookId: String): Int =
+        db.intOf("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM notes WHERE source = ? AND notebook_id = ?", source, notebookId)
+
     fun item(itemId: String): Item? = items("i.id = ?", itemId).firstOrNull()
 
     /** The items of a note in order, problems and explanations mixed. */

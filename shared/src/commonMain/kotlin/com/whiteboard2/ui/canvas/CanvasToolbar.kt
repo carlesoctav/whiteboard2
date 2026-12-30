@@ -120,7 +120,7 @@ fun WbPaperTemplate.icon(): ImageVector = when (this) {
 
 @Composable
 fun CanvasToolbar(
-    notebookSectionLabel: String,
+    title: String,
     isVisible: Boolean,
     activeTool: WbTool,
     activeSwatchIndex: Int,
@@ -214,7 +214,7 @@ fun CanvasToolbar(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 NotebookPill(
-                    label = notebookSectionLabel,
+                    label = title,
                     height = buttonSize + 8.dp,
                     onClick = onOpenNotebooks,
                     modifier = if (scrolls) Modifier else Modifier.weight(1f, fill = false),
@@ -762,7 +762,7 @@ fun DeletePageConfirmModal(
         onDismiss = onDismiss,
     ) {
         Text(
-            text = "This permanently removes all ink strokes on page $pageNumber.",
+            text = "You can bring it back from \"Deleted pages\" in your notebooks.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

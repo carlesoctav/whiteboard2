@@ -5,17 +5,27 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import com.whiteboard2.db.JdbcSqlDb
+import com.whiteboard2.db.RecentPage
+import com.whiteboard2.db.WbOpApplier
+import com.whiteboard2.db.WbReader
 import com.whiteboard2.db.WhiteboardSchema
+import com.whiteboard2.model.Item
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookManifest
-import com.whiteboard2.model.SectionMeta
+import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.WbDocument
 import com.whiteboard2.model.WbPage
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.model.WbPoint
 import com.whiteboard2.model.WbStroke
 import com.whiteboard2.model.WbTool
+import com.whiteboard2.model.NoteType
+import com.whiteboard2.model.firstPageId
+import com.whiteboard2.server.render.RenderTarget
 import com.whiteboard2.server.render.Wb2Renderer
+import com.whiteboard2.sync.wire.INTERNET_SYNC_PROTOCOL_VERSION
+import com.whiteboard2.sync.wire.SourceOpEnvelope
 import com.whiteboard2.sync.wire.BlobCompleteRequest
 import com.whiteboard2.sync.wire.BlobDeclareRequest
 import com.whiteboard2.sync.wire.BlobDeclareResponse
@@ -308,8 +318,7 @@ class SyncRoutesIntegrationTest {
 
             // 4. READER cannot push tail ops -> 403 WRITER_ROLE_REQUIRED
             val strokeOp = WbOpPayload.AddStrokes(
-                sectionId = "sec-seed",
-                pageId = "page-1",
+                pageId = firstPageId("sec-seed"),
                 strokes = listOf(
                     WbStroke(
                         id = "st-1",
@@ -522,7 +531,7 @@ class SyncRoutesIntegrationTest {
             val featuresResp = client.get(SyncPaths.FEATURES)
             assertEquals(HttpStatusCode.OK, featuresResp.status)
             val features = InternetSyncJson.decodeFromString(SyncFeaturesResponse.serializer(), featuresResp.bodyAsText())
-            assertEquals(1, features.protocolVersion)
+            assertEquals(INTERNET_SYNC_PROTOCOL_VERSION, features.protocolVersion)
             assertEquals(false, features.presignedBlobs)
             assertEquals(true, features.sseEnabled)
         } finally {
@@ -650,7 +659,7 @@ class SyncRoutesIntegrationTest {
                 override fun putBlobBytes(tenantId: String, sha256: String, contentType: String, bytes: ByteArray): File =
                     svc.blobStore.putBytes(tenantId, sha256, bytes)
 
-                override fun publishBaseline(vaultId: String, writerEpoch: Long, sourceFile: File) {
+                override fun publishBaseline(vaultId: String, writerEpoch: Long, sourceFile: File, baseSeq: Long) {
                     baselinePublished = true
                 }
 
@@ -673,7 +682,7 @@ class SyncRoutesIntegrationTest {
                     name: String,
                     colorHex: String,
                     origin: String,
-                ): com.whiteboard2.sync.wire.SourceOpEnvelope = throw UnsupportedOperationException()
+                ): SourceOpEnvelope = throw UnsupportedOperationException()
 
                 override fun appendAttachSourceOp(
                     vaultId: String,
@@ -685,7 +694,7 @@ class SyncRoutesIntegrationTest {
                     origin: String,
                     externalSourceId: String,
                     externalUrl: String,
-                ): com.whiteboard2.sync.wire.SourceOpEnvelope = throw UnsupportedOperationException()
+                ): SourceOpEnvelope = throw UnsupportedOperationException()
 
                 override fun readManifest(vaultId: String): NotebookManifest = NotebookManifest(
                     notebooks = listOf(
@@ -694,8 +703,8 @@ class SyncRoutesIntegrationTest {
                             name = "Turso Notes",
                             color = "#7AA2CC",
                             updatedAt = 2_000L,
-                            sections = listOf(
-                                SectionMeta(
+                            notes = listOf(
+                                NoteMeta(
                                     id = "sec-turso",
                                     notebookId = "nb-turso",
                                     name = "Page 1",
@@ -706,15 +715,18 @@ class SyncRoutesIntegrationTest {
                         ),
                     ),
                     activeNotebookId = "nb-turso",
-                    activeSectionId = "sec-turso",
+                    activeNoteId = "sec-turso",
                 )
 
-                override fun readRecentPages(vaultId: String, limit: Int): List<RecentPageSummary> = listOf(
-                    RecentPageSummary(
+                override fun readRecentPages(vaultId: String, limit: Int): List<RecentPage> = listOf(
+                    RecentPage(
                         notebookId = "nb-turso",
                         notebookName = "Turso Notes",
-                        sectionId = "sec-turso",
-                        sectionName = "Page 1",
+                        noteId = "sec-turso",
+                        noteName = "Page 1",
+                        noteType = NoteType.NOTE,
+                        problemId = null,
+                        problemTitle = null,
                         pageId = "page-1",
                         pageNumber = 1,
                         strokeCount = 1,
@@ -724,7 +736,12 @@ class SyncRoutesIntegrationTest {
                     ),
                 )
 
-                override fun readDocument(vaultId: String, sectionId: String): WbDocument = WbDocument(
+                override fun readItems(vaultId: String, noteId: String): List<Item> = emptyList()
+
+                override fun change(vaultId: String, notebookId: String, make: (WbReader) -> List<WbOpPayload>): List<SourceOpEnvelope> =
+                    throw UnsupportedOperationException()
+
+                override fun readDocument(vaultId: String, docId: String): WbDocument = WbDocument(
                     activePage = 0,
                     pages = listOf(
                         WbPage(
@@ -750,12 +767,13 @@ class SyncRoutesIntegrationTest {
             val manifest = renderer.readManifest(cfg.defaultVaultId)
             assertEquals("Turso Notes", manifest.notebooks.single().name)
             assertEquals(1, renderer.readRecentPages(cfg.defaultVaultId).size)
-            val rendered = renderer.renderPages(cfg.defaultVaultId, scale = 1.0)
+            val target = manifest.notebooks.single().let { RenderTarget(it, it.notes.single()) }
+            val rendered = renderer.renderPages(cfg.defaultVaultId, target, scale = 1.0)
             assertEquals(1, rendered.size)
             assertTrue(rendered.single().file.length() > 0L)
 
             val seedDb = createSeedWhiteboardDb(File(tempDir, "seed.db"))
-            service.projector.publishBaseline(cfg.defaultVaultId, 1L, seedDb)
+            service.projector.publishBaseline(cfg.defaultVaultId, 1L, seedDb, 0L)
             service.projector.carryForwardMirrorOnEpochBump(cfg.defaultVaultId, 2L)
             assertTrue(baselinePublished)
             assertEquals(2L, carriedEpoch)
@@ -766,26 +784,10 @@ class SyncRoutesIntegrationTest {
 
     private fun createSeedWhiteboardDb(file: File): File {
         DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { conn ->
-            conn.createStatement().use { st ->
-                WhiteboardSchema.ALL_DDL.forEach(st::execute)
-                st.execute(
-                    """
-                    INSERT INTO notebooks(source, id, name, color, work_dir, active_source_sha256, sort_order, updated_at)
-                    VALUES ('local', 'nb-seed', 'Seed Notebook', '#E85D75', '', '', 0, 1000)
-                    """.trimIndent(),
-                )
-                st.execute(
-                    """
-                    INSERT INTO sections(source, id, notebook_id, name, active_page, portrait_sheet_height, sort_order, updated_at)
-                    VALUES ('local', 'sec-seed', 'nb-seed', 'Quick Notes', 0, 1216.0, 0, 1000)
-                    """.trimIndent(),
-                )
-                st.execute(
-                    """
-                    INSERT INTO pages(source, section_id, page_index, id, background)
-                    VALUES ('local', 'sec-seed', 0, 'page-1', '${WhiteboardSchema.paperTemplateToDb(WbPaperTemplate.DOTS)}')
-                    """.trimIndent(),
-                )
+            JdbcSqlDb(conn).transaction { db ->
+                WhiteboardSchema.ensureUpToDate(db)
+                WbOpApplier(db).apply(WbOpPayload.UpsertNotebook("nb-seed", "Seed Notebook", updatedAt = 1000))
+                WbOpApplier(db).apply(WbOpPayload.UpsertNote("sec-seed", "nb-seed", "Quick Notes", updatedAt = 1000))
             }
         }
         return file

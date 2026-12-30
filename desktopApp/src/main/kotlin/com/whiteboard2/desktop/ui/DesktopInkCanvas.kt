@@ -333,7 +333,7 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
     val listState = rememberLazyListState()
     var programmaticScroll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(vm.activeSectionId, vm.activeSource) {
+    LaunchedEffect(vm.activeDocId, vm.activeSource) {
         programmaticScroll = true
         try {
             listState.scrollToItem(vm.activePageIndex)
@@ -371,7 +371,7 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
         ) {
             itemsIndexed(vm.document.pages, key = { _, p -> p.id }) { index, page ->
                 val remote = if (vm.activeSource == NotebookSource.ANDROID) {
-                    vm.remoteStrokes.values.filter { it.sectionId == vm.activeSectionId && it.pageIndex == index }
+                    vm.remoteStrokes.values.filter { it.docId == vm.activeDocId && it.pageIndex == index }
                 } else {
                     emptyList()
                 }
@@ -385,7 +385,7 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
                     style = style,
                     cache = cache,
                     remote = remote,
-                    readOnly = vm.isActiveSourceReadOnly,
+                    readOnly = vm.isReadOnly,
                     onCommit = { vm.commitStroke(index, it) },
                     onErase = { vm.eraseStrokes(index, it) },
                 )

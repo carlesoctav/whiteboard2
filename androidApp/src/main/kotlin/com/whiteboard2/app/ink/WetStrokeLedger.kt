@@ -17,6 +17,9 @@ internal class WetStrokeLedger<K : Any, S : Any> {
 
     operator fun get(id: K): S? = waiting[id]
 
+    /** True when a stroke that matches still has to be committed. */
+    fun any(matching: (S) -> Boolean): Boolean = waiting.values.any(matching)
+
     fun add(id: K, stroke: S) {
         waiting[id] = stroke
     }

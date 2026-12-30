@@ -28,7 +28,7 @@ private fun ToolbarSample(dark: Boolean, tool: WbTool = WbTool.PEN, connected: B
                 .background(Color(LocalWhiteboardColors.current.whiteboardCanvasBgArgb)),
         ) {
             CanvasToolbar(
-                notebookSectionLabel = "Linear Algebra / Week 3",
+                title = "Linear Algebra / Week 3",
                 isVisible = true,
                 activeTool = tool,
                 activeSwatchIndex = 1,

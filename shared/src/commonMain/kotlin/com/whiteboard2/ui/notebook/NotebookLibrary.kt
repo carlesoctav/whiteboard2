@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,8 +31,10 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -44,11 +48,13 @@ import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,10 +66,13 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,39 +82,42 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.whiteboard2.course.KIND_COURSE_CHAPTER
-import com.whiteboard2.course.KIND_COURSE_CHECK
 import com.whiteboard2.model.DEFAULT_NOTEBOOK_COLOR
+import com.whiteboard2.model.ItemMeta
 import com.whiteboard2.model.NOTEBOOK_ACCENT_COLORS
-import com.whiteboard2.model.NoteTag
+import com.whiteboard2.model.NoteMeta
+import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookSource
-import com.whiteboard2.model.SectionMeta
+import com.whiteboard2.model.ProblemStatus
 import com.whiteboard2.model.Source
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.common.InWindowDialog
 import com.whiteboard2.ui.common.PlatformBackHandler
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
+import kotlinx.coroutines.launch
 
 private val TwoPaneMinWidth = 720.dp
 private val NotebookPaneWidth = 320.dp
+private val CardGap = 12.dp
 
 private sealed interface LibraryDialog {
     data object NewNotebook : LibraryDialog
-    data class NewSection(val notebook: Notebook) : LibraryDialog
+    data class NewNote(val notebook: Notebook) : LibraryDialog
     data class RenameNotebook(val notebook: Notebook) : LibraryDialog
-    data class RenameSection(val notebook: Notebook, val section: SectionMeta) : LibraryDialog
+    data class RenameNote(val notebook: Notebook, val note: NoteMeta) : LibraryDialog
     data class EditPath(val notebook: Notebook) : LibraryDialog
     data class DeleteNotebook(val notebook: Notebook) : LibraryDialog
-    data class DeleteSection(val notebook: Notebook, val section: SectionMeta) : LibraryDialog
+    data class DeleteNote(val notebook: Notebook, val note: NoteMeta) : LibraryDialog
     data class RemoveSource(val notebook: Notebook, val source: Source) : LibraryDialog
 }
 
-private data class MenuAction(
+internal data class MenuAction(
     val label: String,
     val icon: ImageVector,
     val destructive: Boolean = false,
@@ -113,25 +125,28 @@ private data class MenuAction(
 )
 
 /**
- * Full-screen notebook browser. Wide windows show notebooks beside the sections of the one being
- * browsed; narrow windows show one pane at a time. Browsing never changes the open section: that
- * happens only when a section is tapped.
+ * Full-screen notebook browser. Wide windows show notebooks beside the notes, problems and sources of
+ * the one being browsed; narrow windows show one pane at a time. Browsing never changes what is open:
+ * that happens only when a note or a problem is tapped.
  */
 @Composable
 fun NotebookLibrary(
     notebooks: List<Notebook>,
     activeNotebookId: String,
-    activeSectionId: String,
+    activeNoteId: String,
+    activeProblemId: String?,
     syncState: SyncConnectionState,
-    onSelectSection: (notebookId: String, sectionId: String) -> Unit,
+    onSelectNote: (notebookId: String, noteId: String) -> Unit,
+    onSelectProblem: (notebookId: String, problem: ItemMeta) -> Unit,
     onCreateNotebook: (name: String, color: String, workDir: String) -> Unit,
     onSetNotebookPath: (notebookId: String, workDir: String) -> Unit,
     onDeleteNotebook: (notebookId: String) -> Unit,
-    onCreateSection: (notebookId: String, name: String) -> Unit,
-    onDeleteSection: (notebookId: String, sectionId: String) -> Unit,
+    onCreateNote: (notebookId: String, name: String, type: NoteType) -> Unit,
+    onDeleteNote: (notebookId: String, noteId: String) -> Unit,
     onDismiss: () -> Unit,
     onRenameNotebook: ((notebookId: String, name: String) -> Unit)? = null,
-    onRenameSection: ((notebookId: String, sectionId: String, name: String) -> Unit)? = null,
+    onRenameNote: ((notebookId: String, noteId: String, name: String) -> Unit)? = null,
+    onShowDeletedPages: ((docId: String, title: String) -> Unit)? = null,
     onAddSource: ((notebookId: String) -> Unit)? = null,
     onOpenSource: ((notebookId: String, sourceSha256: String) -> Unit)? = null,
     onRemoveSource: ((notebookId: String, sourceSha256: String) -> Unit)? = null,
@@ -141,8 +156,6 @@ fun NotebookLibrary(
     onSelectSource: (NotebookSource) -> Unit = {},
     onPickPath: ((currentPath: String, onPicked: (String) -> Unit) -> Unit)? = null,
     readOnly: Boolean = false,
-    chapters: Map<String, List<LibraryChapter>> = emptyMap(),
-    onOpenChapter: ((notebookId: String, chapterRef: String) -> Unit)? = null,
 ) {
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
     // Null means "nothing picked yet": the wide layout then shows the open notebook.
@@ -218,19 +231,20 @@ fun NotebookLibrary(
                     }
                     NotebookDetail(
                         notebook = notebook,
-                        chapters = chapters[notebook.id].orEmpty(),
-                        onOpenChapter = onOpenChapter?.let { open -> { open(notebook.id, it) } },
-                        openSectionId = if (notebook.id == activeNotebookId) activeSectionId else null,
+                        openNoteId = activeNoteId.takeIf { notebook.id == activeNotebookId && activeProblemId == null },
+                        openProblemId = activeProblemId,
                         readOnly = readOnly,
                         notebookActions = actions,
-                        onOpenSection = { onSelectSection(notebook.id, it) },
-                        onNewSection = { dialog = LibraryDialog.NewSection(notebook) },
-                        onRenameSection = if (onRenameSection != null) {
-                            { dialog = LibraryDialog.RenameSection(notebook, it) }
+                        onOpenNote = { onSelectNote(notebook.id, it) },
+                        onOpenProblem = { onSelectProblem(notebook.id, it) },
+                        onNewNote = { dialog = LibraryDialog.NewNote(notebook) },
+                        onRenameNote = if (onRenameNote != null) {
+                            { dialog = LibraryDialog.RenameNote(notebook, it) }
                         } else {
                             null
                         },
-                        onDeleteSection = { dialog = LibraryDialog.DeleteSection(notebook, it) },
+                        onDeleteNote = { dialog = LibraryDialog.DeleteNote(notebook, it) },
+                        onShowDeletedPages = if (readOnly) null else onShowDeletedPages,
                         isImportingSource = isImportingSource,
                         onAddSource = if (readOnly) null else onAddSource?.let { add -> { add(notebook.id) } },
                         onOpenSource = onOpenSource?.let { open -> { open(notebook.id, it.sha256) } },
@@ -274,12 +288,9 @@ fun NotebookLibrary(
             },
             onDismiss = close,
         )
-        is LibraryDialog.NewSection -> NameDialog(
-            title = "New note",
-            label = "Note name",
-            confirmLabel = "Create",
-            onConfirm = {
-                onCreateSection(current.notebook.id, it)
+        is LibraryDialog.NewNote -> NewNoteDialog(
+            onConfirm = { name, type ->
+                onCreateNote(current.notebook.id, name, type)
                 close()
             },
             onDismiss = close,
@@ -295,13 +306,13 @@ fun NotebookLibrary(
             },
             onDismiss = close,
         )
-        is LibraryDialog.RenameSection -> NameDialog(
+        is LibraryDialog.RenameNote -> NameDialog(
             title = "Rename note",
             label = "Note name",
             confirmLabel = "Rename",
-            initialName = current.section.name,
+            initialName = current.note.name,
             onConfirm = {
-                onRenameSection?.invoke(current.notebook.id, current.section.id, it)
+                onRenameNote?.invoke(current.notebook.id, current.note.id, it)
                 close()
             },
             onDismiss = close,
@@ -324,18 +335,18 @@ fun NotebookLibrary(
             },
             onDismiss = close,
         )
-        is LibraryDialog.DeleteSection -> InWindowDialog(
-            title = "Delete \"${current.section.name}\"?",
+        is LibraryDialog.DeleteNote -> InWindowDialog(
+            title = "Delete \"${current.note.name}\"?",
             confirmLabel = "Delete note",
             destructive = true,
             onConfirm = {
-                onDeleteSection(current.notebook.id, current.section.id)
+                onDeleteNote(current.notebook.id, current.note.id)
                 close()
             },
             onDismiss = close,
         ) {
             SupportingText(
-                "This permanently deletes the note and its ${countLabel(current.section.pageCount, "page")}. " +
+                "This permanently deletes the note, ${noteContents(current.note)}, with everything you wrote there. " +
                     "You can't undo this.",
             )
         }
@@ -506,6 +517,8 @@ private fun SmallLabel(text: String, color: Color, contentColor: Color) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
@@ -514,21 +527,31 @@ private fun SmallLabel(text: String, color: Color, contentColor: Color) {
 @Composable
 private fun NotebookDetail(
     notebook: Notebook,
-    chapters: List<LibraryChapter>,
-    onOpenChapter: ((String) -> Unit)?,
-    openSectionId: String?,
+    openNoteId: String?,
+    openProblemId: String?,
     readOnly: Boolean,
     notebookActions: List<MenuAction>,
-    onOpenSection: (String) -> Unit,
-    onNewSection: () -> Unit,
-    onRenameSection: ((SectionMeta) -> Unit)?,
-    onDeleteSection: (SectionMeta) -> Unit,
+    onOpenNote: (String) -> Unit,
+    onOpenProblem: (ItemMeta) -> Unit,
+    onNewNote: () -> Unit,
+    onRenameNote: ((NoteMeta) -> Unit)?,
+    onDeleteNote: (NoteMeta) -> Unit,
+    onShowDeletedPages: ((docId: String, title: String) -> Unit)?,
     isImportingSource: Boolean,
     onAddSource: (() -> Unit)?,
     onOpenSource: ((Source) -> Unit)?,
     onRemoveSource: ((Source) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
+    val problems = notebook.problems
+    val showSources = notebook.sources.isNotEmpty() || onAddSource != null
+    val gridState = key(notebook.id) { rememberLazyGridState() }
+    val scope = rememberCoroutineScope()
+
+    fun deletedPagesAction(docId: String, title: String): MenuAction? = onShowDeletedPages?.let { show ->
+        MenuAction("Deleted pages", Icons.Rounded.RestoreFromTrash) { show(docId, title) }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -559,84 +582,64 @@ private fun NotebookDetail(
             }
 
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Adaptive(minSize = 200.dp),
-                contentPadding = PaddingValues(24.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(CardGap),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                val noteCard: @Composable (SectionMeta) -> Unit = { section ->
-                    val isOpen = section.id == openSectionId
+                gridHeader("Notes")
+                items(items = notebook.notes, key = { "note-${it.id}" }) { note ->
+                    val isOpen = note.id == openNoteId
                     LibraryCard(
                         icon = Icons.Rounded.Description,
-                        tag = noteTagLabel(section.tag),
-                        title = section.name,
-                        subtitle = countLabel(section.pageCount, "page") + if (isOpen) " · Open now" else "",
+                        tag = note.type.label.takeIf { note.type != NoteType.NOTE },
+                        title = note.name,
+                        subtitle = noteSummary(note, isOpen),
                         highlighted = isOpen,
-                        menuLabel = "Options for ${section.name}",
+                        menuLabel = "Options for ${note.name}",
                         actions = if (readOnly) {
                             emptyList()
                         } else {
-                            buildList {
-                                if (onRenameSection != null) {
-                                    add(
-                                        MenuAction("Rename", Icons.Rounded.DriveFileRenameOutline) {
-                                            onRenameSection(section)
-                                        },
-                                    )
-                                }
-                                if (notebook.sections.size > 1) {
-                                    add(
-                                        MenuAction("Delete note", Icons.Rounded.DeleteOutline, destructive = true) {
-                                            onDeleteSection(section)
-                                        },
-                                    )
-                                }
-                            }
+                            listOfNotNull(
+                                onRenameNote?.let { rename ->
+                                    MenuAction("Rename", Icons.Rounded.DriveFileRenameOutline) { rename(note) }
+                                },
+                                deletedPagesAction(note.id, note.name),
+                                if (notebook.notes.size > 1) {
+                                    MenuAction("Delete note", Icons.Rounded.DeleteOutline, destructive = true) {
+                                        onDeleteNote(note)
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
                         },
-                        onClick = { onOpenSection(section.id) },
+                        onClick = { onOpenNote(note.id) },
                     )
                 }
-
-                val courseCards = chapterCards(notebook, chapters)
-                if (courseCards.isNotEmpty()) {
-                    gridHeader("Chapters")
-                    items(
-                        items = courseCards,
-                        key = {
-                            when (it) {
-                                is ChapterCard.Note -> "section-${it.section.id}"
-                                is ChapterCard.Unopened -> "chapter-${it.chapter.ref}"
-                            }
-                        },
-                    ) { card ->
-                        when (card) {
-                            is ChapterCard.Note -> noteCard(card.section)
-                            is ChapterCard.Unopened -> LibraryCard(
-                                icon = Icons.AutoMirrored.Rounded.MenuBook,
-                                tag = noteTagLabel(NoteTag.CHAPTER),
-                                title = card.chapter.title,
-                                subtitle = "Not opened yet",
-                                menuLabel = "",
-                                actions = emptyList(),
-                                onClick = onOpenChapter?.let { open -> { open(card.chapter.ref) } },
-                            )
-                        }
-                    }
-                }
-
-                gridHeader("Notes")
-                items(
-                    items = notebook.sections.filter { it.tag.isBlank() },
-                    key = { "section-${it.id}" },
-                ) { noteCard(it) }
                 if (!readOnly) {
-                    item(key = "add-section") { AddCard("New note", onClick = onNewSection) }
+                    item(key = "add-note") { AddCard("New note", onClick = onNewNote) }
                 }
 
-                if (notebook.fileSources().isNotEmpty() || onAddSource != null) {
+                val solved = problems.count { it.status == ProblemStatus.SOLVED }
+                gridHeader(
+                    text = "Problems",
+                    detail = if (problems.isEmpty()) "" else "$solved of ${problems.size} solved",
+                    // The list can be long, and the sources come after it.
+                    action = if (showSources && problems.size > LONG_PROBLEM_LIST) "Go to sources" else null,
+                    onAction = { scope.launch { gridState.scrollToItem(gridState.layoutInfo.totalItemsCount - 1) } },
+                )
+                problemRows(
+                    notes = notebook.notes,
+                    openProblemId = openProblemId,
+                    actions = { listOfNotNull(deletedPagesAction(it.id, it.title)) },
+                    onOpen = onOpenProblem,
+                )
+
+                if (showSources) {
                     gridHeader("Sources")
-                    items(items = notebook.fileSources(), key = { "pdf-${it.sha256}" }) { source ->
+                    items(items = notebook.sources, key = { "source-${it.sha256}" }) { source ->
                         LibraryCard(
                             icon = if (source.kind == "pdf") Icons.Rounded.PictureAsPdf else Icons.Rounded.Description,
                             title = source.name.removeSuffix(".pdf"),
@@ -659,7 +662,7 @@ private fun NotebookDetail(
                         )
                     }
                     if (onAddSource != null) {
-                        item(key = "add-pdf") {
+                        item(key = "add-source") {
                             AddCard("Add source", onClick = onAddSource, busy = isImportingSource)
                         }
                     }
@@ -669,18 +672,51 @@ private fun NotebookDetail(
     }
 }
 
-private fun LazyGridScope.gridHeader(text: String) {
+private fun LazyGridScope.gridHeader(
+    text: String,
+    detail: String = "",
+    action: String? = null,
+    onAction: () -> Unit = {},
+) {
     item(key = "header-$text", span = { GridItemSpan(maxLineSpan) }) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 8.dp),
-        )
+        Row(
+            modifier = Modifier.heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics { heading() },
+            )
+            if (detail.isNotEmpty()) SupportingText(detail, maxLines = 1)
+            if (action != null) {
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onAction) { Text(action) }
+            }
+        }
     }
 }
 
-/** Shared by sections and PDFs. A null [onClick] makes the card informational. */
+@Composable
+internal fun cardColor(highlighted: Boolean): Color = when {
+    highlighted -> MaterialTheme.colorScheme.primaryContainer
+    LocalWhiteboardColors.current.isDark -> MaterialTheme.colorScheme.surfaceContainerHighest
+    else -> MaterialTheme.colorScheme.surface
+}
+
+@Composable
+internal fun cardContentColor(highlighted: Boolean): Color =
+    if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+
+private fun noteSummary(note: NoteMeta, isOpen: Boolean) = listOfNotNull(
+    "Open now".takeIf { isOpen },
+    countLabel(note.pageCount, "page"),
+    countLabel(note.items.size, "item").takeIf { note.items.isNotEmpty() },
+).joinToString(" · ")
+
+/** Shared by notes and sources. A null [onClick] makes the card informational. */
 @Composable
 private fun LibraryCard(
     icon: ImageVector,
@@ -692,26 +728,17 @@ private fun LibraryCard(
     highlighted: Boolean = false,
     tag: String? = null,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    val color = when {
-        highlighted -> scheme.primaryContainer
-        LocalWhiteboardColors.current.isDark -> scheme.surfaceContainerHighest
-        else -> scheme.surface
-    }
     Surface(
-        color = color,
-        contentColor = if (highlighted) scheme.onPrimaryContainer else scheme.onSurface,
+        color = cardColor(highlighted),
+        contentColor = cardContentColor(highlighted),
         shape = MaterialTheme.shapes.large,
+        modifier = Modifier.padding(bottom = CardGap),
     ) {
         CardLayout(
             title = title,
             subtitle = subtitle,
             leading = {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
-                if (tag != null) {
-                    Spacer(Modifier.width(10.dp))
-                    TagLabel(tag)
-                }
+                if (tag != null) TagLabel(tag) else Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
             },
             trailing = { OverflowMenu(menuLabel, actions) },
             modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
@@ -729,6 +756,7 @@ private fun AddCard(label: String, onClick: () -> Unit, busy: Boolean = false) {
         contentColor = scheme.primary,
         shape = MaterialTheme.shapes.large,
         border = BorderStroke(1.dp, scheme.outline),
+        modifier = Modifier.padding(bottom = CardGap),
     ) {
         CardLayout(
             title = if (busy) "Adding..." else label,
@@ -758,8 +786,7 @@ private fun CardLayout(
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            leading()
-            Spacer(Modifier.weight(1f))
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) { leading() }
             trailing()
         }
         Text(
@@ -781,7 +808,7 @@ private fun CardLayout(
 }
 
 @Composable
-private fun OverflowMenu(label: String, actions: List<MenuAction>) {
+internal fun OverflowMenu(label: String, actions: List<MenuAction>) {
     if (actions.isEmpty()) return
     var expanded by remember { mutableStateOf(false) }
     Box {
@@ -828,7 +855,7 @@ private fun NotebookLmChip() {
 }
 
 @Composable
-private fun SupportingText(text: String, maxLines: Int = Int.MAX_VALUE) {
+internal fun SupportingText(text: String, maxLines: Int = Int.MAX_VALUE) {
     Text(
         text = text,
         style = MaterialTheme.typography.bodyMedium,
@@ -878,6 +905,33 @@ private fun NameDialog(
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NewNoteDialog(onConfirm: (name: String, type: NoteType) -> Unit, onDismiss: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var type by remember { mutableStateOf(NoteType.NOTE) }
+    InWindowDialog(
+        title = "New note",
+        confirmLabel = "Create",
+        confirmEnabled = name.isNotBlank(),
+        onConfirm = { onConfirm(name.trim(), type) },
+        onDismiss = onDismiss,
+    ) {
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it },
+            label = { Text("Note name") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (option in NoteType.entries) {
+                FilterChip(selected = option == type, onClick = { type = option }, label = { Text(option.label) })
+            }
+        }
     }
 }
 
@@ -980,9 +1034,6 @@ private fun WorkDirField(
     }
 }
 
-/** Sources to show as files. Course chapters show as notes, and check results in their chapter. */
-private fun Notebook.fileSources() = sources.filter { it.kind != KIND_COURSE_CHAPTER && it.kind != KIND_COURSE_CHECK }
-
 private fun isNotebookLm(notebook: Notebook) =
     notebook.origin == "notebooklm" || notebook.externalNotebookId.isNotBlank()
 
@@ -995,10 +1046,13 @@ private fun sourceSummary(source: Source): String {
     return if (fromNotebookLm) "$position · NotebookLM" else position
 }
 
-private fun countLabel(count: Int, noun: String) = if (count == 1) "1 $noun" else "$count ${noun}s"
+internal fun countLabel(count: Int, noun: String) = if (count == 1) "1 $noun" else "$count ${noun}s"
+
+private fun noteContents(note: NoteMeta) = "its " + countLabel(note.pageCount, "page") +
+    if (note.items.isEmpty()) "" else " and its " + countLabel(note.items.size, "item")
 
 private fun notebookSummary(notebook: Notebook) =
-    "${countLabel(notebook.sections.size, "note")}, ${countLabel(notebook.sections.sumOf { it.pageCount }, "page")}"
+    "${countLabel(notebook.notes.size, "note")}, ${countLabel(notebook.notes.sumOf { it.pageCount }, "page")}"
 
 private fun contentColorOn(color: Color) = if (color.luminance() > 0.2f) Color.Black else Color.White
 

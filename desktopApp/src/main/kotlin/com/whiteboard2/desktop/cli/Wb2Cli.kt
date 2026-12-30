@@ -8,7 +8,10 @@ import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.QalcLauncher
 import com.whiteboard2.ink.buildWbInkStroke
 import com.whiteboard2.ink.resolveWbBrushColorArgb
+import com.whiteboard2.model.ItemType
+import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
+import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.PORTRAIT_SHEET_WIDTH
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbPage
@@ -42,19 +45,25 @@ private const val DEFAULT_OUTPUT = "/tmp/wb2-page.png"
 
 private val USAGE = """
 Usage:
-  wb2 ls [--source android|local]
-  wb2 context [--source android|local]
-  wb2 render [--source android|local] [--notebook <name|id>] [--section <name|id>] [--page <N|start-end|a,b-c>] [--theme dark|light] [-o <path.png>]
-  wb2 mcp
-  wb2 sync status
-  wb2 sync join <WB2:...|wb2-setup:...> [--name <device-name>]
-  wb2 sync pull
-  wb2 sync devices
-  wb2 sync revoke <device-id>
-  wb2 sync promote <device-id> [--force]
-  wb2 sync reset
-  wb2 course <command>        (wb2 course --help)
-  wb2 skill [--install]
+  wb ls [--source android|local]
+  wb context [--source android|local]
+  wb render [--source android|local] [--notebook <name|id>] [--note <name|id>] [--problem <title|id>] [--page <N|start-end|a,b-c>] [--theme dark|light] [-o <path.png>]
+  wb mcp
+  wb sync status
+  wb sync join <WB2:...|wb2-setup:...> [--name <device-name>]
+  wb sync pull
+  wb sync devices
+  wb sync revoke <device-id>
+  wb sync promote <device-id> [--force]
+  wb sync reset
+  wb skill [--install]
+
+  wb help [command]                       list the commands of the server, or show one
+  wb <group> <verb> [text] [--name value] run one, such as: wb problem add "Quiz 1" --title "Limits" --body @limit.typ --solution -
+
+A value '@file' is read from the file and '-' from stdin. A text that starts with '@' is written '@@...'.
+Pictures are saved to '--out <folder>', or to a new temporary folder. Their paths are printed.
+The server commands need WB2_MCP_TOKEN, and WB2_SERVER_URL unless this computer is paired.
 """.trimIndent()
 
 private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
@@ -65,14 +74,17 @@ fun main(args: Array<String>) {
     if (args.isEmpty()) die(USAGE)
     when (args[0]) {
         "-h", "--help" -> println(USAGE)
+        "help" -> {
+            if (args.size == 1) println("$USAGE\n")
+            exitProcess(runHubCommand(args.toList()))
+        }
         "ls" -> runLs(args.drop(1))
         "context" -> runContext(args.drop(1))
         "render" -> runRender(args.drop(1))
         "mcp" -> runStdioMcp()
         "sync" -> runSync(args.drop(1))
-        "course" -> exitProcess(runCourse(args.drop(1)))
         "skill" -> runSkill(args.drop(1))
-        else -> die("Unknown command: ${args[0]}\n\n$USAGE")
+        else -> exitProcess(runHubCommand(args.toList()))
     }
 }
 
@@ -131,16 +143,19 @@ private fun printManifest(db: WorkspaceDb) {
         val nbMark = if (nb.id == manifest.activeNotebookId) "*" else " "
         val nlmTag = if (nb.origin == "notebooklm" || nb.externalNotebookId.isNotBlank()) " [NotebookLM]" else ""
         println("  $nbMark ${nb.name} [${nb.id}]$nlmTag")
-        for (sec in nb.sections) {
-            val secMark = if (sec.id == manifest.activeSectionId) "*" else " "
-            val doc = db.document(sec.id)
-            val activePage = doc.activePage + 1
-            val pageCount = doc.pages.size
-            val pageWord = if (pageCount == 1) "page" else "pages"
-            println("    $secMark ${sec.name} [${sec.id}] ($pageCount $pageWord, active: *$activePage)")
+        for (note in nb.notes) {
+            val isActive = note.id == manifest.activeNoteId
+            val type = if (note.type == NoteType.NOTE) "" else "${note.type.dbValue}, "
+            val active = if (isActive) db.document(note.id)?.let { ", active: *${it.activePage + 1}" }.orEmpty() else ""
+            println("    ${if (isActive) "*" else " "} ${note.name} [${note.id}] ($type${plural(note.pageCount, "page")}$active)")
+            for (problem in note.items.filter { it.type == ItemType.PROBLEM }) {
+                println("        problem: ${problem.title} [${problem.id}] (${problem.status.label.lowercase()})")
+            }
         }
     }
 }
+
+private fun plural(count: Int, noun: String) = if (count == 1) "1 $noun" else "$count ${noun}s"
 
 private fun runContext(args: List<String>) {
     var sourceOpt: String? = null
@@ -183,10 +198,12 @@ private fun runContext(args: List<String>) {
         } else {
             for (p in pages) {
                 val mark = if (p.isActive) "*" else " "
-                val pageNum = p.pageIndex + 1
-                val strokeWord = if (p.strokeCount == 1) "stroke" else "strokes"
-                val hint = "wb2 render --source $sourceName --notebook ${quoteArg(p.notebookName)} --section ${quoteArg(p.sectionName)} --page $pageNum"
-                println("  $mark ${p.notebookName} / ${p.sectionName} p$pageNum (${p.strokeCount} $strokeWord)  -> $hint")
+                val target = p.problemId?.let { "--problem ${quoteArg(it)}" } ?: "--note ${quoteArg(p.noteId)}"
+                val place = listOfNotNull(p.notebookName, p.noteName, p.problemTitle).joinToString(" / ")
+                println(
+                    "  $mark $place p${p.pageNumber} (${plural(p.strokeCount, "stroke")})" +
+                        "  -> wb render --source $sourceName $target --page ${p.pageNumber}",
+                )
             }
         }
 
@@ -202,7 +219,7 @@ private fun runContext(args: List<String>) {
         }
         val otherSources = manifest.notebooks
             .sortedByDescending { it.id == manifest.activeNotebookId }
-            .flatMap { nb -> nb.pdfSources.map { src -> nb to src } }
+            .flatMap { nb -> nb.sources.map { src -> nb to src } }
             .filter { (nb, src) -> !(nb.id == activeNb?.id && src.sha256 == activeSource?.sha256) }
         if (otherSources.isNotEmpty()) {
             println("other sources:")
@@ -230,7 +247,7 @@ private fun runContext(args: List<String>) {
         }
 
         println("tips:")
-        println("  multi-page: wb2 render --page 10-13  (or --page 2,5-7,12)")
+        println("  multi-page: wb render --page 10-13  (or --page 2,5-7,12)")
     }
 }
 
@@ -254,7 +271,7 @@ private fun quoteArg(value: String): String =
     }
 
 // -----------------------------------------------------------------------------
-// wb2 sync subcommands
+// wb sync subcommands
 // -----------------------------------------------------------------------------
 
 private fun runSync(args: List<String>) {
@@ -288,7 +305,7 @@ private fun runSyncStatus() {
     val cfg = InternetSyncClient.loadConfig()
     if (cfg == null) {
         println("status: not paired")
-        println("hint: wb2 sync join <WB2:...>")
+        println("hint: wb sync join <WB2:...>")
         return
     }
     InternetSyncClient().use { client ->
@@ -330,7 +347,7 @@ private fun runSyncJoin(args: List<String>) {
             }
         }
     }
-    val rawToken = token ?: die("Missing invite token.\n\nUsage: wb2 sync join <WB2:...>")
+    val rawToken = token ?: die("Missing invite token.\n\nUsage: wb sync join <WB2:...>")
     val store = DesktopWhiteboardStore()
     try {
         InternetSyncClient(store = store).use { client ->
@@ -385,7 +402,7 @@ private fun runSyncDevices() {
 
 private fun runSyncRevoke(args: List<String>) {
     val deviceId = args.firstOrNull()?.takeIf { !it.startsWith("-") }
-        ?: die("Missing device-id.\n\nUsage: wb2 sync revoke <device-id>")
+        ?: die("Missing device-id.\n\nUsage: wb sync revoke <device-id>")
     InternetSyncClient().use { client ->
         client.revokeDevice(deviceId)
         println("revoked: $deviceId")
@@ -408,7 +425,7 @@ private fun runSyncPromote(args: List<String>) {
             }
         }
     }
-    val deviceId = targetDeviceId ?: die("Missing device-id.\n\nUsage: wb2 sync promote <device-id> [--force]")
+    val deviceId = targetDeviceId ?: die("Missing device-id.\n\nUsage: wb sync promote <device-id> [--force]")
     InternetSyncClient().use { client ->
         val cfg = client.config ?: die("Not paired with an Internet Sync server.")
         val resp = if (force) {
@@ -434,29 +451,28 @@ private fun runSkill(args: List<String>) {
         }
     }
     if (install) {
-        installSkills(File(System.getProperty("user.home"))).forEach { println(it.absolutePath) }
+        println(installSkill(File(System.getProperty("user.home"))).absolutePath)
     } else {
-        print(skillText("whiteboard2"))
+        print(skillText())
     }
 }
 
-/** Writes the bundled skills under `<home>/.agents/skills` and returns the files. */
-internal fun installSkills(home: File): List<File> = listOf("whiteboard2", "whiteboard2-course").map { name ->
-    File(home, ".agents/skills/$name/SKILL.md").apply {
-        parentFile.mkdirs()
-        writeText(skillText(name))
-    }
+/** Writes the bundled skill under `<home>/.agents/skills` and returns the file. */
+internal fun installSkill(home: File): File = File(home, ".agents/skills/whiteboard2/SKILL.md").apply {
+    parentFile.mkdirs()
+    writeText(skillText())
 }
 
-private fun skillText(name: String): String = DesktopWhiteboardStore::class.java
-    .getResourceAsStream("/$name/SKILL.md")!!
+private fun skillText(): String = DesktopWhiteboardStore::class.java
+    .getResourceAsStream("/whiteboard2/SKILL.md")!!
     .bufferedReader()
     .use { it.readText() }
 
 private fun runRender(args: List<String>) {
     var sourceOpt: String? = null
     var notebookOpt: String? = null
-    var sectionOpt: String? = null
+    var noteOpt: String? = null
+    var problemOpt: String? = null
     var pageSpec: String? = null
     var themeOpt = "dark"
     var outPath = DEFAULT_OUTPUT
@@ -467,7 +483,8 @@ private fun runRender(args: List<String>) {
             "-h", "--help" -> { println(USAGE); return }
             "--source" -> { sourceOpt = requireArg(args, ++i, "--source"); i++ }
             "--notebook" -> { notebookOpt = requireArg(args, ++i, "--notebook"); i++ }
-            "--section" -> { sectionOpt = requireArg(args, ++i, "--section"); i++ }
+            "--note" -> { noteOpt = requireArg(args, ++i, "--note"); i++ }
+            "--problem" -> { problemOpt = requireArg(args, ++i, "--problem"); i++ }
             "--page" -> { pageSpec = requireArg(args, ++i, "--page"); i++ }
             "--theme" -> { themeOpt = requireArg(args, ++i, "--theme"); i++ }
             "-o", "--output" -> { outPath = requireArg(args, ++i, a); i++ }
@@ -489,27 +506,12 @@ private fun runRender(args: List<String>) {
             else -> die("Invalid --source: $sourceOpt (expected android or local)")
         }
 
-        val manifest = db.manifest()
-        val notebook = if (notebookOpt != null) {
-            manifest.notebooks.firstOrNull { it.id == notebookOpt || it.name.equals(notebookOpt, ignoreCase = true) }
-                ?: die("Notebook not found: $notebookOpt")
-        } else {
-            manifest.notebooks.first { it.id == manifest.activeNotebookId }
+        val docId = try {
+            findDocument(db.manifest(), notebookOpt, noteOpt, problemOpt)
+        } catch (e: CliException) {
+            die(e.message!!)
         }
-
-        val section = when {
-            sectionOpt != null -> {
-                val pool = if (notebookOpt != null) notebook.sections else notebook.sections + manifest.notebooks.flatMap { it.sections }
-                pool.firstOrNull { it.id == sectionOpt || it.name.equals(sectionOpt, ignoreCase = true) }
-                    ?: die("Section not found: $sectionOpt")
-            }
-            notebookOpt != null -> notebook.sections.firstOrNull { it.id == manifest.activeSectionId }
-                ?: notebook.sections.firstOrNull()
-                ?: die("Notebook '${notebook.name}' has no sections.")
-            else -> notebook.sections.first { it.id == manifest.activeSectionId }
-        }
-
-        val doc = db.document(section.id)
+        val doc = db.document(docId) ?: die("There are no pages yet")
         val pages = if (pageSpec != null) {
             parsePageSpec(pageSpec, doc.pages.size)
         } else {
@@ -524,6 +526,35 @@ private fun runRender(args: List<String>) {
             println(outFile.absolutePath)
         }
     }
+}
+
+/** The id of the problem or note to render. Without names it is the note that is open. */
+internal fun findDocument(manifest: NotebookManifest, notebookOpt: String?, noteOpt: String?, problemOpt: String?): String {
+    fun <T> pick(all: List<T>, wanted: String, what: String, id: (T) -> String, name: (T) -> String): T {
+        all.firstOrNull { id(it) == wanted }?.let { return it }
+        val named = all.filter { name(it).equals(wanted, ignoreCase = true) }
+        if (named.size > 1) fail("There are ${named.size} of this $what. Use an id: ${named.joinToString { id(it) }}")
+        return named.singleOrNull() ?: fail("${what.replaceFirstChar(Char::uppercase)} not found: $wanted")
+    }
+
+    val notebooks = if (notebookOpt == null) {
+        manifest.notebooks
+    } else {
+        listOf(pick(manifest.notebooks, notebookOpt, "notebook", { it.id }, { it.name }))
+    }
+    val notes = notebooks.flatMap { it.notes }
+    // The name of a note, such as Quick Notes, can be in every notebook. The open notebook goes first.
+    val note = noteOpt?.let { wanted ->
+        val open = notes.filter { it.notebookId == manifest.activeNotebookId }
+        val near = open.filter { it.id == wanted || it.name.equals(wanted, ignoreCase = true) }
+        pick(near.ifEmpty { notes }, wanted, "note", { it.id }, { it.name })
+    }
+    if (problemOpt != null) {
+        val problems = (note?.let(::listOf) ?: notes).flatMap { it.items }.filter { it.type == ItemType.PROBLEM }
+        return pick(problems, problemOpt, "problem", { it.id }, { it.title }).id
+    }
+    return (note ?: notes.firstOrNull { it.id == manifest.activeNoteId } ?: notes.firstOrNull())?.id
+        ?: fail("There are no notes yet")
 }
 
 internal fun parsePageSpec(spec: String, maxPage: Int): List<Int> {

@@ -46,7 +46,7 @@ object QalcLauncher {
     fun open(
         deviceName: String,
         notebookName: String,
-        sectionName: String,
+        noteName: String,
         pageIndex: Int,
         notebookPath: String = "",
     ): String? {
@@ -62,13 +62,13 @@ object QalcLauncher {
             synchronized(lock) {
                 val session = sessionNameFor(rootDir)
                 val target = "=$session"
-                val section = sanitize(sectionName)
+                val note = sanitize(noteName)
                 val pageNumber = pageIndex + 1
 
                 val parentDir = File(File(rootDir, "wb2"), "qalc")
                 parentDir.mkdirs()
                 val targetFile = File(parentDir, "$pageNumber.qalc")
-                val winName = "qalc_${section}_p$pageNumber"
+                val winName = "qalc_${note}_p$pageNumber"
 
                 val hasSession = runProcess("tmux", "has-session", "-t", target).exitCode == 0
                 if (!hasSession) {

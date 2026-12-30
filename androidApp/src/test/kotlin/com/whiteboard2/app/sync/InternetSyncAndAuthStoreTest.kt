@@ -5,7 +5,11 @@ import com.sun.net.httpserver.HttpServer
 import com.whiteboard2.app.data.opTypeName
 import com.whiteboard2.app.data.sha256Hex
 import com.whiteboard2.app.notebooklm.NotebookLmAuthStore
+import com.whiteboard2.model.Item
+import com.whiteboard2.model.ItemType
+import com.whiteboard2.model.Mark
 import com.whiteboard2.model.Source
+import com.whiteboard2.model.Verdict
 import com.whiteboard2.model.WbPaperTemplate
 import com.whiteboard2.sync.wire.DeviceRole
 import com.whiteboard2.sync.wire.InternetSyncJson
@@ -99,8 +103,17 @@ class InternetSyncAndAuthStoreTest {
     fun wbOpPayloadsEncodeWithMatchingOpTypeName() {
         val samples: List<WbOpPayload> = listOf(
             WbOpPayload.UpsertNotebook(id = "nb-1", name = "Math", updatedAt = 1L, origin = "notebooklm", externalNotebookId = "notebooks/1"),
-            WbOpPayload.UpsertSection(id = "sec-1", notebookId = "nb-1", name = "Notes", updatedAt = 1L),
-            WbOpPayload.UpsertPage(sectionId = "sec-1", pageIndex = 0, pageId = "page-1", background = WbPaperTemplate.GRID),
+            WbOpPayload.UpsertNote(id = "sec-1", notebookId = "nb-1", name = "Notes", updatedAt = 1L),
+            WbOpPayload.DeleteNote("sec-1", 2L),
+            WbOpPayload.UpsertItem(Item("p", "sec-1", ItemType.PROBLEM, "Title", "Body")),
+            WbOpPayload.DeleteItem("p", 2L),
+            WbOpPayload.AddMark(Mark("m", "p", Verdict.CORRECT, "", 3L)),
+            WbOpPayload.UnlockSolution("p", 4L),
+            WbOpPayload.UpsertPage(pageId = "page-1", pageIndex = 0, noteId = "sec-1", background = WbPaperTemplate.GRID),
+            WbOpPayload.DeletePage("page-1", 5L),
+            WbOpPayload.DeletePageAt("sec-1", 1, 5L),
+            WbOpPayload.RestorePage("page-1"),
+            WbOpPayload.EraseStrokes("page-1", listOf("s"), 6L),
             WbOpPayload.UpsertSource(
                 notebookId = "nb-1",
                 source = Source(
@@ -114,7 +127,7 @@ class InternetSyncAndAuthStoreTest {
             WbOpPayload.DeleteSource(notebookId = "nb-1", sha256 = "aa".repeat(32), deletedAt = 10L),
             WbOpPayload.SetActiveSource(notebookId = "nb-1", sha256 = "bb".repeat(32), updatedAt = 11L),
             WbOpPayload.UpdateSourceProgress(notebookId = "nb-1", sha256 = "bb".repeat(32), lastPage = 2, recentPages = listOf(2, 0)),
-            WbOpPayload.SetActiveState(activeNotebookId = "nb-1", activeSectionId = "sec-1", theme = "dark"),
+            WbOpPayload.SetActiveState(activeNotebookId = "nb-1", activeNoteId = "sec-1", docId = "p", activePage = 1, workedAt = 7L, theme = "dark"),
         )
         for (payload in samples) {
             val raw = InternetSyncJson.encodeToString(WbOpPayload.serializer(), payload)
@@ -152,7 +165,7 @@ class InternetSyncAndAuthStoreTest {
     }
 }
 
-private class InMemorySharedPreferences : SharedPreferences {
+internal class InMemorySharedPreferences : SharedPreferences {
     private val map = LinkedHashMap<String, Any?>()
 
     override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)

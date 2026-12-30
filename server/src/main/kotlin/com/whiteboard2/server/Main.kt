@@ -1,6 +1,5 @@
 package com.whiteboard2.server
 
-import com.whiteboard2.server.course.CourseStore
 import com.whiteboard2.server.mcp.Wb2McpServer
 import com.whiteboard2.server.oauth.OAuth2Server
 import com.whiteboard2.server.render.Wb2Renderer
@@ -10,6 +9,7 @@ import com.whiteboard2.server.sync.SyncCliBootstrap
 import com.whiteboard2.server.sync.SyncRouteOptions
 import com.whiteboard2.server.sync.SyncService
 import com.whiteboard2.server.sync.installSyncRoutes
+import com.whiteboard2.server.typst.TypstChecker
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.serialization.kotlinx.json.json
@@ -105,13 +105,8 @@ fun main(args: Array<String>) {
         defaultTenantId = config.defaultTenantId,
         defaultVaultId = config.defaultVaultId,
     )
-    val mcpServer = Wb2McpServer(
-        syncService.mirrorAccess,
-        renderer,
-        sourceInspector,
-        oauth,
-        courseStore = CourseStore(config.coursesDir),
-    )
+    val typst = TypstChecker(config.typstBinary).apply { logVersion() }
+    val mcpServer = Wb2McpServer(syncService.projector, renderer, sourceInspector, oauth, typst = typst)
 
     Runtime.getRuntime().addShutdownHook(Thread {
         mcpServer.close()

@@ -104,6 +104,7 @@ import androidx.pdf.content.ExternalLink
 import androidx.pdf.view.PdfView
 import com.whiteboard2.app.ink.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.app.ink.InkImage
+import com.whiteboard2.app.ui.PdfTarget
 import com.whiteboard2.app.ink.PORTRAIT_SHEET_WIDTH
 import com.whiteboard2.model.Source
 import com.whiteboard2.ui.common.MessageBar
@@ -243,6 +244,8 @@ fun PdfReaderOverlay(
     notebookName: String,
     pdfs: List<Source>,
     activePdf: Source?,
+    /** Where to open. Null opens [activePdf] where it was. */
+    target: PdfTarget?,
     onAddPdf: (pdfName: String, pdfSha256: String, pageCount: Int) -> Unit,
     onSelectPdf: (pdfSha256: String) -> Unit,
     onRemovePdf: (pdfSha256: String) -> Unit,
@@ -303,6 +306,7 @@ fun PdfReaderOverlay(
             fileReloadNonce = fileReloadNonce,
             pdfs = pdfs,
             activePdf = activePdf,
+            startPage = target?.takeIf { it.sha256 == activePdf.sha256 }?.page ?: activePdf.lastPage,
             notebookName = notebookName,
             colorMode = colorMode,
             isImporting = isImporting,
@@ -351,6 +355,7 @@ private fun PdfDocumentReader(
     fileReloadNonce: Int,
     pdfs: List<Source>,
     activePdf: Source,
+    startPage: Int,
     notebookName: String,
     colorMode: PdfColorMode,
     isImporting: Boolean,
@@ -391,7 +396,7 @@ private fun PdfDocumentReader(
     val pageCount = (current as? PdfLoad.Ready)?.document?.pageCount ?: 0
 
     var pdfView by remember { mutableStateOf<LockablePdfView?>(null) }
-    var page by remember { mutableIntStateOf(activePdf.lastPage) }
+    var page by remember { mutableIntStateOf(startPage) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var locked by remember { mutableStateOf(false) }
     var restored by remember { mutableStateOf(false) }
@@ -446,6 +451,7 @@ private fun PdfDocumentReader(
                             page = newPage
                             zoom = newZoom
                         },
+                        onSwipeDown = onClose,
                     ).apply {
                         setLinkClickListener(
                             object : PdfView.LinkClickListener {
@@ -461,7 +467,7 @@ private fun PdfDocumentReader(
                         )
                         addOnFirstContentLoadListener {
                             val saved = prefs.pdfPosition(activePdf.sha256)
-                            restore(activePdf.lastPage, saved)
+                            restore(startPage, saved)
                             locked = saved.locked
                             restored = true
                         }

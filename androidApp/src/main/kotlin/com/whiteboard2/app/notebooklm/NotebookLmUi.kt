@@ -151,8 +151,8 @@ fun NotebookLmSyncDialog(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             sortedNotebooks.forEach { nb ->
                 val linked = nb.externalNotebookId.isNotBlank()
-                val pendingSources = nb.pdfSources.count { it.externalSourceId.isBlank() }
-                val syncedSources = nb.pdfSources.size - pendingSources
+                val pendingSources = nb.sources.count { it.externalSourceId.isBlank() }
+                val syncedSources = nb.sources.size - pendingSources
                 val isThisSyncing = progress.isRunning && progress.notebookId == nb.id
 
                 Surface(
@@ -190,7 +190,7 @@ fun NotebookLmSyncDialog(
                             val detail = buildString {
                                 append(if (linked) "NotebookLM linked" else "Not yet in NotebookLM")
                                 append(" · ")
-                                append("$syncedSources/${nb.pdfSources.size} sources synced")
+                                append("$syncedSources/${nb.sources.size} sources synced")
                             }
                             Text(
                                 text = detail,

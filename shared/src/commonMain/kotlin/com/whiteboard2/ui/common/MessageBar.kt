@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -36,11 +38,20 @@ import androidx.compose.ui.unit.dp
 fun MessageBar(
     message: String?,
     modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
     onDismiss: (() -> Unit)? = null,
 ) {
     // Keeps the text in place while the bar fades out.
     var lastMessage by remember { mutableStateOf("") }
-    if (message != null) SideEffect { lastMessage = message }
+    var lastAction by remember { mutableStateOf<String?>(null) }
+    if (message != null) {
+        SideEffect {
+            lastMessage = message
+            lastAction = actionLabel
+        }
+    }
+    val action = if (message != null) actionLabel else lastAction
 
     AnimatedVisibility(
         visible = message != null,
@@ -64,9 +75,20 @@ fun MessageBar(
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier
                         .weight(1f, fill = false)
-                        .padding(start = 16.dp, end = if (onDismiss == null) 16.dp else 4.dp)
+                        .padding(start = 16.dp, end = if (onDismiss == null && action == null) 16.dp else 4.dp)
                         .padding(vertical = 14.dp),
                 )
+                if (action != null) {
+                    // Without a message the bar is fading out, and the action would be a surprise.
+                    TextButton(
+                        onClick = { onAction?.invoke() },
+                        enabled = message != null,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.inversePrimary,
+                            disabledContentColor = MaterialTheme.colorScheme.inversePrimary,
+                        ),
+                    ) { Text(action) }
+                }
                 if (onDismiss != null) {
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = "Dismiss")

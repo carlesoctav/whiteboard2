@@ -1,7 +1,6 @@
 package com.whiteboard2.desktop.sync
 
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
-import com.whiteboard2.server.sync.isCourseKind
 import com.whiteboard2.sync.wire.BlobCompleteRequest
 import com.whiteboard2.sync.wire.BlobDeclareRequest
 import com.whiteboard2.sync.wire.BlobDeclareResponse
@@ -26,13 +25,13 @@ import com.whiteboard2.sync.wire.SetupClaimResponse
 import com.whiteboard2.sync.wire.SourceAttachRequest
 import com.whiteboard2.sync.wire.SourceCreateNotebookRequest
 import com.whiteboard2.sync.wire.SourceOpEnvelope
-import com.whiteboard2.sync.wire.SourceOpType
 import com.whiteboard2.sync.wire.SourcePullResponse
 import com.whiteboard2.sync.wire.SyncErrorBody
 import com.whiteboard2.sync.wire.SyncPaths
 import com.whiteboard2.sync.wire.SyncSseEvent
 import com.whiteboard2.sync.wire.TailPullResponse
 import com.whiteboard2.sync.wire.WbOpPayload
+import com.whiteboard2.sync.wire.decodeWbOp
 import kotlinx.serialization.Serializable
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -531,7 +530,6 @@ class InternetSyncClient(
         externalSourceId: String = "",
         externalUrl: String = "",
     ): Pair<SourceOpEnvelope, Path> {
-        require(!isCourseKind(kind)) { "Course content is attached by the server, not by the desktop" }
         val cfg = requireConfig()
         val localFile = uploadBlob(sha256, "application/pdf", bytes)
         val body = InternetSyncJson.encodeToString(
@@ -579,16 +577,34 @@ class InternetSyncClient(
             s.ensureMirrorDatabase(cfg.vaultId, writerLabel(cfg))
         }
 
-        // 1. Pull incremental writer tail ops
+        // 1. What the hub added. It goes before the writer's ops, which repeat it and may then change it.
+        val hubOps = ArrayList<SourceOpEnvelope>()
+        var sourceSeq = cfg.lastSourceSeq
+        while (true) {
+            val url = "${cfg.serverOrigin}${SyncPaths.SOURCES_PULL}?after=$sourceSeq"
+            val raw = sendJson("GET", url, body = null, authToken = cfg.deviceToken, timeoutSeconds = timeoutSeconds)
+            val resp = InternetSyncJson.decodeFromString(SourcePullResponse.serializer(), raw)
+            hubOps += resp.ops
+            sourceSeq = resp.ops.lastOrNull()?.sourceSeq ?: maxOf(sourceSeq, resp.sourceSeq)
+            if (!resp.hasMore) break
+        }
+        var waiting = s.ensureMirrorDatabase(cfg.vaultId, writerLabel(cfg)).applySourceOps(hubOps)
+        // Saved before the writer's ops, so that an interrupted pull doesn't undo a later rename.
+        if (waiting.isEmpty() && sourceSeq != cfg.lastSourceSeq) {
+            cfg = cfg.copy(lastSourceSeq = sourceSeq)
+            saveConfig(cfg)
+        }
+
+        // 2. Pull incremental writer tail ops
         while (true) {
             val url = "${cfg.serverOrigin}${SyncPaths.TAIL}?after=${cfg.lastSeq}&limit=500"
             val raw = sendJson("GET", url, body = null, authToken = cfg.deviceToken, timeoutSeconds = timeoutSeconds)
             val resp = InternetSyncJson.decodeFromString(TailPullResponse.serializer(), raw)
 
             if (cfg.writerEpoch > 0L && resp.writerEpoch > cfg.writerEpoch) {
-                cfg = handleEpochChangeLocked(cfg, s, resp.writerEpoch, resp.activeWriterDeviceId, timeoutSeconds)
-                changed = true
-                continue
+                // The new writer starts from its own snapshot, so everything is pulled again on top of that.
+                handleEpochChangeLocked(cfg, s, resp.writerEpoch, resp.activeWriterDeviceId, timeoutSeconds)
+                return@synchronized pullOnce(downloadBaselineIfMissing, timeoutSeconds).also { onMirrorUpdated() }
             }
 
             if (resp.ops.isNotEmpty()) {
@@ -611,29 +627,14 @@ class InternetSyncClient(
             if (!resp.hasMore) break
         }
 
-        // 2. Pull hub-managed source ops (CREATE_NOTEBOOK / ATTACH_SOURCE)
-        while (true) {
-            val url = "${cfg.serverOrigin}${SyncPaths.SOURCES_PULL}?after=${cfg.lastSourceSeq}"
-            val raw = sendJson("GET", url, body = null, authToken = cfg.deviceToken, timeoutSeconds = timeoutSeconds)
-            val resp = InternetSyncJson.decodeFromString(SourcePullResponse.serializer(), raw)
-
-            if (resp.ops.isNotEmpty()) {
-                val mirror = s.ensureMirrorDatabase(cfg.vaultId, writerLabel(cfg))
-                mirror.applySourceOps(resp.ops)
-                for (op in resp.ops) {
-                    if (op.opType == SourceOpType.ATTACH_SOURCE && op.sha256.isNotBlank() && !isCourseKind(op.kind)) {
-                        ensureSourceBlob(cfg, op.sha256, timeoutSeconds)
-                    }
-                }
-                changed = true
-            }
-
-            val nextSourceSeq = resp.ops.lastOrNull()?.sourceSeq ?: maxOf(cfg.lastSourceSeq, resp.sourceSeq)
-            if (nextSourceSeq != cfg.lastSourceSeq) {
-                cfg = cfg.copy(lastSourceSeq = nextSourceSeq)
-                saveConfig(cfg)
-            }
-            if (!resp.hasMore) break
+        // Now the notes that the writer made are here too. What still has no place was deleted by the writer.
+        while (waiting.isNotEmpty()) {
+            waiting = s.ensureMirrorDatabase(cfg.vaultId, writerLabel(cfg)).applySourceOps(waiting).drop(1)
+        }
+        if (hubOps.isNotEmpty()) changed = true
+        if (sourceSeq != cfg.lastSourceSeq) {
+            cfg = cfg.copy(lastSourceSeq = sourceSeq)
+            saveConfig(cfg)
         }
 
         // 3. Ensure any referenced source blobs in the mirror manifest are downloaded locally
@@ -641,7 +642,7 @@ class InternetSyncClient(
         if (mirror != null) {
             val manifest = mirror.manifest()
             for (nb in manifest.notebooks) {
-                for (src in nb.pdfSources) {
+                for (src in nb.sources) {
                     if (src.sha256.isNotBlank()) {
                         ensureSourceBlob(cfg, src.sha256, timeoutSeconds)
                     }
@@ -705,7 +706,7 @@ class InternetSyncClient(
                 "Bootstrap snapshot SHA-256 mismatch: expected $headerSha256, got $actualSha256"
             }
         }
-        s.replaceDeviceDatabaseAtomically(cfg.vaultId, writerLabel(cfg), bytes)
+        s.replaceDeviceDatabase(cfg.vaultId, writerLabel(cfg), bytes)
         saveConfig(
             cfg.copy(
                 writerEpoch = headerEpoch ?: cfg.writerEpoch,
@@ -722,7 +723,7 @@ class InternetSyncClient(
         timeoutSeconds: Long = 60L,
     ) {
         for (raw in payloadJsons) {
-            val payload = InternetSyncJson.decodeFromString(WbOpPayload.serializer(), raw)
+            val payload = decodeWbOp(raw)
             if (payload is WbOpPayload.UpsertPageImage &&
                 payload.image.pngBase64.isBlank() &&
                 payload.image.imageSha256.isNotBlank()
@@ -1046,7 +1047,7 @@ class InternetSyncClient(
         fun defaultDeviceName(): String =
             runCatching { InetAddress.getLocalHost().hostName }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
-                ?: "Whiteboard Desktop"
+                ?: "2Sigma on a computer"
 
         private fun sha256Hex(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()

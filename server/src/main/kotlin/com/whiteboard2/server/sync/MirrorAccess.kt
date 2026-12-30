@@ -1,8 +1,12 @@
 package com.whiteboard2.server.sync
 
+import com.whiteboard2.db.RecentPage
+import com.whiteboard2.db.WbReader
+import com.whiteboard2.model.Item
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.WbDocument
 import com.whiteboard2.sync.wire.SourceOpEnvelope
+import com.whiteboard2.sync.wire.WbOpPayload
 import com.whiteboard2.synccore.VaultOpRecord
 import java.io.File
 import java.sql.Connection
@@ -17,19 +21,6 @@ data class MirrorMeta(
     val sourceSeq: Long,
     val lastSyncedAt: Long,
     val writerOnline: Boolean,
-)
-
-data class RecentPageSummary(
-    val notebookId: String,
-    val notebookName: String,
-    val sectionId: String,
-    val sectionName: String,
-    val pageId: String,
-    val pageNumber: Int,
-    val strokeCount: Int,
-    val imageCount: Int,
-    val isActive: Boolean,
-    val updatedAt: Long,
 )
 
 data class MirrorSnapshot(
@@ -61,8 +52,11 @@ data class MirrorSnapshot(
 
 interface WhiteboardReadStore {
     fun readManifest(vaultId: String): NotebookManifest
-    fun readRecentPages(vaultId: String, limit: Int): List<RecentPageSummary>
-    fun readDocument(vaultId: String, sectionId: String): WbDocument
+    fun readRecentPages(vaultId: String, limit: Int): List<RecentPage>
+
+    /** The pages of a note or a problem. */
+    fun readDocument(vaultId: String, docId: String): WbDocument
+    fun readItems(vaultId: String, noteId: String): List<Item>
 }
 
 interface MirrorAccess {
@@ -95,8 +89,14 @@ interface MirrorAccess {
 }
 
 interface VaultMirrorProjector : MirrorAccess, WhiteboardReadStore {
-    fun publishBaseline(vaultId: String, writerEpoch: Long, sourceFile: File)
+    fun publishBaseline(vaultId: String, writerEpoch: Long, sourceFile: File, baseSeq: Long)
     fun createConsistentSnapshot(vaultId: String): MirrorSnapshot
     fun applyVaultOps(vaultId: String, writerEpoch: Long, ops: List<VaultOpRecord>)
     fun carryForwardMirrorOnEpochBump(vaultId: String, newEpoch: Long)
+
+    /**
+     * Changes notes and items for the AI, see [com.whiteboard2.sync.wire.mayHubSend]. [make] gets the notes
+     * as they are now, and nobody else changes them until its ops are applied. It throws to change nothing.
+     */
+    fun change(vaultId: String, notebookId: String, make: (WbReader) -> List<WbOpPayload>): List<SourceOpEnvelope>
 }

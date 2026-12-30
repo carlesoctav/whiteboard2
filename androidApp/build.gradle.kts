@@ -37,6 +37,9 @@ android {
     buildConfig = true
   }
 
+  // The tests use the names of Android's SQLite errors.
+  testOptions { unitTests.isReturnDefaultValues = true }
+
   packaging {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -80,4 +83,5 @@ dependencies {
   debugImplementation("androidx.compose.ui:ui-tooling-preview:1.11.2")
 
   testImplementation(libs.junit)
+  testImplementation(libs.sqlite.jdbc)
 }
