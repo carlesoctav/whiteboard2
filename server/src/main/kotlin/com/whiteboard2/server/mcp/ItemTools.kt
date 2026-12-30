@@ -34,13 +34,29 @@ internal const val EXAMPLE_BODY =
     "Let \$f: [a, b] -> RR\$ be continuous. Show that for every \$epsilon > 0\$ there is a \$delta > 0\$ with\n" +
         "\$ |f(x) - f(y)| < epsilon quad \"whenever\" quad |x - y| < delta. \$"
 
-private const val TYPST_RULE = "Typst, not LaTeX or Markdown: \$x^2\$ in a line, \$ integral_0^1 f(x) dif x \$ on its own line, " +
-    "RR, epsilon, (a)/(b), *bold*, _italic_. No packages, no #set page"
+private const val PROBLEM_TYPST_RULE = "Typst compiled to HTML (--features html), not LaTeX or Markdown: \$x^2\$ inline, " +
+    "\$ integral_0^1 f(x) dif x \$ display (native MathML), RR, epsilon, (a)/(b), *bold*, _italic_, #html.frame(...) for vector diagrams. " +
+    "Static only (scripts are stripped on problems so tapping opens scratch pages). Strictly offline: no @preview packages or external URLs."
+
+private const val EXPLANATION_TYPST_RULE = "Typst compiled to HTML (--features html), not LaTeX or Markdown: full freedom for static math " +
+    "(\$x^2\$ -> MathML, #html.frame(...) -> inline SVG) OR interactive HTML/CSS/JS widgets, games, calculators, graphs and simulations via " +
+    "#html.elem(\"button\", attrs: (id: \"b\"))[Click], #html.elem(\"canvas\", attrs: (id: \"c\", width: \"400\", height: \"240\"))[], " +
+    "#html.elem(\"style\", \"...\") and #html.elem(\"script\", ```js ... ```.text) (pass CSS/JS as a string or raw .text, never [...] blocks). " +
+    "Pre-injected CSS vars: var(--bg), var(--fg), var(--surface), var(--muted), var(--accent), var(--border) (Typst vars: dark, fg, bg, surface, muted, accent, border). " +
+    "Runs offline in an allow-scripts iframe: no external URLs, CDNs, or @preview packages."
 
 private fun Params.itemTexts(isProblem: Boolean, isNew: Boolean) {
     text("title", "Short plain text for lists, no math", required = isNew)
-    text("body", (if (isProblem) "The statement, complete, without hints or the answer. " else "The explanation, short. ") + TYPST_RULE, required = isNew)
-    if (isProblem) text("solution", "The full solution in Typst. The student can't see it until you call wb_problem_unlock", required = isNew)
+    text(
+        "body",
+        if (isProblem) {
+            "The statement, complete, without hints or the answer. " + PROBLEM_TYPST_RULE
+        } else {
+            "Static Typst explanation or interactive HTML/CSS/JS widget. " + EXPLANATION_TYPST_RULE
+        },
+        required = isNew,
+    )
+    if (isProblem) text("solution", "The full solution in Typst (HTML/MathML, static). The student can't see it until you call wb_problem_unlock", required = isNew)
     text("reference", "Where it comes from, such as 'Abbott, Exercise 1.3.4'" + if (isNew) "" else ". Empty text removes it")
     text("source", "The PDF it comes from: file name or SHA-256 " + if (isNew) "(default: the open PDF of the notebook)" else "(default: as it was)")
     int("source_page", "Page of that PDF, from 1. The student swipes from here to that page")
@@ -94,11 +110,7 @@ private fun JsonObjectBuilder.putCheck(checks: Map<String, CheckedTypst>) {
     if (!checked) put("typst_note", "This server has no Typst, so the text was not checked. Read it again yourself.")
     val warnings = checks.flatMap { (name, check) -> check.warnings.map { "$name: $it" } }
     if (warnings.isNotEmpty()) putJsonArray("typst_warnings") { warnings.forEach { add(JsonPrimitive(it)) } }
-    val pictures = checks.filterValues { it.preview != null }.keys
-    if (pictures.isNotEmpty()) putJsonArray("previews") { pictures.forEach { add(JsonPrimitive(it)) } }
 }
-
-private fun previews(checks: Map<String, CheckedTypst>) = checks.values.map { it.preview }.toTypedArray()
 
 internal fun Server.registerItemTools(context: ToolContext) = with(context) {
     addTool(
@@ -211,10 +223,10 @@ private fun Server.registerGet(context: ToolContext, type: ItemType) = with(cont
     addTool(
         name = "wb_${kind}_get",
         description = if (isProblem) {
-            "One problem in full: statement, solution, status, earlier marks, and pictures of the texts as the student sees them. " +
+            "One problem in full: statement, solution, status, earlier marks, and Typst HTML check status. " +
                 "The solution is for you. While solution_unlocked is false, don't show it or quote it to the student."
         } else {
-            "One explanation in full, with a picture of it as the student sees it."
+            "One explanation in full (Typst HTML source and check status)."
         },
         inputSchema = params { text(kind, "Id or title", required = true) },
         toolAnnotations = READ_ONLY,
@@ -235,7 +247,7 @@ private fun Server.registerGet(context: ToolContext, type: ItemType) = with(cont
                     }
                 }
             }
-            result(*previews(checks)) {
+            result {
                 with(view) { putMirror() }
                 putItem(found)
                 putTexts(item)
@@ -276,12 +288,16 @@ private fun Server.registerAdd(context: ToolContext, send: SendChange, type: Ite
         name = "wb_${kind}_add",
         description = if (isProblem) {
             "Add one problem to a note, usually a quiz or review. Take it from the textbook when you can: read the page with " +
-                "wb_read_source_pages, keep the book's wording, and set reference and source_page. The texts are Typst and are compiled first: " +
-                "on an error nothing is saved and you get the line. Look at the returned pictures (statement, then solution). Example body:\n" + EXAMPLE_BODY
+                "wb_read_source_pages, keep the book's wording, and set reference and source_page. Texts are Typst compiled to HTML " +
+                "(--features html) locally on the tablet and validated first: on an error nothing is saved and you get the line. " +
+                "Use clean Typst math (MathML) and #html.frame(...) for vector diagrams; scripts are stripped on problems so tapping opens scratch pages. Example body:\n" + EXAMPLE_BODY
         } else {
-            "Attach a short explanation to a note, such as something the student forgot. The text is Typst and is compiled first: " +
-                "on an error nothing is saved and you get the line. Look at the returned picture. Point to the book with reference and source_page " +
-                "instead of repeating it."
+            "Attach an explanation to a note — full freedom: static Typst math/diagrams OR rich interactive HTML/CSS/JS widgets, games, " +
+                "calculators, graphs and simulations rendered locally via Typst HTML (--features html) in an offline allow-scripts iframe. " +
+                "Use #html.elem(\"style\", \"...\"), #html.elem(\"script\", ```js ... ```.text) (string or raw .text, never [...] blocks), " +
+                "#html.elem(\"button\"/\"canvas\", ...), #html.frame(...) for SVG, and \$...\$ for MathML, with pre-injected theme vars " +
+                "(--bg, --fg, --surface, --muted, --accent, --border). Validated first: on error nothing is saved and you get the line. " +
+                "Point to the book with reference and source_page when helpful."
         },
         inputSchema = params {
             text("note", "Id or name of the note", required = true)
@@ -309,7 +325,7 @@ private fun Server.registerAdd(context: ToolContext, send: SendChange, type: Ite
             )
             send(found.notebook.id) { place(it, item, args.optInt("position")) }
             val saved = view().lookup.item(type, item.id)
-            result(*previews(checks)) {
+            result {
                 putItem(saved)
                 putCheck(checks)
             }
@@ -322,9 +338,14 @@ private fun Server.registerEdit(context: ToolContext, send: SendChange, type: It
     val isProblem = type == ItemType.PROBLEM
     addTool(
         name = "wb_${kind}_edit",
-        description = "Change ${if (isProblem) "a problem" else "an explanation"}. Give only what changes, each text in full. " +
-            (if (isProblem) "Once the student has written on it, only fix mistakes, and add a new problem for anything else. " else "") +
-            "Texts are compiled first, as in wb_${kind}_add.",
+        description = if (isProblem) {
+            "Change a problem. Give only what changes, each text in full. " +
+                "Once the student has written on it, only fix mistakes, and add a new problem for anything else. " +
+                "Texts are validated by Typst HTML compilation (--features html) first, as in wb_problem_add (static math + #html.frame(...); scripts are stripped)."
+        } else {
+            "Change an explanation (static Typst or interactive HTML/CSS/JS widget). Give only what changes, each text in full. " +
+                "Text is validated by Typst HTML compilation (--features html) first, as in wb_explanation_add."
+        },
         inputSchema = params {
             text(kind, "Id or title", required = true)
             itemTexts(isProblem, isNew = false)
@@ -357,7 +378,7 @@ private fun Server.registerEdit(context: ToolContext, send: SendChange, type: It
                 place(read, new, args.optInt("position"))
             }
             val saved = view().lookup.item(type, found.item.id)
-            result(*previews(checks)) {
+            result {
                 putItem(saved)
                 if (checks.isNotEmpty()) putCheck(checks)
             }
@@ -409,13 +430,13 @@ private fun Server.registerMark(context: ToolContext, send: SendChange) = with(c
     addTool(
         name = "wb_problem_mark",
         description = "Save your judgement of the student's handwriting on a problem. Look at it with wb_problem_render first. " +
-            "Refused when nothing is written. Feedback is one to three short sentences in Typst that point at the student's own line, such as " +
-            "\"Line 3: this needs \$epsilon > 0\$.\" Say where it goes wrong, not how to finish. A mark must never reveal a locked solution. " +
-            "A correct method that differs from the solution is correct. Marks are kept; a new one doesn't replace the old.",
+            "Refused when nothing is written. Feedback is one to three short sentences in Typst (compiled to HTML/MathML, validated first) " +
+            "that point at the student's own line, such as \"Line 3: this needs \$epsilon > 0\$.\" Say where it goes wrong, not how to finish. " +
+            "A mark must never reveal a locked solution. A correct method that differs from the solution is correct. Marks are kept; a new one doesn't replace the old.",
         inputSchema = params {
             text("problem", "Id or title", required = true)
             text("verdict", "correct, partial (right idea, but a gap or mistake) or wrong", required = true, values = Verdict.entries.map { it.dbValue })
-            text("feedback", "Typst, one to three short sentences", required = true)
+            text("feedback", "Typst (HTML/MathML), one to three short sentences", required = true)
         },
         toolAnnotations = ADDS,
     ) { req ->

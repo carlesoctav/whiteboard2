@@ -26,8 +26,9 @@ private const val HOST = "2sigma-items.invalid"
 private const val OPEN_PATH = "/open/"
 
 /** The page has the same policy in its head. The worker only has this one. */
-internal const val CONTENT_POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; " +
-    "connect-src 'self'; style-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'"
+internal const val CONTENT_POLICY = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; " +
+    "worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob: data:; " +
+    "font-src 'self'; child-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'"
 
 /** How long a turned page may take to be drawn before it slides in anyway. */
 private const val LONGEST_WAIT_MS = 400L
@@ -133,7 +134,6 @@ internal class ItemsWebView(
         setRendererPriorityPolicy(RENDERER_PRIORITY_IMPORTANT, true)
         isHorizontalScrollBarEnabled = false
         overScrollMode = OVER_SCROLL_NEVER // Pulling past the end moves the whole page instead.
-        setOnLongClickListener { true } // No menu for the pictures.
         isHapticFeedbackEnabled = false
         webViewClient = Client()
         loadUrl("https://$HOST/page.html?session=$session")
@@ -213,6 +213,14 @@ internal class ItemsWebView(
 
     @SuppressLint("ClickableViewAccessibility") // Taps are handled by the web page.
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (shown?.items?.firstOrNull()?.interactive == true) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                finishSlide()
+                endTouch()
+            }
+            return super.onTouchEvent(event)
+        }
         val before = drag.kind
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {

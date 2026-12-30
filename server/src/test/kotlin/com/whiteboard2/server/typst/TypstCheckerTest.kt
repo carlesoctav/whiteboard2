@@ -5,15 +5,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
-import java.awt.Color
-import java.io.ByteArrayInputStream
 import java.io.File
-import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -29,22 +25,45 @@ class TypstCheckerTest {
         parts.forEach { assertTrue(it in message, "'$it' is missing in: $message") }
 
     @Test
-    fun `the example compiles and its picture is dark on white`() = runBlocking {
+    fun `the example compiles to HTML with no preview and filters experimental warning`() = runBlocking {
         val result = checker.check("body", EXAMPLE_BODY)
         assertTrue(result.checked)
+        assertNull(result.preview)
         assertEquals(emptyList(), result.warnings)
-        val picture = ImageIO.read(ByteArrayInputStream(assertNotNull(result.preview)))
-        assertEquals(920, picture.width)
-        assertEquals(Color.WHITE.rgb, picture.getRGB(0, 0))
-        val darkest = (0 until picture.width).minOf { x -> (0 until picture.height).minOf { y -> Color(picture.getRGB(x, y)).green } }
-        assertTrue(darkest < 80, "there is text on it")
     }
 
     @Test
-    fun `errors name the line of the text itself`() {
+    fun `interactive HTML explanation with button, script, style, frame and MathML compiles`() = runBlocking {
+        val interactive = """
+            #html.elem("style", ".btn{background:var(--accent);color:var(--bg);border:0;padding:6px 12px;border-radius:6px}")
+            Let ${'$'}f(x) = integral_0^x t^2 dif t${'$'}.
+            #html.elem("button", attrs: (id: "b", class: "btn"))[Step]
+            #html.elem("canvas", attrs: (id: "c", width: "400", height: "240"))[]
+            #html.frame(circle(radius: 15pt, stroke: rgb(accent)))
+            #html.elem("script", ```js
+            let n = 0;
+            document.getElementById("b").addEventListener("click", () => {
+              const ctx = document.getElementById("c").getContext("2d");
+              ctx.fillText(String(++n), 10, 20);
+            });
+            ```.text)
+        """.trimIndent()
+        val result = checker.check("body", interactive)
+        assertTrue(result.checked)
+        assertNull(result.preview)
+        assertEquals(emptyList(), result.warnings)
+    }
+
+    @Test
+    fun `errors name the line of the text itself using htmlLinesBefore`() {
         assertHas(error("First line.\n\nLet \$nope + x\$ be."), "nothing was saved", "Line 3", "unknown variable: nope", "Let \$nope + x\$ be.")
         assertHas(error("\$x"), "Line 1", "unclosed")
         assertHas(error("fine\n\$ \\frac{1}{2} + \\alpha \$"), "Line 2", "isn't LaTeX")
+        assertHas(
+            error("Line 1\nLine 2\nLine 3\n#html.elem(\"div\", attrs: (id: bad))[hi]"),
+            "Line 4",
+            "unknown variable: bad",
+        )
     }
 
     @Test
@@ -77,25 +96,45 @@ class TypstCheckerTest {
     }
 
     @Test
-    fun `a text stays on its own page`() {
-        assertHas(error("a\n#pagebreak()\nb"), "one page")
-        assertHas(error("#set page(width: 100pt)\nb"), "one page")
+    fun `input size, emptiness, and compiled HTML size limits are enforced`() = runBlocking {
         assertHas(error("   "), "empty")
-        assertHas(error("a".repeat(30_001)), "Split it")
+        assertHas(error("a".repeat(TypstChecker.MAX_LENGTH + 1)), "Split it")
+
+        // A large interactive explanation (~50 KB, well inside MAX_LENGTH) compiles cleanly.
+        val jsBody = (1..900).joinToString("\n") { "  state.push($it * 2); // combinatorial game step $it" }
+        val largeInteractive = """
+            #html.elem("style", ".arena{background:var(--surface);border:1px solid var(--border);padding:8px}")
+            #html.elem("div", attrs: (class: "arena"))[Game state: ${'$'}G = \{G^L | G^R\}${'$'}]
+            #html.elem("script", ```js
+            const state = [];
+            $jsBody
+            ```.text)
+        """.trimIndent()
+        assertTrue(largeInteractive.length in 40_000..TypstChecker.MAX_LENGTH, "size was ${largeInteractive.length}")
+        val ok = checker.check("body", largeInteractive)
+        assertTrue(ok.checked)
+        assertNull(ok.preview)
+        assertEquals(emptyList(), ok.warnings)
+
+        // Compiled HTML larger than maxHtmlBytes is rejected cleanly.
+        val tinyLimit = TypstChecker(maxHtmlBytes = 2_048)
+        assertHas(error("hello ".repeat(600), tinyLimit), "larger than")
     }
 
     @Test
-    fun `warnings are passed on and very long texts have no picture`() = runBlocking {
+    fun `real warnings are passed on while experimental html warning is filtered`() = runBlocking {
         val warned = checker.check("body", "One\n\n#text(font: \"No Such Font\")[x]")
+        assertNull(warned.preview)
+        assertEquals(1, warned.warnings.size, "warnings were: ${warned.warnings}")
         assertHas(warned.warnings.single(), "Line 3", "no such font")
-        assertNull(checker.check("body", "line\n\n".repeat(400)).preview)
+        assertFalse("under active development" in warned.warnings.single())
     }
 
     @Test
     fun `many at once all get an answer, and nothing stays behind`() = runBlocking {
         val before = leftovers()
         val results = (1..8).map { n -> async(Dispatchers.Default) { checker.check("body", "Text \$x_$n\$") } }.awaitAll()
-        assertTrue(results.all { it.preview != null })
+        assertTrue(results.all { it.checked && it.preview == null && it.warnings.isEmpty() })
         assertEquals(before, leftovers())
     }
 

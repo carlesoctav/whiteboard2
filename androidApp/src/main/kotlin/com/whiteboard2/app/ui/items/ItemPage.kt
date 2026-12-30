@@ -15,8 +15,8 @@ import java.time.format.FormatStyle
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** What assets/typst holds, see its README. Pictures from another version aren't used again. */
-internal const val COMPILER_VERSION = "typst 0.15.1, typst.ts 0.8.0-rc4"
+/** What assets/typst holds, see its README. Compiled HTML from another version isn't reused. */
+internal const val COMPILER_VERSION = "typst-wasm 1.0.0 (typst 0.15.0), html"
 
 /** Typst's 12pt then look like 18sp. */
 private const val DP_PER_PT = 1.5f
@@ -61,6 +61,7 @@ internal data class WebItem(
     val title: String,
     val status: WebStatus?,
     val opensPages: Boolean,
+    val interactive: Boolean = false,
     val statement: WebText,
     val marks: List<WebMark>,
     val solution: WebText?,
@@ -83,13 +84,14 @@ internal fun itemsToDraw(items: List<Item>, index: Int): List<Item> =
 
 internal fun webItem(item: Item, column: Column, dark: Boolean, zone: ZoneId = ZoneId.systemDefault()): WebItem {
     val isProblem = item.type == ItemType.PROBLEM
-    fun text(body: String) = webText(TypstPage.document(body, column.widthPt, dark))
+    fun text(body: String) = webText(TypstPage.htmlDocument(body, dark))
     return WebItem(
         id = item.id,
         source = listOf(item.type.label, item.reference).filter { it.isNotBlank() }.joinToString(" · "),
         title = item.title,
         status = if (isProblem) statusOf(item.marks.firstOrNull()) else null,
         opensPages = isProblem,
+        interactive = !isProblem,
         statement = text(item.body),
         marks = if (!isProblem) emptyList() else item.marks.map { mark ->
             WebMark(
@@ -124,7 +126,7 @@ internal fun webPage(render: Int, items: List<WebItem>, column: Column, dark: Bo
     scale = column.scale,
     column = column.widthDp,
     margin = PAGE_MARGIN_PT * column.scale,
-    linesBefore = TypstPage.linesBefore,
+    linesBefore = TypstPage.htmlLinesBefore,
     colors = colors,
     items = items,
 )

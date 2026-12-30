@@ -63,7 +63,9 @@ internal class FakeHub : AutoCloseable {
           {"name":"wb_problem_unlock","description":"Unlock a solution.","inputSchema":{"type":"object","properties":{"problem":{"type":"string"},"force":{"type":"boolean"}},"required":["problem"]}},
           {"name":"wb_problem_add","description":"Add one problem to a note.","inputSchema":{"type":"object","properties":{
             "note":{"type":"string","description":"Id or name of the note"},"title":{"type":"string"},"body":{"type":"string"},"solution":{"type":"string"},
-            "source_page":{"type":"integer"},"scale":{"type":"number"}},"required":["note","title","body","solution"]}}
+            "source_page":{"type":"integer"},"scale":{"type":"number"}},"required":["note","title","body","solution"]}},
+          {"name":"wb_explanation_add","description":"Add an explanation to a note.","inputSchema":{"type":"object","properties":{
+            "note":{"type":"string","description":"Id or name of the note"},"title":{"type":"string"},"body":{"type":"string"}},"required":["note","title","body"]}}
         ]}"""
     }
 }
@@ -154,10 +156,40 @@ class HubCommandsTest {
     @Test
     fun `help lists the tools of the server, without those that are local here`() {
         val all = wb("help").out
-        assertTrue("wb problem add" in all && "wb quiz context    Read this before a quiz\n" in all, all)
+        assertTrue("wb problem add" in all && "wb explanation add" in all && "wb quiz context     Read this before a quiz\n" in all, all)
         assertFalse(all.lines().any { it.trim().startsWith("wb context") }, all)
         val one = wb("help", "problem", "add").out
         assertTrue("wb problem add [note]" in one && "--source_page (integer, optional)" in one, one)
         assertEquals(one, wb("problem", "add", "--help").out)
+    }
+
+    @Test
+    fun `explanation add without PNG previews prints text cleanly and does not create output dir`() {
+        val body = dir.resolve("widget.typ").also {
+            Files.writeString(
+                it,
+                """#html.elem("button", attrs: (id: "b"))[Go]""" + "\n" +
+                    """#html.elem("script", "console.log(1)")""",
+            )
+        }
+        hub.answer = """{"content":[{"type":"text","text":"{\"id\":\"exp-1\",\"status\":\"added\"}"}]}"""
+        val unusedOut = dir.resolve("should-not-exist").toFile()
+        val result = wb("explanation", "add", "Quiz 1", "--title", "Widget", "--body", "@$body", "--out", unusedOut.path)
+        assertEquals(0, result.code, result.err)
+        assertEquals("{\"id\":\"exp-1\",\"status\":\"added\"}\n", result.out)
+        assertEquals("wb_explanation_add", hub.lastTool)
+        assertFalse(unusedOut.exists(), "No image output dir should be created when no PNG previews are returned")
+    }
+
+    @Test
+    fun `bundled skill documents Typst HTML rendering and interactive explanations`() {
+        val installed = installSkill(dir.toFile())
+        val text = installed.readText()
+        assertTrue("--features html" in text, "SKILL.md should document Typst --features html")
+        assertTrue("#html.elem(\"script\"" in text, "SKILL.md should document #html.elem(\"script\", ...)")
+        assertTrue("#html.frame" in text, "SKILL.md should document #html.frame(...)")
+        for (cssVar in listOf("--bg", "--fg", "--surface", "--muted", "--accent", "--border")) {
+            assertTrue(cssVar in text, "SKILL.md should document CSS variable $cssVar")
+        }
     }
 }

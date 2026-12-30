@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,10 +16,12 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -92,6 +95,17 @@ fun ItemsLayer(
                 onOpenSource = onOpenSource,
                 onClose = onClose,
             )
+            if (item.type == ItemType.EXPLANATION) {
+                InteractiveTopBar(
+                    item = item,
+                    hasPrev = index > 0,
+                    hasNext = index < items.lastIndex,
+                    onPrev = { items.getOrNull(index - 1)?.let { onShowItem(it.id) } },
+                    onNext = { items.getOrNull(index + 1)?.let { onShowItem(it.id) } },
+                    onOpenSource = { onOpenSource(item) },
+                    onClose = onClose,
+                )
+            }
             ItemsPage(items, index, isDark, onShowItem, { if (item.type == ItemType.PROBLEM) onOpenProblem(item) }) { target ->
                 when (target) {
                     PullTarget.SOURCE -> onOpenSource(item)
@@ -122,7 +136,7 @@ private fun ItemsPage(
 
     val pullDistance = with(LocalDensity.current) { PULL_DISTANCE.toPx() }
     var pull by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(webView) { pull = 0f }
+    LaunchedEffect(webView, items[index].id) { pull = 0f }
     val listener = object : ItemsWebView.Listener {
         override fun canTurn(direction: Int) = index + direction in items.indices
         override fun onTurn(direction: Int) {
@@ -187,6 +201,52 @@ private fun ItemsPage(
                 .padding(16.dp),
         )
     }
+}
+
+/** Navigation chrome for interactive explanations so all touches inside the iframe belong to the widget. */
+@Composable
+private fun InteractiveTopBar(
+    item: Item,
+    hasPrev: Boolean,
+    hasNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onOpenSource: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val subtitle = listOf(item.type.label, item.reference).filter { it.isNotBlank() }.joinToString(" · ")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        TextButton(onClick = onClose) { Text("Back") }
+        Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+            if (item.title.isNotBlank()) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (hasPrev) TextButton(onClick = onPrev) { Text("Prev") }
+        if (hasNext) TextButton(onClick = onNext) { Text("Next") }
+        TextButton(onClick = onOpenSource) { Text("PDF") }
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 /** A thin line that shows which of the items this is. For TalkBack it also has every move that a swipe makes. */

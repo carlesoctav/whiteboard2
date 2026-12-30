@@ -1,25 +1,31 @@
 # Typst on the tablet
 
-`page.html` shows the items of a note. Their Typst is compiled in `worker.js`, inside the app's web view and without a network. `ItemsWebView.kt` serves these files and nothing else.
+`page.html` shows the items of a note. Their Typst is compiled to HTML in `worker.js`, inside the app's WebView and without a network. `ItemsWebView.kt` serves these files and nothing else.
+
+- **Problems** (`ItemType.PROBLEM`) compile via `typst-wasm` (`format: "html"`), pass through the DOM allowlist sanitizer in `page.js` (stripping scripts/iframes/forms/event handlers while keeping native MathML and `#html.frame` SVG), and stay tappable to open scratch pages.
+- **Explanations** (`ItemType.EXPLANATION`) compile via `typst-wasm` (`format: "html"`) and run inside `<iframe sandbox="allow-scripts" srcdoc="...">` so interactive widgets, games, canvases, and simulations work offline.
 
 | Folder | From | License |
 |---|---|---|
-| `compiler/` | npm `@myriaddreamin/typst-ts-web-compiler` 0.8.0-rc4, which contains **Typst 0.15.1** | Apache-2.0, `compiler/LICENSE` |
-| `renderer/` | npm `@myriaddreamin/typst-ts-renderer` 0.8.0-rc4, makes the SVG | Apache-2.0, the same text |
+| `typst-wasm/` | npm `typst-wasm` 1.0.0 (JSPI backend, contains **Typst 0.15.0**) | MIT, `typst-wasm/LICENSE` |
 | `fonts/` | the fonts built into Typst, from github.com/typst/typst-assets v0.15.1, `files/fonts` | OFL, GUST and Bitstream Vera, `fonts/NOTICE` |
 
-All files are as published, nothing is changed. sha256 of the packages:
+One intentional 1-line edit in `typst-wasm/index.js`: line 1 changes `import { parseTarGzip } from "nanotar";` to `import { parseTarGzip } from "./nanotar.js";` (a 4-line offline stub that rejects `@preview` packages without needing an import map inside a module Web Worker). All WASM binaries and fonts are unchanged.
+
+sha256 of the upstream tarball:
 
 ```
-e726bf44140be3acab4f1be91eff53d027c47ad5884b03d0b7e98968977bc5c6  myriaddreamin-typst-ts-web-compiler-0.8.0-rc4.tgz
-f35a585fa18e72e03165ca509392c52d695d878102ac0673ec38aaab11d8d0d5  myriaddreamin-typst-ts-renderer-0.8.0-rc4.tgz
+e56879d24b8f897900276bdaec797411f0798490ae9c26524d2442832d901ef0  typst-wasm-1.0.0.tgz
 ```
 
-and of the large files:
+and of the packaged files:
 
 ```
-4a502451683cfde21bd002c925cde0eeafc4d110ede25cd2189ad4b2368c0330  compiler/typst_ts_web_compiler_bg.wasm
-5adc3495447c54614235ee074570fb2da04429949b9e32a149d4d346292ea9d0  renderer/typst_ts_renderer_bg.wasm
+7ba5446213016d153dc1c96ef348ba6a012214a0af5007342bf1c5de336ae40f  typst-wasm/index.js
+4e660f1b8afcedbe8171e303f9f1d8dbd74ae372d08b63854d1e6a2b0e93df8c  typst-wasm/nanotar.js
+d88e986c1772b86b5efd947050fdc77c295f239991c2911dec649ea83f15ddeb  typst-wasm/engine/engine.core.wasm
+3d10dc591b72766b312aaaed1bd92beb51c5158213e868855ea048a918fe2528  typst-wasm/engine/engine.core2.wasm
+bc8dc07aa6fe0b0ee564cff611529a7bac78102672a6fc22b70d360a8768fa9b  typst-wasm/engine/engine.core3.wasm
 91713a71d550bba22c2a6b2bb2a9ad8f9a159e12e4e9f0a5b2677998ba21213e  fonts/DejaVuSansMono-BoldOblique.ttf
 bce60f1b4421acd9ea51ba6623d7024ecbe6817a953e3654df62a5e6bdf8f769  fonts/DejaVuSansMono-Bold.ttf
 742097840c541870e8d6dc5c9b37bb1ceeea6c0dedd1d475faf903ef9df734b0  fonts/DejaVuSansMono-Oblique.ttf
@@ -41,4 +47,4 @@ d66ac1cc91c55c24d3636ae2df1238076debdff51841f9893fc5419cc2df3df7  fonts/NewCMMat
 
 ## Updating
 
-The Typst version must be the one of the server, `TypstPage.TYPST_VERSION`, or the AI checks another picture than the reader sees. Get the packages with `npm pack`, copy `pkg/*.mjs` and `pkg/*_bg.wasm`, take the fonts from the matching tag of typst-assets, keep `FONTS` in `page.js` in the order of `typst_assets::fonts()`, and change `COMPILER_VERSION` in `ItemPage.kt`, which also makes old pictures in the cache unused.
+Keep the Typst minor version matched with `TypstPage.TYPST_VERSION` on the server (`0.15.x`). Get `typst-wasm` with `npm pack`, copy `LICENSE`, `dist/index.js`, and `dist/engine/engine.core*.wasm`, patch the `nanotar` import to `./nanotar.js`, keep `FONTS` in `page.js` in the order of `typst_assets::fonts()`, and bump `COMPILER_VERSION` in `ItemPage.kt` so old cached HTML is ignored.

@@ -30,7 +30,7 @@ wb render [--source android|local] [--notebook <name|id>] [--note <name|id>] [--
 - `wb ls` shows all notebooks, notes and problems with their ids. `*` marks what is open.
 - `wb render` without options draws the open page of the open note. Pages count from 1. It prints the path of each PNG, by default `/tmp/wb2-page.png`, or `/tmp/wb2-page-p10.png` and so on for several pages. Open the PNG to see the page. Try `--theme light` when it is hard to read.
 
-## Quizzes, problems and reviews
+## Quizzes, problems, reviews and explanations
 
 These need `WB2_MCP_TOKEN`, and `WB2_SERVER_URL` unless this computer is paired. Before you make or mark anything, run the command that explains how:
 
@@ -38,13 +38,60 @@ These need `WB2_MCP_TOKEN`, and `WB2_SERVER_URL` unless this computer is paired.
 wb quiz context        # or: wb review context
 ```
 
-`wb help problem add` shows the arguments of one command. Give long texts from a file, or from stdin with `-`. Math stays intact that way:
+`wb help problem add` or `wb help explanation add` shows the arguments of one command. Give long texts from a file (`@file.typ`), or from stdin with `-`. Math and scripts stay intact that way:
 
 ```bash
 wb problem add "Quiz 1" --title "Limits" --body @body.typ --solution @solution.typ
+wb explanation add "Quiz 1" --title "Epsilon-Delta Explorer" --body @explorer.typ
 wb problem render "Limits"
 ```
 
-Pictures in an answer are saved, and their paths are printed. Open them. `--out <folder>` chooses the folder. An error goes to stderr with exit code 1.
+Handwriting render commands (`wb problem render`, `wb quiz render`, `wb review render`, etc.) save returned pictures and print their paths; open them. `--out <folder>` chooses the folder. `wb problem add/edit` and `wb explanation add/edit` validate Typst → HTML and return text only (no PNG previews). An error goes to stderr with exit code 1.
+
+## Typst → HTML rendering
+
+2Sigma compiles Typst directly to **HTML** (`--features html`) locally on the tablet (and validates with the same HTML compiler on the server). Everything runs **strictly offline** — no `@preview` packages, external URLs, or CDNs.
+
+Theme CSS custom properties are pre-injected for both dark and light mode: `var(--bg)`, `var(--fg)`, `var(--surface)`, `var(--muted)`, `var(--accent)`, `var(--border)` (along with matching Typst variables `dark`, `fg`, `bg`, `surface`, `muted`, `accent`, `border`).
+
+### Problems (`wb problem add` / `wb problem edit`)
+
+Structured Typst problems (`--title`, `--body`, `--solution`, optional `--reference`, `--source-page`, and marks):
+
+- Write math in Typst (`$x^2$` inline, `$ integral_0^1 f(x) dif x $` display → native MathML) and use `#html.frame(...)` for Typst vector diagrams/drawings (rendered as inline SVG).
+- Keep problems **static and script-free** — scripts are stripped on problems so tapping opens the problem's scratch pages.
+
+### Explanations (`wb explanation add` / `wb explanation edit`)
+
+Explanations give you **full freedom** for both static Typst explanations and **interactive HTML/CSS/JS widgets, games, calculators, graphs, and simulations** right inside the tablet note (sandboxed offline iframe with `allow-scripts`):
+
+- `#html.elem("style", ...)` and ````#html.elem("script", ```js ... ```.text)```` — pass CSS/JS as a Typst string (`"..."`) or raw `.text`, **not** `[...]` content blocks (content blocks turn quotes into smart quotes and parse `#`/`$`).
+- Use `#html.elem("button", attrs: (...))[...]`, `#html.elem("canvas", attrs: (...))[]`, inputs, and other HTML elements freely.
+- Combine `$...$` MathML and `#html.frame(...)` vector graphics with interactive DOM/canvas controls, styled with the pre-injected `--bg`, `--fg`, `--surface`, `--muted`, `--accent`, `--border` CSS variables.
+
+````typst
+Explore $f(x) = sin(k x)$ interactively:
+
+#html.frame(circle(radius: 10pt, stroke: rgb(accent)))
+#html.elem("style", "button{background:var(--surface);border:1px solid var(--border);padding:6px 12px;border-radius:6px}")
+#html.elem("button", attrs: (id: "step"))[Increase k]
+#html.elem("canvas", attrs: (id: "plot", width: "360", height: "160"))[]
+#html.elem("script", ```js
+let k = 1;
+const c = document.getElementById("plot"), ctx = c.getContext("2d");
+function draw() {
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent");
+  ctx.beginPath();
+  for (let x = 0; x < c.width; x++) {
+    const y = c.height / 2 - Math.sin((x / 30) * k) * 60;
+    x ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  }
+  ctx.stroke();
+}
+document.getElementById("step").onclick = () => { k = (k % 5) + 1; draw(); };
+draw();
+```.text)
+````
 
 `wb skill --install` writes this text to `~/.agents/skills/whiteboard2/SKILL.md`.

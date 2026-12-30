@@ -135,11 +135,14 @@ class ItemToolsTest {
         val quiz = ok("wb_create_note", "notebook" to "analysis", "name" to "Quiz 1", "type" to "quiz").json.text("note_id")
         assertContains(fails("wb_create_note", "notebook" to "nb", "name" to "quiz 1"), quiz)
         val added = addProblem(quiz, "Exercise 1.2.3", "reference" to "Abbott, Exercise 1.2.3", "source_page" to 12)
-        assertEquals(2, added.images)
+        assertEquals(0, added.images)
         assertEquals("true", added.json.text("typst_checked"))
+        assertNull(added.json["typst_warnings"])
+        assertNull(added.json["previews"])
         assertEquals("abbott.pdf", added.json.text("source"), "the open PDF is the default")
         assertEquals("12", added.json.text("source_page"))
         assertEquals("new", added.json.text("status"))
+        assertFalse(SECRET in ok("wb_problem_list", "note" to quiz).all, "problem list never leaks locked solution")
         val problem = added.id
         addProblem(quiz, "Second")
         assertEquals(listOf(NoteType.QUIZ), sent().mapNotNull { (it.change as? WbOpPayload.UpsertNote)?.type })
@@ -183,7 +186,8 @@ class ItemToolsTest {
         val full = ok("wb_problem_get", "problem" to problem)
         assertContains(full.all, SECRET)
         assertEquals("partial", full.json["marks"]!!.jsonArray.single().jsonObject.text("verdict"))
-        assertEquals(2, full.images)
+        assertEquals(0, full.images)
+        assertEquals("true", full.json.text("typst_checked"))
     }
 
     @Test
@@ -235,10 +239,51 @@ class ItemToolsTest {
         ok("wb_explanation_edit", "explanation" to id, "body" to "Recall *it*.")
         val got = ok("wb_explanation_get", "explanation" to "eigenvalues")
         assertEquals("Recall *it*.", got.json.text("body"))
-        assertEquals(1, got.images)
+        assertEquals(0, got.images)
+        assertEquals("true", got.json.text("typst_checked"))
+        assertNull(got.json["typst_warnings"])
         assertContains(ok("wb_get_notebook", "notebook" to "nb").all, id)
         ok("wb_explanation_delete", "explanation" to id)
         assertContains(fails("wb_explanation_get", "explanation" to id), "There are no explanations")
+    }
+
+    @Test
+    fun `interactive HTML explanations compile cleanly without previews or boilerplate warnings`() = tools {
+        val widget = """
+            #html.elem("style", ".btn{background:var(--accent);color:var(--bg);border:0;padding:6px 12px}")
+            Explore ${'$'}f(x) = x^2${'$'}:
+            #html.elem("button", attrs: (id: "step", class: "btn"))[Step]
+            #html.elem("canvas", attrs: (id: "plot", width: "320", height: "180"))[]
+            #html.frame(circle(radius: 12pt, stroke: rgb(accent)))
+            #html.elem("script", ```js
+            let n = 0;
+            document.getElementById("step").onclick = () => { n += 1; };
+            ```.text)
+        """.trimIndent()
+        val added = ok("wb_explanation_add", "note" to "n1", "title" to "Parabola Explorer", "body" to widget)
+        assertEquals("true", added.json.text("typst_checked"))
+        assertEquals(0, added.images)
+        assertNull(added.json["typst_warnings"])
+        assertNull(added.json["previews"])
+
+        val fetched = ok("wb_explanation_get", "explanation" to added.id)
+        assertEquals(widget, fetched.json.text("body"))
+        assertEquals("true", fetched.json.text("typst_checked"))
+        assertEquals(0, fetched.images)
+        assertNull(fetched.json["typst_warnings"])
+
+        // Invalid edit is rejected with line number and leaves the saved widget intact.
+        val err = fails("wb_explanation_edit", "explanation" to added.id, "body" to "ok\n#html.elem(\"div\", attrs: (id: oops))[]")
+        assertContains(err, "Line 2")
+        assertEquals(widget, ok("wb_explanation_get", "explanation" to added.id).json.text("body"))
+
+        // Large (~45 KB) interactive explanation is accepted within MAX_LENGTH.
+        val largeScript = (1..800).joinToString("\n") { "  moves.push($it); // nim heap transition $it" }
+        val largeWidget = "#html.elem(\"div\")[Arena \$G\$]\n#html.elem(\"script\", ```js\nconst moves = [];\n$largeScript\n```.text)"
+        assertTrue(largeWidget.length > 35_000)
+        val big = ok("wb_explanation_add", "note" to "n1", "title" to "Game Arena", "body" to largeWidget)
+        assertEquals("true", big.json.text("typst_checked"))
+        assertNull(big.json["typst_warnings"])
     }
 
     @Test
@@ -324,6 +369,10 @@ class ItemToolsTest {
     fun `every tool and parameter has a description`() = tools {
         val list = rpc("tools/list", JsonObject(emptyMap()))["result"]!!.jsonObject["tools"]!!.jsonArray.map { it.jsonObject }
         assertEquals(ALL_TOOLS, list.map { it.text("name") }.toSet())
+        val instructions = mcpInstructions(canWrite = true)
+        for (part in listOf("--features html", "#html.elem", "#html.frame", "var(--bg)", "allow-scripts")) {
+            assertContains(instructions, part)
+        }
         val table = StringBuilder("| Tool | Scope | Parameters (`*` = required) | What it does |\n|---|---|---|---|\n")
         for (tool in list) {
             val schema = tool["inputSchema"]!!.jsonObject

@@ -6,19 +6,15 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
-import java.awt.Color
-import java.awt.image.BufferedImage
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
-import javax.imageio.ImageIO
 
 class CheckedTypst(
     /** False when this server has no Typst program. */
     val checked: Boolean,
-    /** A PNG of the text on white. Null when it wasn't checked, or is too long for a picture. */
+    /** Always null for HTML compilation (no PNG preview is produced). */
     val preview: ByteArray? = null,
     val warnings: List<String> = emptyList(),
 )
@@ -27,12 +23,14 @@ class CheckedTypst(
 class TypstException(message: String) : IllegalArgumentException(message)
 
 /**
- * Compiles the texts of the AI the way the tablet does. A text is a program that anybody may have
- * written: it gets an empty folder, no network, and little time and memory.
+ * Compiles the texts of the AI to HTML (`--format html --features html`) the way the tablet does.
+ * A text is a program that anybody may have written: it gets an empty folder, no network, and
+ * little time and memory.
  */
 class TypstChecker(
     private val binary: String = "typst",
     private val timeLimitMs: Long = 10_000,
+    private val maxHtmlBytes: Long = MAX_HTML_BYTES,
 ) {
     private val log = LoggerFactory.getLogger(TypstChecker::class.java)
     private val running = Semaphore(MAX_RUNNING)
@@ -76,12 +74,14 @@ class TypstChecker(
         val dir = Files.createTempDirectory("wb2-typst-").toFile()
         try {
             val root = File(dir, "root").apply { mkdir() }
-            val input = File(dir, "in.typ").apply { writeText(TypstPage.document(text)) }
+            val input = File(dir, "in.typ").apply { writeText(TypstPage.htmlDocument(text)) }
+            val output = File(dir, "out.html")
             val errors = File(dir, "errors.txt")
             val command = listOf(
-                "sh", "-c", LIMITS + "exec \"$0\" \"$@\"", binary, "compile", "-", "page-{p}.png", "--format", "png",
+                "sh", "-c", LIMITS + "exec \"$0\" \"$@\"", binary, "compile", "-", output.name,
+                "--format", "html", "--features", "html",
                 "--root", root.path, "--package-path", root.path, "--package-cache-path", root.path,
-                "--ignore-system-fonts", "--jobs", "1", "--ppi", PPI.toString(),
+                "--ignore-system-fonts", "--jobs", "1",
             )
             val process = ProcessBuilder(command).directory(dir)
                 .redirectInput(input).redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(errors)
@@ -104,33 +104,19 @@ class TypstChecker(
             }
             val messages = readMessages(errors.inputStream().use { it.readNBytes(MAX_MESSAGE_BYTES) }.decodeToString())
             if (process.exitValue() != 0) throw TypstException(explain(name, text, messages.filter { it.isError }))
-            return CheckedTypst(true, preview(name, dir), messages.filter { !it.isError }.map { it.describe(text) })
+            if (!output.isFile || output.length() == 0L) {
+                throw TypstException("The $name produced no HTML output.")
+            }
+            if (output.length() > maxHtmlBytes) {
+                throw TypstException("The compiled $name is larger than $maxHtmlBytes bytes. Make it simpler or smaller.")
+            }
+            val warnings = messages
+                .filter { !it.isError && !it.text.startsWith(HTML_EXPERIMENTAL_WARNING, ignoreCase = true) }
+                .map { it.describe(text) }
+            return CheckedTypst(checked = true, preview = null, warnings = warnings)
         } finally {
             dir.deleteRecursively()
         }
-    }
-
-    private fun preview(name: String, dir: File): ByteArray? {
-        val pages = dir.listFiles { file -> file.name.startsWith("page-") }.orEmpty()
-        val page = pages.singleOrNull()
-        val (width, height) = page?.let(::pngSize) ?: (0 to 0)
-        if (page == null || width != TypstPage.DEFAULT_WIDTH_PT * PPI / 72) {
-            throw TypstException("The $name must stay on the one page it gets. Remove #set page, #page and #pagebreak.")
-        }
-        if (height > MAX_PREVIEW_HEIGHT) return null
-        val drawn = ImageIO.read(page)
-        val flat = BufferedImage(drawn.width, drawn.height, BufferedImage.TYPE_INT_RGB)
-        val graphics = flat.createGraphics()
-        graphics.drawImage(drawn, 0, 0, Color.WHITE, null)
-        graphics.dispose()
-        return ByteArrayOutputStream().also { ImageIO.write(flat, "png", it) }.toByteArray()
-    }
-
-    /** Reads only the header, because a picture can be too big to load. */
-    private fun pngSize(file: File): Pair<Int, Int> = file.inputStream().buffered().use { stream ->
-        val header = java.io.DataInputStream(stream)
-        header.skipNBytes(16)
-        header.readInt() to header.readInt()
     }
 
     private class Message(val isError: Boolean, val text: String, val line: Int?, val column: Int, val hints: List<String>) {
@@ -138,7 +124,7 @@ class TypstChecker(
         fun describe(source: String): String = buildString {
             val lines = source.trimEnd().lines()
             if (line != null) {
-                val own = (line - TypstPage.linesBefore).coerceIn(1, lines.size)
+                val own = (line - TypstPage.htmlLinesBefore).coerceIn(1, lines.size)
                 append("Line ").append(own).append(", column ").append(column).append(": ").append(text)
                 append("\n    ").append(lines[own - 1].trim().take(200))
             } else {
@@ -180,13 +166,13 @@ class TypstChecker(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val MAX_RUNNING = 2
         const val WAIT_LIMIT_MS = 30_000L
-        const val MAX_LENGTH = 30_000
+        const val MAX_LENGTH = 100_000
+        const val MAX_HTML_BYTES = 2L * 1024 * 1024
         const val MAX_MESSAGE_BYTES = 64 * 1024
-        const val PPI = 144
-        const val MAX_PREVIEW_HEIGHT = 5_000
+        const val HTML_EXPERIMENTAL_WARNING = "html export is under active development"
 
         /** Nothing listens there, so a download fails at once. */
         const val NOWHERE = "http://127.0.0.1:9"

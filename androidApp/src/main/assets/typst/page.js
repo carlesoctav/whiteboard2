@@ -1,12 +1,15 @@
 "use strict";
 /*
  * Shows the items of a note. The app calls showItems(page), see ItemPage.kt, and learns about a tap on
- * a statement only through navigation to open/<render>, which it stops and handles itself. There is no
- * bridge object.
+ * a problem statement only through navigation to open/<render>, which it stops and handles itself. There
+ * is no bridge object.
  *
- * All texts are untrusted. Plain ones get into the page as text nodes. Typst ones are compiled in a
- * worker, and the SVG is only ever shown as an image, where no script runs, no link works and nothing
- * can be loaded.
+ * All texts are untrusted. Plain ones get into the page as text nodes. Typst ones are compiled to HTML
+ * in a worker (typst-wasm JSPI):
+ *   - Problems (statement, marks, unlocked solution) are parsed with DOMParser and reconstructed
+ *     through an allowlist sanitizer (scripts, iframes, forms, event handlers, and unsafe URLs stripped).
+ *   - Explanations (interactive = true) are rendered inside <iframe sandbox="allow-scripts" srcdoc="...">
+ *     with no allow-same-origin, so interactive JS/Canvas/games run cleanly and cannot reach this page.
  */
 (() => {
   // The order of typst_assets::fonts(), since Typst picks the first of two fonts that fit equally well.
@@ -17,13 +20,30 @@
     "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono.ttf"];
   const LONGEST_COMPILE_S = 10;
   const LONGEST_IN_THE_WAY_S = 2;
-  const LARGEST_SVG = 8_000_000;
+  const LARGEST_HTML = 4_000_000;
   const CACHE_BYTES = 60_000_000;
+
+  const HTML_NS = "http://www.w3.org/1999/xhtml";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const MATH_NS = "http://www.w3.org/1998/Math/MathML";
+  const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+  const FORBIDDEN_TAGS = new Set([
+    "script", "style", "iframe", "frame", "frameset", "object", "embed", "applet",
+    "meta", "link", "base", "form", "input", "button", "textarea", "select", "option",
+    "noscript", "template", "title", "head", "audio", "video", "source", "track",
+    "portal", "foreignobject",
+  ]);
+  const FORBIDDEN_ATTRS = new Set([
+    "srcdoc", "formaction", "action", "autofocus", "ping", "srcset", "dynsrc", "lowsrc",
+  ]);
+  const URL_ID_ATTRS = new Set(["clip-path", "mask", "fill", "stroke", "filter", "marker-start", "marker-mid", "marker-end"]);
+  const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml)(?:;charset=[^;,]+)?;base64,[a-z0-9+/=\s]+$/i;
 
   const root = document.getElementById("page");
   const session = new URLSearchParams(location.search).get("session");
 
-  // ---- Cache of finished pictures ----
+  // ---- Cache of compiled HTML ----
 
   const request = (r) => new Promise((resolve, reject) => {
     r.onsuccess = () => resolve(r.result);
@@ -31,12 +51,15 @@
   });
 
   const opened = new Promise((resolve, reject) => {
-    const r = indexedDB.open("typst", 1);
-    r.onupgradeneeded = () => {
-      r.result.createObjectStore("svg"); // key -> { svg, width, height }
-      r.result.createObjectStore("use"); // key -> { at, size }
-      r.result.createObjectStore("compiling"); // "now" -> { key, session }
-      r.result.createObjectStore("crashed"); // key -> session
+    const r = indexedDB.open("typst", 2);
+    r.onupgradeneeded = (e) => {
+      const db = r.result;
+      if (db.objectStoreNames.contains("svg")) db.deleteObjectStore("svg");
+      if (!db.objectStoreNames.contains("html")) db.createObjectStore("html"); // key -> { html }
+      if (!db.objectStoreNames.contains("use")) db.createObjectStore("use"); // key -> { at, size }
+      else e.target.transaction.objectStore("use").clear();
+      if (!db.objectStoreNames.contains("compiling")) db.createObjectStore("compiling"); // "now" -> { key, session }
+      if (!db.objectStoreNames.contains("crashed")) db.createObjectStore("crashed"); // key -> session
     };
     request(r).then(resolve, reject);
   });
@@ -52,32 +75,32 @@
     }
   }
 
-  const readCache = (key) => stores(["svg", "use"], "readwrite", async (svg, use) => {
-    const [picture, used] = await Promise.all([request(svg.get(key)), request(use.get(key))]);
-    if (picture && used) use.put({ ...used, at: Date.now() }, key);
-    return picture;
+  const readCache = (key) => stores(["html", "use"], "readwrite", async (html, use) => {
+    const [doc, used] = await Promise.all([request(html.get(key)), request(use.get(key))]);
+    if (doc && used) use.put({ ...used, at: Date.now() }, key);
+    return doc;
   });
 
-  const writeCache = (key, picture) => stores(["svg", "use"], "readwrite", (svg, use) => {
-    svg.put(picture, key);
-    use.put({ at: Date.now(), size: picture.svg.length }, key);
+  const writeCache = (key, doc) => stores(["html", "use"], "readwrite", (html, use) => {
+    html.put(doc, key);
+    use.put({ at: Date.now(), size: doc.html.length }, key);
   });
 
-  const pruneCache = () => stores(["svg", "use"], "readwrite", async (svg, use) => {
+  const pruneCache = () => stores(["html", "use"], "readwrite", async (html, use) => {
     const [keys, uses] = await Promise.all([request(use.getAllKeys()), request(use.getAll())]);
     const newestFirst = keys.map((key, i) => ({ key, ...uses[i] })).sort((a, b) => b.at - a.at);
     let room = CACHE_BYTES;
     for (const { key, size } of newestFirst) {
       room -= size;
       if (room >= 0) continue;
-      svg.delete(key);
+      html.delete(key);
       use.delete(key);
     }
   });
 
   // ---- Compiling ----
 
-  /** What a text became: { url, width, height } or { message, details }. Lives while its item is near. */
+  /** What a text became: { html } or { message, details }. Lives while its item is near. */
   const results = new Map();
   const failures = new Map(); // key -> { message, details }, so a bad text isn't tried again and again
   let wanted = []; // { key, typst }, most urgent first
@@ -94,8 +117,11 @@
     compiling.clear();
     const [keys, sessions] = await Promise.all([request(crashed.getAllKeys()), request(crashed.getAll())]);
     keys.forEach((key, i) => {
-      if (last?.session === session && last.key === key || sessions[i] === session) failures.set(key, { message: "This text is too much for the tablet." });
-      else crashed.delete(key);
+      if (last?.session === session && last.key === key || sessions[i] === session) {
+        failures.set(key, { message: "This text is too much for the tablet." });
+      } else {
+        crashed.delete(key);
+      }
     });
   });
 
@@ -106,12 +132,20 @@
       const bytes = async (path) => (await fetch(path)).arrayBuffer();
       // Compiling while loading is faster, but not every WebView accepts it for a packaged file.
       const wasm = (path) => WebAssembly.compileStreaming(fetch(path)).catch(async () => WebAssembly.compile(await bytes(path)));
-      const [compilerModule, rendererModule, ...fonts] = await Promise.all([
-        wasm("compiler/typst_ts_web_compiler_bg.wasm"),
-        wasm("renderer/typst_ts_renderer_bg.wasm"),
+      const [core1, core2, core3, ...fonts] = await Promise.all([
+        wasm("typst-wasm/engine/engine.core.wasm"),
+        wasm("typst-wasm/engine/engine.core2.wasm"),
+        wasm("typst-wasm/engine/engine.core3.wasm"),
         ...FONTS.map((name) => bytes("fonts/" + name)),
       ]);
-      return { compilerModule, rendererModule, fonts };
+      return {
+        coreModules: {
+          "engine.core.wasm": core1,
+          "engine.core2.wasm": core2,
+          "engine.core3.wasm": core3,
+        },
+        fonts,
+      };
     })();
     return loading;
   }
@@ -152,7 +186,7 @@
     return !shown.has(key) && wanted.some((text) => shown.has(text.key));
   }
 
-  /** The picture of [text], or why there is none. Null when a more urgent text needs the compiler first. */
+  /** The compiled HTML of [text], or why there is none. Null when a more urgent text needs the compiler first. */
   async function compile(text) {
     const cached = await readCache(text.key);
     if (cached) return cached;
@@ -167,7 +201,7 @@
     await stores(["compiling"], "readwrite", (compiling) => request(compiling.put({ key: text.key, session }, "now")));
     const answer = await askWorker(ready, text);
     stores(["compiling"], "readwrite", (compiling) => compiling.clear());
-    stats.push({ key: text.key, ms: performance.now() - began, size: answer.svg?.length });
+    stats.push({ key: text.key, ms: performance.now() - began, size: answer.html?.length });
     if (answer.endless || answer.broken || answer.later) {
       ready.terminate();
       worker = null;
@@ -176,10 +210,10 @@
       return fail(text, answer.endless ? "This text takes too long to draw." : "This text can't be drawn.", answer.broken);
     }
     if (answer.errors) return fail(text, "This text has a mistake in it, so it can't be shown.", describe(answer.errors));
-    const picture = { svg: answer.svg, ...sizeOf(answer.svg) };
-    if (picture.svg.length > LARGEST_SVG) return fail(text, "This text is too long to draw.");
-    writeCache(text.key, picture);
-    return picture;
+    const doc = { html: answer.html };
+    if (doc.html.length > LARGEST_HTML) return fail(text, "This text is too long to draw.");
+    writeCache(text.key, doc);
+    return doc;
   }
 
   function fail(text, message, details) {
@@ -189,21 +223,17 @@
 
   let linesBefore = 0;
   function describe(errors) {
-    return errors.slice(0, 3).map(({ message, range }) => {
-      const line = Number(range.split(":")[0]) + 1 - linesBefore;
-      const reason = message.startsWith("failed to load package") ? "packages can't be used here"
-        : message.startsWith("failed to load file") ? "other files can't be used here"
+    return errors.slice(0, 3).map(({ message, line, range }) => {
+      let mapped = null;
+      if (typeof line === "number" && line > 0) mapped = line - linesBefore;
+      else if (range) mapped = Number(range.split(":")[0]) + 1 - linesBefore;
+      const reason = message.startsWith("failed to load package") || message.includes("packages can't be used here")
+        ? "packages can't be used here"
+        : message.startsWith("failed to load file") || message.includes("other files can't be used here")
+        ? "other files can't be used here"
         : message.split(", hints: ")[0].slice(0, 300);
-      return (range && line > 0 ? "Line " + line + ": " : "") + reason;
+      return (mapped && mapped > 0 ? "Line " + mapped + ": " : "") + reason;
     }).join("\n");
-  }
-
-  function sizeOf(svg) {
-    const start = svg.indexOf("<svg");
-    const end = start >= 0 ? svg.indexOf(">", start) : -1;
-    const head = start >= 0 && end > start ? svg.slice(start, end) : "";
-    const number = (name) => Number(head.match(new RegExp(`\\s${name}="([\\d.]+)`))?.[1] ?? 0);
-    return { width: number("width"), height: number("height") };
   }
 
   function usedKeys() {
@@ -228,12 +258,7 @@
           continue;
         }
         if (!usedKeys().has(working.key)) continue;
-        if (result.svg) {
-          const url = URL.createObjectURL(new Blob([result.svg], { type: "image/svg+xml" }));
-          results.set(working.key, { url, width: result.width, height: result.height });
-        } else {
-          results.set(working.key, result);
-        }
+        results.set(working.key, result);
         for (const box of root.querySelectorAll(".typst")) if (box.wants?.key === working.key) fill(box);
       }
     } finally {
@@ -247,9 +272,112 @@
     work();
   }
 
+  // ---- Sanitizer for non-interactive Problem HTML ----
+
+  let svgScopeCounter = 0;
+
+  function sanitizeStyle(value) {
+    if (/url\s*\(|expression\s*\(|@import|behavior\s*:|position\s*:\s*fixed/i.test(value)) return null;
+    return value;
+  }
+
+  function sanitizeProblemHtml(html) {
+    const parsed = new DOMParser().parseFromString(html, "text/html");
+    const wrapper = el("div", "typst-html");
+    const idPrefix = "t" + (++svgScopeCounter) + "_";
+
+    function copyNode(node, inSvg) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        return document.createTextNode(node.nodeValue || "");
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return null;
+
+      const ns = node.namespaceURI || HTML_NS;
+      if (ns !== HTML_NS && ns !== SVG_NS && ns !== MATH_NS) return null;
+
+      const rawTag = node.localName;
+      const lowerTag = rawTag.toLowerCase();
+      if (FORBIDDEN_TAGS.has(lowerTag)) return null;
+
+      const nextInSvg = inSvg || ns === SVG_NS;
+      if (ns === HTML_NS && lowerTag === "img") {
+        const srcAttr = node.getAttribute("src");
+        if (!srcAttr || !SAFE_DATA_IMAGE.test(srcAttr.trim())) return null;
+      }
+      let target;
+      if (ns === HTML_NS && lowerTag === "a") {
+        // Problem statements tap to open scratch pages; neutralize nested links cleanly.
+        target = document.createElement("span");
+        target.className = "typst-link";
+      } else if (ns === HTML_NS) {
+        target = document.createElement(lowerTag);
+      } else {
+        target = document.createElementNS(ns, rawTag);
+      }
+
+      for (const attr of node.attributes) {
+        const name = attr.name;
+        const lower = name.toLowerCase();
+        const value = attr.value;
+        if (lower.startsWith("on") || FORBIDDEN_ATTRS.has(lower)) continue;
+        if (lower === "style") {
+          const safeStyle = sanitizeStyle(value);
+          if (safeStyle) target.setAttribute("style", safeStyle);
+          continue;
+        }
+        if (lower === "id") {
+          // Namespace all IDs so multiple #html.frame SVGs never collide with each other or host DOM.
+          if (nextInSvg && value) target.setAttribute("id", idPrefix + value);
+          continue;
+        }
+        if (lower === "href" || lower === "xlink:href") {
+          if (nextInSvg && value.startsWith("#") && value.length > 1) {
+            const scoped = "#" + idPrefix + value.slice(1);
+            if (attr.namespaceURI === XLINK_NS || lower === "xlink:href") {
+              target.setAttributeNS(XLINK_NS, "xlink:href", scoped);
+            } else {
+              target.setAttribute("href", scoped);
+            }
+          } else if (nextInSvg && lowerTag === "image" && SAFE_DATA_IMAGE.test(value.trim())) {
+            target.setAttribute("href", value.trim());
+          }
+          continue;
+        }
+        if (lower === "src") {
+          if (lowerTag === "img" && SAFE_DATA_IMAGE.test(value.trim())) {
+            target.setAttribute("src", value.trim());
+          }
+          continue;
+        }
+        if (nextInSvg && URL_ID_ATTRS.has(lower) && /^url\(\s*#[^)]+\s*\)$/i.test(value.trim())) {
+          const ref = value.trim().slice(value.indexOf("#") + 1, value.lastIndexOf(")")).trim();
+          target.setAttribute(name, "url(#" + idPrefix + ref + ")");
+          continue;
+        }
+        if (lower === "class" && ns === HTML_NS && lowerTag === "a") continue;
+        if (attr.namespaceURI) {
+          target.setAttributeNS(attr.namespaceURI, name, value);
+        } else {
+          target.setAttribute(name, value);
+        }
+      }
+
+      for (const child of node.childNodes) {
+        const clean = copyNode(child, nextInSvg);
+        if (clean) target.append(clean);
+      }
+      return target;
+    }
+
+    for (const child of parsed.body.childNodes) {
+      const clean = copyNode(child, false);
+      if (clean) wrapper.append(clean);
+    }
+    return wrapper;
+  }
+
   // ---- Drawing ----
 
-  let scale = 1;
   let render = 0;
 
   function el(tag, className, text) {
@@ -268,11 +396,10 @@
   };
 
   function icon(tone) {
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
+    const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
-    const path = document.createElementNS(ns, "path");
+    const path = document.createElementNS(SVG_NS, "path");
     for (const [name, value] of Object.entries({
       d: ICONS[tone] ?? "", fill: "none", stroke: "currentColor", "stroke-width": "2.4", "stroke-linecap": "round", "stroke-linejoin": "round",
     })) path.setAttribute(name, value);
@@ -287,9 +414,10 @@
     return node;
   }
 
-  /** The place of a Typst text. A new version of the text replaces the old picture once it is ready. */
-  function typst(text, old) {
+  /** The place of a Typst text. A new version of the text replaces the old rendering once ready. */
+  function typst(text, old, interactive = false) {
     const box = old ?? el("div", "typst");
+    box.interactive = interactive;
     if (box.wants?.key === text.key) return box;
     box.wants = text;
     if (results.has(text.key)) fill(box);
@@ -305,76 +433,111 @@
   }
 
   function fill(box) {
+    if (!box.wants) return;
     const entry = results.get(box.wants.key);
     if (!entry) return;
-    const { url, width, height, message: text, details } = entry;
-    if (!url) {
+    const key = box.wants.key;
+    const { html, message: text, details } = entry;
+    if (!html) {
       box.shownKey = null;
       box.replaceChildren(message(text, details));
       forgetUnused();
       return;
     }
-    const image = new Image();
-    image.alt = box.wants.typst.split("\n").slice(linesBefore).join("\n"); // Read aloud by TalkBack.
-    image.draggable = false;
-    image.width = Math.round(width * scale);
-    image.height = Math.round(height * scale);
-    image.src = url;
-    // Swapped when it can be painted, so nothing flashes.
-    const key = box.wants.key;
-    image.decode().catch(() => {}).then(() => {
-      if (box.wants.key === key) {
-        box.shownKey = key;
-        box.replaceChildren(image);
-        forgetUnused();
+    if (box.interactive) {
+      const sheetNode = box.closest(".sheet");
+      if (!sheetNode || !sheetNode.classList.contains("shown")) {
+        // Keep interactive iframe unmounted while hidden so scripts/canvases measure real viewport when shown.
+        if (box.shownKey !== null) {
+          box.shownKey = null;
+          box.replaceChildren();
+        }
+        return;
       }
-    });
+      if (box.shownKey === key && box.firstElementChild instanceof HTMLIFrameElement) return;
+      const frame = document.createElement("iframe");
+      frame.className = "interactive-frame";
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.title = "Interactive explanation";
+      frame.srcdoc = html;
+      box.shownKey = key;
+      box.replaceChildren(frame);
+      forgetUnused();
+      return;
+    }
+    if (box.shownKey === key) return;
+    const sanitized = sanitizeProblemHtml(html);
+    box.shownKey = key;
+    box.replaceChildren(sanitized);
+    forgetUnused();
   }
 
-  const sheets = new Map(); // id -> { node, json, boxes, open }
+  const sheets = new Map(); // id -> { node, json, boxes, open, interactive, link }
 
-  /** Draws [item], keeping the pictures from its last drawing until there are new ones. */
+  /** Draws [item], keeping previous DOM until updated texts are compiled. */
   function draw(item, initiallyOpen = false) {
     let sheet = sheets.get(item.id);
     const json = JSON.stringify(item);
     if (!sheet) {
-      sheet = { node: el("section", "sheet"), boxes: new Map(), open: initiallyOpen };
+      sheet = {
+        node: el("section", item.interactive ? "sheet interactive" : "sheet"),
+        boxes: new Map(),
+        open: initiallyOpen,
+        interactive: Boolean(item.interactive),
+      };
       sheets.set(item.id, sheet);
       root.append(sheet.node);
     }
     if (sheet.json === json) return sheet;
     sheet.json = json;
+    sheet.interactive = Boolean(item.interactive);
+    sheet.node.classList.toggle("interactive", sheet.interactive);
     const old = sheet.boxes;
     sheet.boxes = new Map();
-    const box = (name, text) => {
-      const node = typst(text, old.get(name));
+    const box = (name, text, interactive = false) => {
+      const node = typst(text, old.get(name), interactive);
       sheet.boxes.set(name, node);
       return node;
     };
+
+    if (sheet.interactive) {
+      sheet.link = null;
+      sheet.node.replaceChildren(box("statement", item.statement, true));
+      return sheet;
+    }
+
     const nodes = [];
     if (item.source) nodes.push(el("p", "source", item.source));
     if (item.title) nodes.push(el("h1", "", item.title));
     if (item.status) nodes.push(status(item.status));
     if (item.opensPages) {
-      const link = el("a", "statement");
-      link.draggable = false;
-      link.append(box("statement", item.statement), el("span", "hint", "Tap to open your pages"));
-      sheet.link = link;
-      nodes.push(link);
+      const container = el("div", "statement");
+      const openLink = el("a", "hint", "Tap to open your pages");
+      openLink.draggable = false;
+      container.addEventListener("click", (ev) => {
+        if (ev.target === openLink) return;
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return;
+        openLink.click();
+      });
+      container.append(box("statement", item.statement, false), openLink);
+      sheet.link = openLink;
+      nodes.push(container);
     } else {
-      nodes.push(box("statement", item.statement));
+      sheet.link = null;
+      nodes.push(box("statement", item.statement, false));
     }
     const [newest, ...earlier] = item.marks;
     if (newest) {
       nodes.push(el("h2", "", "Feedback"), status(newest));
-      if (newest.feedback) nodes.push(box("mark " + newest.id, newest.feedback));
+      if (newest.feedback) nodes.push(box("mark " + newest.id, newest.feedback, false));
     }
     if (earlier.length) {
       const details = el("details");
       details.append(el("summary", "", earlier.length === 1 ? "1 earlier mark" : earlier.length + " earlier marks"));
       for (const mark of earlier) {
         details.append(status(mark));
-        if (mark.feedback) details.append(box("mark " + mark.id, mark.feedback));
+        if (mark.feedback) details.append(box("mark " + mark.id, mark.feedback, false));
       }
       details.open = sheet.open;
       details.addEventListener("toggle", () => {
@@ -383,7 +546,7 @@
       });
       nodes.push(details);
     }
-    if (item.solution) nodes.push(el("h2", "", "Solution"), box("solution", item.solution));
+    if (item.solution) nodes.push(el("h2", "", "Solution"), box("solution", item.solution, false));
     sheet.node.replaceChildren(...nodes);
     return sheet;
   }
@@ -400,8 +563,6 @@
 
   window.showItems = (page) => {
     render = page.render;
-    const scaleChanged = scale !== page.scale;
-    scale = page.scale;
     linesBefore = page.linesBefore;
     const style = document.documentElement.style;
     for (const [name, value] of Object.entries(page.colors)) style.setProperty("--" + name, value);
@@ -410,7 +571,7 @@
 
     near = page.items;
     const ids = new Set(near.map((item) => item.id));
-    const themeChanged = dark !== page.dark; // An old picture would be dark on dark.
+    const themeChanged = dark !== page.dark;
     dark = page.dark;
     const wasOpen = new Set();
     for (const [id, sheet] of sheets) {
@@ -421,22 +582,30 @@
     }
     if (!near.length) {
       shownId = null;
+      document.body.classList.remove("interactive-mode");
+      root.classList.remove("interactive-mode");
       want([]);
       forgetUnused();
       return;
     }
+    const shownInteractive = Boolean(near[0].interactive);
+    document.body.classList.toggle("interactive-mode", shownInteractive);
+    root.classList.toggle("interactive-mode", shownInteractive);
+
     for (const item of near) {
-      const { node, link } = draw(item, wasOpen.has(item.id));
-      node.classList.toggle("shown", item === near[0]);
-      if (link) link.href = "open/" + render;
-    }
-    if (scaleChanged) {
-      for (const box of root.querySelectorAll(".typst")) {
-        const res = box.shownKey && results.get(box.shownKey);
-        const img = box.firstElementChild;
-        if (res?.url && img instanceof HTMLImageElement) {
-          img.width = Math.round(res.width * scale);
-          img.height = Math.round(res.height * scale);
+      const sheet = draw(item, wasOpen.has(item.id));
+      const isShown = item === near[0];
+      sheet.node.classList.toggle("shown", isShown);
+      if (sheet.link) sheet.link.href = "open/" + render;
+      if (sheet.interactive) {
+        const box = sheet.boxes.get("statement");
+        if (box) {
+          if (isShown && box.wants && results.has(box.wants.key)) {
+            fill(box);
+          } else if (!isShown && box.shownKey) {
+            box.shownKey = null;
+            box.replaceChildren();
+          }
         }
       }
     }
@@ -448,15 +617,13 @@
 
   function forgetUnused() {
     const used = usedKeys();
-    for (const [key, { url }] of results) {
-      if (used.has(key)) continue;
-      if (url) URL.revokeObjectURL(url);
-      results.delete(key);
+    for (const key of results.keys()) {
+      if (!used.has(key)) results.delete(key);
     }
   }
 
-  /** Whether the shown item has all its pictures, or a message in their place. */
-  window.isDrawn = () => !root.querySelector(".sheet.shown > .typst .waiting, .sheet.shown > .statement .waiting");
+  /** Whether the shown item has all its texts drawn, or a message in their place. */
+  window.isDrawn = () => !root.querySelector(".sheet.shown > .typst .waiting, .sheet.shown > .statement .typst .waiting");
 
   findCrash.then(() => startWorker()).catch(() => { worker = loading = null; });
   setTimeout(pruneCache, 20_000);

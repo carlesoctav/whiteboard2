@@ -96,22 +96,25 @@ class ItemPageTest {
     }
 
     @Test
-    fun anExplanationIsOnlyRead() {
+    fun anExplanationIsInteractiveHtml() {
         val shown = draw(problem.copy(type = ItemType.EXPLANATION, reference = ""))
         assertEquals("Explanation", shown.source)
         assertNull(shown.status)
         assertFalse(shown.opensPages)
+        assertTrue(shown.interactive)
         assertTrue(shown.marks.isEmpty())
+        assertFalse(draw(problem).interactive)
     }
 
     @Test
-    fun aPictureIsReusedOnlyForTheSameDocument() {
+    fun compiledHtmlIsReusedOnlyForTheSameDocument() {
         val key = draw(problem).statement.key
         assertEquals(key, draw(problem.copy(id = "p2", title = "Other")).statement.key)
         assertNotEquals(key, draw(problem.copy(body = "Other")).statement.key)
         assertNotEquals(key, draw(problem, dark = true).statement.key)
-        assertNotEquals(key, webItem(problem, columnFor(1280f, 1f), false).statement.key)
+        assertEquals("HTML reflows natively across widths", key, webItem(problem, columnFor(1280f, 1f), false).statement.key)
         assertEquals(64, key.length)
+        assertEquals(TypstPage.htmlLinesBefore, webPage(1, listOf(draw(problem)), column, dark = false, colors = emptyMap()).linesBefore)
     }
 
     @Test
@@ -133,8 +136,11 @@ class ItemPageTest {
     }
 
     @Test
-    fun theCompilerIsTheVersionOfTheServer() {
-        assertTrue(COMPILER_VERSION.startsWith("typst ${TypstPage.TYPST_VERSION},"))
+    fun theCompilerMatchesTheServerTypstMinorVersion() {
+        val minor = TypstPage.TYPST_VERSION.substringBeforeLast('.')
+        assertTrue(COMPILER_VERSION.contains("typst $minor."))
+        assertTrue(COMPILER_VERSION.contains("typst-wasm 1.0.0"))
+        assertTrue(COMPILER_VERSION.endsWith(", html"))
     }
 
     @Test
@@ -142,10 +148,11 @@ class ItemPageTest {
         val host = "2sigma-items.invalid"
         assertEquals("typst/page.html" to "text/html", assetFor("https", host, "/page.html"))
         assertEquals("typst/worker.js" to "text/javascript", assetFor("https", host, "/worker.js"))
-        assertEquals("typst/compiler/typst_ts_web_compiler.mjs" to "text/javascript", assetFor("https", host, "/compiler/typst_ts_web_compiler.mjs"))
-        assertEquals("application/wasm", assetFor("https", host, "/compiler/typst_ts_web_compiler_bg.wasm")?.second)
-        assertEquals("typst/renderer/typst_ts_renderer.mjs" to "text/javascript", assetFor("https", host, "/renderer/typst_ts_renderer.mjs"))
-        assertEquals("application/wasm", assetFor("https", host, "/renderer/typst_ts_renderer_bg.wasm")?.second)
+        assertEquals("typst/typst-wasm/index.js" to "text/javascript", assetFor("https", host, "/typst-wasm/index.js"))
+        assertEquals("typst/typst-wasm/nanotar.js" to "text/javascript", assetFor("https", host, "/typst-wasm/nanotar.js"))
+        assertEquals("application/wasm", assetFor("https", host, "/typst-wasm/engine/engine.core.wasm")?.second)
+        assertEquals("application/wasm", assetFor("https", host, "/typst-wasm/engine/engine.core2.wasm")?.second)
+        assertEquals("application/wasm", assetFor("https", host, "/typst-wasm/engine/engine.core3.wasm")?.second)
         assertNull(assetFor("https", "packages.typst.org", "/page.html"))
         assertNull(assetFor("https", "evil.example", "/worker.js"))
         assertNull(assetFor("http", host, "/page.html"))
@@ -153,7 +160,7 @@ class ItemPageTest {
         assertNull(assetFor("file", null, "/page.html"))
         assertNull(assetFor("https", host, "page.html"))
         assertNull(assetFor("https", host, "/../secret.js"))
-        assertNull(assetFor("https", host, "/compiler\\typst.js"))
+        assertNull(assetFor("https", host, "/typst-wasm\\index.js"))
         assertNull(assetFor("https", host, "//page.html"))
         assertNull(assetFor("https", host, "/open/3"))
         assertNull(assetFor("https", host, "/README.md"))
@@ -197,10 +204,11 @@ class ItemPageTest {
             "/page.css",
             "/page.js",
             "/worker.js",
-            "/compiler/typst_ts_web_compiler.mjs",
-            "/compiler/typst_ts_web_compiler_bg.wasm",
-            "/renderer/typst_ts_renderer.mjs",
-            "/renderer/typst_ts_renderer_bg.wasm",
+            "/typst-wasm/index.js",
+            "/typst-wasm/nanotar.js",
+            "/typst-wasm/engine/engine.core.wasm",
+            "/typst-wasm/engine/engine.core2.wasm",
+            "/typst-wasm/engine/engine.core3.wasm",
         )) {
             val mapped = assetFor("https", "2sigma-items.invalid", path)
             assertNotNull(path, mapped)
@@ -209,6 +217,10 @@ class ItemPageTest {
         for (forbidden in listOf("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")) {
             assertFalse("page.js must not use $forbidden", forbidden in page)
         }
-        assertTrue("worker excludes SVG JS flag", "BODY_DEFS_AND_CSS = 1 | 2 | 4;" in worker)
+        assertTrue("worker uses JSPI backend", "backend: \"jspi\"" in worker)
+        assertTrue("worker compiles to html", "format: \"html\"" in worker)
+        assertTrue("explanations sandbox iframe without allow-same-origin", "setAttribute(\"sandbox\", \"allow-scripts\")" in page)
+        val codeWithoutComments = page.replace(Regex("/\\*[\\s\\S]*?\\*/"), "").replace(Regex("//.*"), "")
+        assertFalse("sandbox must never combine allow-same-origin", "allow-same-origin" in codeWithoutComments)
     }
 }
