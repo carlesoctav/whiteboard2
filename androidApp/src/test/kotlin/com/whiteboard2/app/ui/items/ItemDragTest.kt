@@ -18,6 +18,32 @@ class ItemDragTest {
     }
 
     @Test
+    fun anExplanationDecidesOnlyWhenItsPageHasAnswered() {
+        drag.downSomewhere(500f, 500f)
+        drag.move(400f, 500f)
+        assertEquals(Kind.UNDECIDED, drag.kind)
+        drag.found(free = true, atTop = false, atEnd = false)
+        drag.move(390f, 500f)
+        assertEquals("the way before the answer counts", Kind.TURN, drag.kind)
+        drag.found(free = false, atTop = false, atEnd = false)
+        assertEquals("an answer that comes twice changes nothing", Kind.TURN, drag.kind)
+
+        drag.downSomewhere(500f, 500f)
+        drag.found(free = true, atTop = false, atEnd = true)
+        drag.move(500f, 400f)
+        assertEquals(Kind.PULL_UP, drag.kind)
+    }
+
+    @Test
+    fun aFingerOnAButtonOrAGameBelongsToIt() {
+        drag.downSomewhere(500f, 500f)
+        drag.found(free = false, atTop = true, atEnd = true)
+        drag.move(100f, 500f)
+        assertEquals(Kind.SCROLL, drag.kind)
+        assertEquals("the next touch is on its own", Kind.TURN, drag(atTop = true, atEnd = true, -20f to 5f))
+    }
+
+    @Test
     fun aTapIsNoDrag() {
         assertEquals(Kind.UNDECIDED, drag(atTop = true, atEnd = true, 5f to 5f))
     }

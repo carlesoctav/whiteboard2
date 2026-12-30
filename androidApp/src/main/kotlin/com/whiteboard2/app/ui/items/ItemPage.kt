@@ -7,6 +7,7 @@ import com.whiteboard2.model.ProblemStatus
 import com.whiteboard2.model.Verdict
 import com.whiteboard2.typst.TypstPage
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
@@ -22,7 +23,6 @@ internal const val COMPILER_VERSION = "typst-wasm 1.0.0 (typst 0.15.0), html"
 private const val DP_PER_PT = 1.5f
 private const val WIDEST_COLUMN_DP = 840f
 
-/** The horizontal margin of [TypstPage.document]. */
 private const val PAGE_MARGIN_PT = 18
 
 /** The column that the texts are in: [widthDp] on the screen, and [widthPt] for Typst. */
@@ -65,6 +65,10 @@ internal data class WebItem(
     val statement: WebText,
     val marks: List<WebMark>,
     val solution: WebText?,
+    /** Its script never ended, so it isn't run again. */
+    val stuck: Boolean = false,
+    /** What the AI wrote. Only the app uses it. */
+    @Transient val body: String = "",
 )
 
 /** A whole Typst document. [key] names its picture in the cache. */
@@ -82,7 +86,14 @@ internal data class WebMark(val id: String, val tone: String, val label: String,
 internal fun itemsToDraw(items: List<Item>, index: Int): List<Item> =
     listOf(index, index + 1, index - 1).mapNotNull(items::getOrNull)
 
-internal fun webItem(item: Item, column: Column, dark: Boolean, zone: ZoneId = ZoneId.systemDefault()): WebItem {
+internal fun webItem(
+    item: Item,
+    column: Column,
+    dark: Boolean,
+    /** Bodies of explanations whose script never ended. */
+    stuckBodies: Set<String> = emptySet(),
+    zone: ZoneId = ZoneId.systemDefault(),
+): WebItem {
     val isProblem = item.type == ItemType.PROBLEM
     fun text(body: String) = webText(TypstPage.htmlDocument(body, dark))
     return WebItem(
@@ -104,6 +115,8 @@ internal fun webItem(item: Item, column: Column, dark: Boolean, zone: ZoneId = Z
         },
         // A locked solution must not reach the page at all.
         solution = item.solution.takeIf { isProblem && item.solutionUnlockedAt > 0 && it.isNotBlank() }?.let(::text),
+        stuck = !isProblem && item.body in stuckBodies,
+        body = item.body,
     )
 }
 

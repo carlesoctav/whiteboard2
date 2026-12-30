@@ -14,6 +14,7 @@ internal class ItemDrag(private val touchSlop: Float) {
         private set
     private var downX = 0f
     private var downY = 0f
+    private var isPlaceKnown = false
     private var atTop = false
     private var atEnd = false
 
@@ -29,16 +30,38 @@ internal class ItemDrag(private val touchSlop: Float) {
         kind = Kind.UNDECIDED
         downX = x
         downY = y
+        isPlaceKnown = true
         this.atTop = atTop
         this.atEnd = atEnd
         dx = 0f
         pull = 0f
     }
 
+    /** In an explanation only its page knows what is under the finger. Nothing is decided until [found]. */
+    fun downSomewhere(x: Float, y: Float) {
+        down(x, y, atTop = false, atEnd = false)
+        isPlaceKnown = false
+    }
+
+    /** The answer for [downSomewhere]. A finger that isn't [free] is on a button or a game, which gets the whole drag. */
+    fun found(free: Boolean, atTop: Boolean, atEnd: Boolean) {
+        if (kind != Kind.UNDECIDED || isPlaceKnown) return
+        if (!free) return leaveToPage()
+        isPlaceKnown = true
+        this.atTop = atTop
+        this.atEnd = atEnd
+    }
+
+    /** The page gets the rest of this touch. */
+    fun leaveToPage() {
+        kind = Kind.SCROLL
+        pull = 0f
+    }
+
     fun move(x: Float, y: Float) {
         dx = x - downX
         val dy = y - downY
-        if (kind == Kind.UNDECIDED && hypot(dx, dy) > touchSlop) {
+        if (kind == Kind.UNDECIDED && isPlaceKnown && hypot(dx, dy) > touchSlop) {
             kind = when {
                 abs(dx) > abs(dy) -> Kind.TURN
                 dy < 0 && atEnd -> Kind.PULL_UP

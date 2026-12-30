@@ -222,19 +222,75 @@ class HubSyncTest {
     }
 
     @Test
-    fun claimSetupKeepsLastSourceSeqAtZeroSoEarlierHubOpsArePulled() = runBlocking {
+    fun aNewTabletGetsWhatTheHubMadeBefore() = runBlocking {
         claimSourceSeq = 3L
         hubOps = listOf(item(1, "early-1"), item(2, "early-2"), item(3, "early-3"))
-        val token = InvitationCodec.encodeSetupHex(
-            server = "http://127.0.0.1:${server.address.port}",
-            setupIdHex = "11".repeat(32),
-            setupSecretHex = "22".repeat(32),
-        )
-        client.claimSetup(token, "tablet")
+        client.claimSetup(setupToken(), "tablet")
         // Explicitly pull (startLoops also runs asynchronously; sourceMutex serializes both).
         client.pullHubSources()
         assertEquals(listOf("early-1", "early-2", "early-3"), store.items("note").map { it.id }.sorted())
         assertEquals(3L, lastSourceSeq())
+    }
+
+    private fun setupToken() = InvitationCodec.encodeSetupHex(
+        server = "http://127.0.0.1:${server.address.port}",
+        setupIdHex = "11".repeat(32),
+        setupSecretHex = "22".repeat(32),
+    )
+
+    private fun note(seq: Long, id: String, name: String) = seq to InternetSyncJson.encodeToString(
+        SourceOpEnvelope.serializer(),
+        SourceOpEnvelope(
+            seq, "o$seq", SourceOpType.CHANGE, "nb", createdAt = 1,
+            change = WbOpPayload.UpsertNote(id, "nb", name, updatedAt = 1),
+        ),
+    )
+
+    private fun noteNames() = store.loadManifest().notebooks.single { it.id == "nb" }.notes.map { it.name }
+
+    @Test
+    fun pairingAgainDoesNotBringBackWhatWasDeletedOrRenamed() = runBlocking {
+        claimSourceSeq = 2L
+        hubOps = listOf(note(1, "x1", "Quiz 1"), note(2, "x2", "Quiz 2"))
+        client.pullHubSources()
+        store.renameNote("x1", "My quiz")
+        store.deleteNote("x2")
+        val mine = noteNames()
+        assertTrue("My quiz" in mine && "Quiz 2" !in mine)
+
+        // While it is still paired, and after it was unpaired.
+        for (unpairs in listOf(false, true)) {
+            if (unpairs) client.unpair()
+            client.claimSetup(setupToken(), "tablet")
+            client.pullHubSources()
+            assertEquals("unpaired first: $unpairs", mine, noteNames())
+        }
+
+        hubOps = hubOps + note(3, "x3", "Quiz 3")
+        client.pullHubSources()
+        assertEquals((mine + "Quiz 3").sorted(), noteNames().sorted())
+    }
+
+    @Test
+    fun aReaderThatBecomesTheWriterStillGetsWhatItSkipped() = runBlocking {
+        claimSourceSeq = 3L
+        hubOps = listOf(item(1, "early-1"), item(2, "early-2"), item(3, "late"))
+        val credentials = InternetSyncCredentialStore(prefs)
+        credentials.save(credentials.load().copy(role = DeviceRole.READER, lastSourceSeq = 2L)) // As joinAsReader leaves it.
+        client.pullHubSources()
+        client.claimSetup(setupToken(), "tablet")
+        client.pullHubSources()
+        assertEquals(listOf("early-1", "early-2", "late"), store.items("note").map { it.id }.sorted())
+    }
+
+    @Test
+    fun anotherServerStartsFromTheBeginning() {
+        val credentials = InternetSyncCredentialStore(prefs)
+        credentials.addApplied("aa".repeat(32), from = 0, to = 7)
+        assertEquals(7L, credentials.appliedSourceSeq("aa".repeat(32)))
+        assertEquals(0L, credentials.appliedSourceSeq("bb".repeat(32)))
+        credentials.addApplied("bb".repeat(32), from = 4, to = 9)
+        assertEquals("1 to 4 are missing", 0L, credentials.appliedSourceSeq("bb".repeat(32)))
     }
 
     @Test

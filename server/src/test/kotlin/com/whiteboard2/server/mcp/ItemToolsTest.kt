@@ -135,10 +135,10 @@ class ItemToolsTest {
         val quiz = ok("wb_create_note", "notebook" to "analysis", "name" to "Quiz 1", "type" to "quiz").json.text("note_id")
         assertContains(fails("wb_create_note", "notebook" to "nb", "name" to "quiz 1"), quiz)
         val added = addProblem(quiz, "Exercise 1.2.3", "reference" to "Abbott, Exercise 1.2.3", "source_page" to 12)
-        assertEquals(0, added.images)
+        assertEquals(2, added.images)
         assertEquals("true", added.json.text("typst_checked"))
         assertNull(added.json["typst_warnings"])
-        assertNull(added.json["previews"])
+        assertEquals("""["body","solution"]""", added.json["previews"].toString())
         assertEquals("abbott.pdf", added.json.text("source"), "the open PDF is the default")
         assertEquals("12", added.json.text("source_page"))
         assertEquals("new", added.json.text("status"))
@@ -186,7 +186,7 @@ class ItemToolsTest {
         val full = ok("wb_problem_get", "problem" to problem)
         assertContains(full.all, SECRET)
         assertEquals("partial", full.json["marks"]!!.jsonArray.single().jsonObject.text("verdict"))
-        assertEquals(0, full.images)
+        assertEquals(2, full.images)
         assertEquals("true", full.json.text("typst_checked"))
     }
 
@@ -239,7 +239,7 @@ class ItemToolsTest {
         ok("wb_explanation_edit", "explanation" to id, "body" to "Recall *it*.")
         val got = ok("wb_explanation_get", "explanation" to "eigenvalues")
         assertEquals("Recall *it*.", got.json.text("body"))
-        assertEquals(0, got.images)
+        assertEquals(1, got.images)
         assertEquals("true", got.json.text("typst_checked"))
         assertNull(got.json["typst_warnings"])
         assertContains(ok("wb_get_notebook", "notebook" to "nb").all, id)
@@ -248,7 +248,7 @@ class ItemToolsTest {
     }
 
     @Test
-    fun `interactive HTML explanations compile cleanly without previews or boilerplate warnings`() = tools {
+    fun `interactive HTML explanations come with a picture and without boilerplate warnings`() = tools {
         val widget = """
             #html.elem("style", ".btn{background:var(--accent);color:var(--bg);border:0;padding:6px 12px}")
             Explore ${'$'}f(x) = x^2${'$'}:
@@ -262,14 +262,13 @@ class ItemToolsTest {
         """.trimIndent()
         val added = ok("wb_explanation_add", "note" to "n1", "title" to "Parabola Explorer", "body" to widget)
         assertEquals("true", added.json.text("typst_checked"))
-        assertEquals(0, added.images)
+        assertEquals(1, added.images)
         assertNull(added.json["typst_warnings"])
-        assertNull(added.json["previews"])
 
         val fetched = ok("wb_explanation_get", "explanation" to added.id)
         assertEquals(widget, fetched.json.text("body"))
         assertEquals("true", fetched.json.text("typst_checked"))
-        assertEquals(0, fetched.images)
+        assertEquals(1, fetched.images)
         assertNull(fetched.json["typst_warnings"])
 
         // Invalid edit is rejected with line number and leaves the saved widget intact.

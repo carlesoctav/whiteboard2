@@ -3,6 +3,9 @@ package com.whiteboard2.app.ui.items
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
@@ -16,6 +19,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.whiteboard2.app.ui.PageTurn
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -33,6 +37,17 @@ internal const val CONTENT_POLICY = "default-src 'none'; script-src 'self' 'unsa
 /** How long a turned page may take to be drawn before it slides in anyway. */
 private const val LONGEST_WAIT_MS = 400L
 private const val FRAME_MS = 16L
+
+/** A script that keeps the page busy this long never ends, or might as well not. */
+private const val LONGEST_SILENCE_S = 5
+private const val SECOND_MS = 1000L
+
+/** The answer of touched() in page.js. */
+@Serializable
+internal class TouchedPlace(val free: Boolean, val atTop: Boolean, val atEnd: Boolean)
+
+internal fun touchedPlace(answer: String?): TouchedPlace? =
+    if (answer == null || answer == "null") null else PageJson.decodeFromString(TouchedPlace.serializer(), answer)
 
 private val PageJson = Json { encodeDefaults = true }
 
@@ -81,8 +96,10 @@ internal class ItemsWebView(
     context: Context,
     /** The same while the app runs, so a text that ends the web process isn't tried again. */
     session: String,
-    /** The web process has ended, so this view is dead. */
-    private val onGone: (ItemsWebView) -> Unit,
+    /** The last view was stopped because of a stuck script, so no text is to blame for its end. */
+    wasStopped: Boolean,
+    /** The web process has ended, so this view is dead. With the body of the explanation whose script never ended, if that is why. */
+    private val onGone: (ItemsWebView, stuckBody: String?) -> Unit,
 ) : WebView(context) {
     interface Listener {
         /** Whether there is an item one step on (1) or back (-1). */
@@ -136,7 +153,7 @@ internal class ItemsWebView(
         overScrollMode = OVER_SCROLL_NEVER // Pulling past the end moves the whole page instead.
         isHapticFeedbackEnabled = false
         webViewClient = Client()
-        loadUrl("https://$HOST/page.html?session=$session")
+        loadUrl("https://$HOST/page.html?session=$session" + if (wasStopped) "&stopped" else "")
     }
 
     /** [items] as from [itemsToDraw]. */
@@ -163,7 +180,10 @@ internal class ItemsWebView(
         val script = pending ?: return
         if (!ready || width == 0) return
         pending = null
+        val explanation = shown?.items?.firstOrNull()?.takeIf { it.interactive && !it.stuck }
         evaluateJavascript(script) {
+            running = explanation
+            if (explanation != null) watch()
             if (turning != 0 && shown?.items?.firstOrNull()?.id != turningFromId) slideInWhenDrawn()
         }
     }
@@ -171,11 +191,59 @@ internal class ItemsWebView(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         runPending()
+        if (running != null) watch()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         runPending()
+    }
+
+    /** The explanation whose scripts the page runs now. */
+    private var running: WebItem? = null
+    private val seconds = Handler(Looper.getMainLooper())
+    private var isWatching = false
+
+    /** How many seconds the page hasn't answered. Null when it isn't asked. */
+    private var silentSeconds: Int? = null
+
+    /**
+     * Asks the page every second whether it is still there. Counted in ticks and not by the clock, since
+     * Android can freeze the whole app in the background.
+     */
+    private fun watch() {
+        if (isWatching) return
+        isWatching = true
+        seconds.postDelayed(::watchTick, SECOND_MS)
+    }
+
+    private fun watchTick() {
+        isWatching = false
+        val silent = silentSeconds
+        when {
+            silent == null -> {
+                if (running == null || !isAttachedToWindow) return
+                silentSeconds = 0
+                evaluateJavascript("0") { silentSeconds = null }
+            }
+            silent + 1 >= LONGEST_SILENCE_S -> return stop()
+            else -> silentSeconds = silent + 1
+        }
+        watch()
+    }
+
+    /** Only the end of the web process ends a script. */
+    private fun stop() {
+        stuckBody = running?.body
+        val ends = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && webViewRenderProcess?.terminate() == true
+        if (!ends) onGone(this, stuckBody)
+    }
+
+    private var stuckBody: String? = null
+
+    override fun destroy() {
+        seconds.removeCallbacksAndMessages(null)
+        super.destroy()
     }
 
     private val checkDrawn = Runnable { slideInWhenDrawn() }
@@ -213,25 +281,26 @@ internal class ItemsWebView(
 
     @SuppressLint("ClickableViewAccessibility") // Taps are handled by the web page.
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (shown?.items?.firstOrNull()?.interactive == true) {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                parent?.requestDisallowInterceptTouchEvent(true)
-                finishSlide()
-                endTouch()
-            }
-            return super.onTouchEvent(event)
-        }
+        val isExplanation = shown?.items?.firstOrNull()?.interactive == true
         val before = drag.kind
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
-                drag.down(event.rawX, event.rawY, atTop = !canScrollVertically(-1), atEnd = !canScrollVertically(1))
+                if (isExplanation) {
+                    drag.downSomewhere(event.rawX, event.rawY)
+                    touch += 1
+                    findTouched(touch, event.x / density, event.y / density)
+                } else {
+                    drag.down(event.rawX, event.rawY, atTop = !canScrollVertically(-1), atEnd = !canScrollVertically(1))
+                }
                 if (slidingOut || turning != 0) drag.ignore() else finishSlide()
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain()
                 trackVelocity(event)
             }
-            MotionEvent.ACTION_POINTER_DOWN -> {
+            MotionEvent.ACTION_POINTER_DOWN -> if (isExplanation && isForPage()) {
+                drag.leaveToPage() // A game may use two fingers.
+            } else {
                 if (drag.kind == ItemDrag.Kind.TURN) slideTo(0f)
                 drag.ignore()
                 listener?.onPull(0f)
@@ -264,10 +333,22 @@ internal class ItemsWebView(
             }
         }
         // The web page gets taps and scrolling only.
-        val isOurs = drag.kind != ItemDrag.Kind.UNDECIDED && drag.kind != ItemDrag.Kind.SCROLL
-        if (!isOurs) return super.onTouchEvent(event)
+        if (isForPage()) return super.onTouchEvent(event)
         if (before != drag.kind && event.actionMasked != MotionEvent.ACTION_DOWN) cancelWebGesture(event)
         return true
+    }
+
+    private fun isForPage() = drag.kind == ItemDrag.Kind.UNDECIDED || drag.kind == ItemDrag.Kind.SCROLL
+
+    private var touch = 0
+
+    /** Asks an explanation what is at [x], [y], in CSS pixels, until it knows or the finger is up. */
+    private fun findTouched(number: Int, x: Float, y: Float) {
+        evaluateJavascript("touched($number, $x, $y)") { answer ->
+            if (number != touch || velocityTracker == null || drag.kind != ItemDrag.Kind.UNDECIDED) return@evaluateJavascript
+            val place = touchedPlace(answer)
+            if (place != null) drag.found(place.free, place.atTop, place.atEnd) else post { findTouched(number, x, y) }
+        }
     }
 
     private fun canTurn(direction: Int) = listener?.canTurn(direction) == true
@@ -361,7 +442,7 @@ internal class ItemsWebView(
 
         /** Without this, Android closes the whole app when the web process runs out of memory. */
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            onGone(this@ItemsWebView)
+            onGone(this@ItemsWebView, stuckBody)
             return true
         }
     }
@@ -375,7 +456,12 @@ internal class ItemsWebView(
         } catch (_: IOException) {
             return null
         }
-        val headers = mapOf("Content-Security-Policy" to CONTENT_POLICY, "X-Content-Type-Options" to "nosniff")
+        val headers = buildMap {
+            put("Content-Security-Policy", CONTENT_POLICY)
+            put("X-Content-Type-Options", "nosniff")
+            // The frame of an explanation has no origin, and a font needs permission for another one.
+            if (type.startsWith("font/")) put("Access-Control-Allow-Origin", "*")
+        }
         // An encoding would end up in the type, and WebAssembly only accepts the bare one.
         return WebResourceResponse(type, if (type.startsWith("text/")) "utf-8" else null, 200, "OK", headers, content)
     }

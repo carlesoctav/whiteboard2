@@ -210,8 +210,37 @@ class InternetSyncCredentialStore(private val prefs: SharedPreferences) {
         )
     }
 
+    /**
+     * How far this tablet has applied the hub's own changes to [vaultId], also when it was unpaired since then.
+     * Applying them a second time would bring back what was deleted or renamed after them.
+     */
+    fun appliedSourceSeq(vaultId: String): Long = synchronized(lock) {
+        if (prefs.getString(KEY_APPLIED_VAULT_ID, "") == vaultId) return prefs.getLong(KEY_APPLIED_SOURCE_SEQ, 0L)
+        // From a version that didn't keep it. A reader skips the changes from before it joined, so its number doesn't count.
+        load().takeIf { it.vaultId == vaultId && it.role == DeviceRole.WRITER }?.lastSourceSeq ?: 0L
+    }
+
+    /** The changes after [from], up to [to], are applied. Without the ones before [from], that says nothing. */
+    fun addApplied(vaultId: String, from: Long, to: Long) = synchronized(lock) {
+        val applied = appliedSourceSeq(vaultId)
+        if (from > applied) return
+        prefs.edit {
+            putString(KEY_APPLIED_VAULT_ID, vaultId)
+            putLong(KEY_APPLIED_SOURCE_SEQ, maxOf(applied, to))
+        }
+    }
+
+    /** Forgets the pairing, but not [appliedSourceSeq]. */
     fun clear() = synchronized(lock) {
-        prefs.edit { clear() }
+        val vaultId = load().vaultId.ifBlank { prefs.getString(KEY_APPLIED_VAULT_ID, "")!! }
+        val applied = appliedSourceSeq(vaultId)
+        prefs.edit {
+            clear()
+            if (vaultId.isNotBlank()) {
+                putString(KEY_APPLIED_VAULT_ID, vaultId)
+                putLong(KEY_APPLIED_SOURCE_SEQ, applied)
+            }
+        }
     }
 
     private companion object {
@@ -223,6 +252,8 @@ class InternetSyncCredentialStore(private val prefs: SharedPreferences) {
         const val KEY_WRITER_EPOCH = "writer_epoch"
         const val KEY_LAST_ACK_SEQ = "last_ack_seq"
         const val KEY_LAST_SOURCE_SEQ = "last_source_seq"
+        const val KEY_APPLIED_VAULT_ID = "applied_vault_id"
+        const val KEY_APPLIED_SOURCE_SEQ = "applied_source_seq"
     }
 }
 
@@ -373,7 +404,8 @@ class InternetWriterSyncClient(
                     role = resp.role,
                     writerEpoch = resp.writerEpoch,
                     lastAckSeq = resp.headSeq,
-                    lastSourceSeq = 0L,
+                    // 0 on a new tablet, so it gets everything that the hub made. A restored server can be behind.
+                    lastSourceSeq = minOf(credentialStore.appliedSourceSeq(resp.vaultId), resp.sourceSeq),
                 ),
             )
             pushMutex.withLock {
@@ -445,6 +477,8 @@ class InternetWriterSyncClient(
                         lastSourceSeq = admitted.sourceSeq,
                     ),
                 )
+                // The changes from before this moment are skipped, so they don't count as applied.
+                credentialStore.addApplied(creds.vaultId, from = 0L, to = 0L)
                 store.clearOutbox()
                 store.recordOutboxOps = creds.role == DeviceRole.WRITER
                 _state.update {
@@ -1039,6 +1073,7 @@ class InternetWriterSyncClient(
                             maxSeq = maxOf(maxSeq, pulled.sourceSeq)
                         }
                     } finally {
+                        credentialStore.addApplied(creds.vaultId, from = creds.lastSourceSeq, to = maxSeq)
                         creds = credentialStore.updateSeqs(lastSourceSeq = maxSeq)
                         _state.update { it.copy(credentials = creds) }
                         manifest?.let(onManifestUpdated)

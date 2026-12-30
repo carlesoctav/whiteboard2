@@ -45,6 +45,8 @@ fun mcpInstructions(canWrite: Boolean): String = """
     Typst to HTML rendering:
     2Sigma compiles every problem, solution, mark and explanation directly from Typst to HTML (`typst compile --format html --features html`) locally on the tablet, strictly offline in a sandboxed iframe (`allow-scripts` only) — no external URLs, CDNs, or `@preview`/`@local` packages.
     - Typst math (NOT LaTeX or Markdown): `${'$'}x^2${'$'}` inline, `${'$'} integral_0^1 f(x) dif x ${'$'}` (spaces inside `${'$'}`) on its own line -> native MathML. Names have no backslash: `RR`, `epsilon`, `sum_(n=1)^oo`, `(a)/(b)`, `sqrt(x)`, `"words"`. Use `#html.frame(...)` to embed Typst vector graphics/diagrams as inline SVG.
+    - Shapes and layout (`line`, `rect`, `circle`, `curve`, `grid`, `align`, `place`) only work inside `#html.frame`. The student switches between dark and light mode, and drawings follow by themselves: leave the color out, or use `rgb(fg)`, `rgb(muted)`, `rgb(accent)`. Never black or white.
+    - Adding or editing returns a picture of the text in dark mode. Look at it, and fix what is wrong. Buttons, inputs and canvases are only boxes with their names in it, and scripts don't run.
     - Problems (`wb_problem_add`, `wb_problem_edit`): structured (`title`, `body`, `solution`, marks). Keep them clean static Typst math + `#html.frame(...)` diagrams; scripts are stripped on problems so tapping opens the student's scratch pages.
     - Explanations (`wb_explanation_add`, `wb_explanation_edit`): full freedom! Write static Typst explanations OR rich interactive HTML/CSS/JS widgets, games, calculators, graphs, and simulations right inside the tablet note using `#html.elem(...)` + `${'$'}...${'$'}` MathML + `#html.frame(...)`.
     - Interactive Typst HTML syntax:

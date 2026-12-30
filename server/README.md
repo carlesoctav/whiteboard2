@@ -10,7 +10,7 @@ java -jar server/build/libs/wb2-server.jar
 java -jar server/build/libs/wb2-server.jar setup   # a code to connect the first tablet
 ```
 
-It needs Java 21 and **Typst 0.15.1**, the version that the tablet runs (`typst-wasm`). Typst validates problems, solutions, explanations (static or interactive HTML/CSS/JS widgets) and marks by compiling them to HTML (`typst compile --format html --features html`) inside a sandboxed temp directory with no packages or network access. A release is one file: https://github.com/typst/typst/releases/tag/v0.15.1. Put it on the `PATH` of the server, or name it in `WB2_TYPST`. Without it the texts are saved unchecked, and the log says so at the start.
+It needs Java 21 and **Typst 0.15.1**. The tablet has 0.15.0 (`typst-wasm`); keep the first two numbers the same. Typst validates problems, solutions, explanations (static or interactive HTML/CSS/JS widgets) and marks by compiling them to HTML (`typst compile --format html --features html`) inside a sandboxed temp directory with no packages or network access, and draws a picture of each text for the AI. A release is one file: https://github.com/typst/typst/releases/tag/v0.15.1. Put it on the `PATH` of the server, or name it in `WB2_TYPST`. Without it the texts are saved unchecked, and the log says so at the start.
 
 ## Settings
 

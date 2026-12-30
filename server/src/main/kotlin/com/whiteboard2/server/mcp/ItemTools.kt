@@ -34,15 +34,22 @@ internal const val EXAMPLE_BODY =
     "Let \$f: [a, b] -> RR\$ be continuous. Show that for every \$epsilon > 0\$ there is a \$delta > 0\$ with\n" +
         "\$ |f(x) - f(y)| < epsilon quad \"whenever\" quad |x - y| < delta. \$"
 
+private const val DRAWING_RULE = "Drawings and layout (line, rect, circle, curve, grid, align, place) only work inside #html.frame. " +
+    "They follow the student's dark or light mode by themselves, so leave the color out, or use rgb(fg), rgb(muted), rgb(accent). Never black or white. "
+
+private const val PICTURE_RULE = "Look at the returned picture before you go on: it shows the text in dark mode. "
+
 private const val PROBLEM_TYPST_RULE = "Typst compiled to HTML (--features html), not LaTeX or Markdown: \$x^2\$ inline, " +
     "\$ integral_0^1 f(x) dif x \$ display (native MathML), RR, epsilon, (a)/(b), *bold*, _italic_, #html.frame(...) for vector diagrams. " +
-    "Static only (scripts are stripped on problems so tapping opens scratch pages). Strictly offline: no @preview packages or external URLs."
+    DRAWING_RULE + "Static only (scripts are stripped on problems so tapping opens scratch pages). Strictly offline: no @preview packages or external URLs."
 
 private const val EXPLANATION_TYPST_RULE = "Typst compiled to HTML (--features html), not LaTeX or Markdown: full freedom for static math " +
     "(\$x^2\$ -> MathML, #html.frame(...) -> inline SVG) OR interactive HTML/CSS/JS widgets, games, calculators, graphs and simulations via " +
     "#html.elem(\"button\", attrs: (id: \"b\"))[Click], #html.elem(\"canvas\", attrs: (id: \"c\", width: \"400\", height: \"240\"))[], " +
     "#html.elem(\"style\", \"...\") and #html.elem(\"script\", ```js ... ```.text) (pass CSS/JS as a string or raw .text, never [...] blocks). " +
     "Pre-injected CSS vars: var(--bg), var(--fg), var(--surface), var(--muted), var(--accent), var(--border) (Typst vars: dark, fg, bg, surface, muted, accent, border). " +
+    DRAWING_RULE + "A script that doesn't end is stopped, and the student then sees that the explanation is broken. " +
+    "The student swipes to leave, except from a button, input, canvas, or an element with touch or pointer handlers of its own. " +
     "Runs offline in an allow-scripts iframe: no external URLs, CDNs, or @preview packages."
 
 private fun Params.itemTexts(isProblem: Boolean, isNew: Boolean) {
@@ -110,7 +117,11 @@ private fun JsonObjectBuilder.putCheck(checks: Map<String, CheckedTypst>) {
     if (!checked) put("typst_note", "This server has no Typst, so the text was not checked. Read it again yourself.")
     val warnings = checks.flatMap { (name, check) -> check.warnings.map { "$name: $it" } }
     if (warnings.isNotEmpty()) putJsonArray("typst_warnings") { warnings.forEach { add(JsonPrimitive(it)) } }
+    val pictures = checks.filterValues { it.preview != null }.keys
+    if (pictures.isNotEmpty()) putJsonArray("previews") { pictures.forEach { add(JsonPrimitive(it)) } }
 }
+
+private fun previews(checks: Map<String, CheckedTypst>) = checks.values.map { it.preview }.toTypedArray()
 
 internal fun Server.registerItemTools(context: ToolContext) = with(context) {
     addTool(
@@ -223,10 +234,10 @@ private fun Server.registerGet(context: ToolContext, type: ItemType) = with(cont
     addTool(
         name = "wb_${kind}_get",
         description = if (isProblem) {
-            "One problem in full: statement, solution, status, earlier marks, and Typst HTML check status. " +
+            "One problem in full: statement, solution, status, earlier marks, and pictures of the texts. " +
                 "The solution is for you. While solution_unlocked is false, don't show it or quote it to the student."
         } else {
-            "One explanation in full (Typst HTML source and check status)."
+            "One explanation in full: its Typst text and a picture of it, in which buttons, canvases and scripts do nothing."
         },
         inputSchema = params { text(kind, "Id or title", required = true) },
         toolAnnotations = READ_ONLY,
@@ -247,7 +258,7 @@ private fun Server.registerGet(context: ToolContext, type: ItemType) = with(cont
                     }
                 }
             }
-            result {
+            result(*previews(checks)) {
                 with(view) { putMirror() }
                 putItem(found)
                 putTexts(item)
@@ -290,13 +301,15 @@ private fun Server.registerAdd(context: ToolContext, send: SendChange, type: Ite
             "Add one problem to a note, usually a quiz or review. Take it from the textbook when you can: read the page with " +
                 "wb_read_source_pages, keep the book's wording, and set reference and source_page. Texts are Typst compiled to HTML " +
                 "(--features html) locally on the tablet and validated first: on an error nothing is saved and you get the line. " +
-                "Use clean Typst math (MathML) and #html.frame(...) for vector diagrams; scripts are stripped on problems so tapping opens scratch pages. Example body:\n" + EXAMPLE_BODY
+                "Use clean Typst math (MathML) and #html.frame(...) for vector diagrams; scripts are stripped on problems so tapping opens scratch pages. " +
+                PICTURE_RULE + "Example body:\n" + EXAMPLE_BODY
         } else {
             "Attach an explanation to a note — full freedom: static Typst math/diagrams OR rich interactive HTML/CSS/JS widgets, games, " +
                 "calculators, graphs and simulations rendered locally via Typst HTML (--features html) in an offline allow-scripts iframe. " +
                 "Use #html.elem(\"style\", \"...\"), #html.elem(\"script\", ```js ... ```.text) (string or raw .text, never [...] blocks), " +
                 "#html.elem(\"button\"/\"canvas\", ...), #html.frame(...) for SVG, and \$...\$ for MathML, with pre-injected theme vars " +
                 "(--bg, --fg, --surface, --muted, --accent, --border). Validated first: on error nothing is saved and you get the line. " +
+                PICTURE_RULE + "In it buttons, inputs and canvases are only boxes with their names, and scripts don't run. " +
                 "Point to the book with reference and source_page when helpful."
         },
         inputSchema = params {
@@ -325,7 +338,7 @@ private fun Server.registerAdd(context: ToolContext, send: SendChange, type: Ite
             )
             send(found.notebook.id) { place(it, item, args.optInt("position")) }
             val saved = view().lookup.item(type, item.id)
-            result {
+            result(*previews(checks)) {
                 putItem(saved)
                 putCheck(checks)
             }
@@ -341,10 +354,10 @@ private fun Server.registerEdit(context: ToolContext, send: SendChange, type: It
         description = if (isProblem) {
             "Change a problem. Give only what changes, each text in full. " +
                 "Once the student has written on it, only fix mistakes, and add a new problem for anything else. " +
-                "Texts are validated by Typst HTML compilation (--features html) first, as in wb_problem_add (static math + #html.frame(...); scripts are stripped)."
+                "Texts are validated by Typst HTML compilation (--features html) first, as in wb_problem_add (static math + #html.frame(...); scripts are stripped). " + PICTURE_RULE.trim()
         } else {
             "Change an explanation (static Typst or interactive HTML/CSS/JS widget). Give only what changes, each text in full. " +
-                "Text is validated by Typst HTML compilation (--features html) first, as in wb_explanation_add."
+                "Text is validated by Typst HTML compilation (--features html) first, as in wb_explanation_add. " + PICTURE_RULE.trim()
         },
         inputSchema = params {
             text(kind, "Id or title", required = true)
@@ -378,7 +391,7 @@ private fun Server.registerEdit(context: ToolContext, send: SendChange, type: It
                 place(read, new, args.optInt("position"))
             }
             val saved = view().lookup.item(type, found.item.id)
-            result {
+            result(*previews(checks)) {
                 putItem(saved)
                 if (checks.isNotEmpty()) putCheck(checks)
             }

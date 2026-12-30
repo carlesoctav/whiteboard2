@@ -2,73 +2,93 @@ package com.whiteboard2.typst
 
 /**
  * Wraps the Typst text of an item into a whole document. The tablet and the server compile the same
- * document, so the AI checks the picture the reader will see.
+ * document to HTML, and the server also draws [previewDocument] so that the AI sees what it made.
  */
 object TypstPage {
-    /** The compiler on the server must be this version too: Typst changes between versions. */
+    /** The compiler on the server. The tablet's one may differ in the last number only. */
     const val TYPST_VERSION = "0.15.1"
 
-    /** Width in points. The app scales the picture to the screen. */
-    const val DEFAULT_WIDTH_PT = 460
+    /** Width of the preview in points. */
+    const val PREVIEW_WIDTH_PT = 460
 
-    data class Colors(val text: String, val muted: String, val accent: String)
+    private class Theme(
+        val isDark: Boolean,
+        val fg: String,
+        val bg: String,
+        val surface: String,
+        val muted: String,
+        val accent: String,
+        val border: String,
+    )
 
-    val LIGHT = Colors(text = "#1c1b1f", muted = "#6b6875", accent = "#b3263e")
-    val DARK = Colors(text = "#ecebf0", muted = "#a5a2ad", accent = "#ff7a8c")
+    private val LIGHT = Theme(false, "#1c1b1f", "#ffffff", "#f6f5f8", "#6b6875", "#b3263e", "#dddbe2")
+    private val DARK = Theme(true, "#ecebf0", "#141318", "#1f1d24", "#a5a2ad", "#ff7a8c", "#35323d")
 
-    /** The number of lines before [body] in [document], to turn a compiler's line into one of the text. */
-    val linesBefore: Int = header(DEFAULT_WIDTH_PT, LIGHT).count { it == '\n' }
-
-    /** One page as tall as its content, without a background. [body] can use `muted` and `accent` as colors. */
-    fun document(body: String, widthPt: Int = DEFAULT_WIDTH_PT, dark: Boolean = false): String =
-        header(widthPt, if (dark) DARK else LIGHT) + body.trimEnd() + "\n"
-
-    /** The number of lines before [body] in [htmlDocument], to map compiler diagnostics back to the author's lines. */
-    val htmlLinesBefore: Int = htmlHeader(dark = false).count { it == '\n' }
+    /** The number of lines before the text in [htmlDocument], to turn a compiler's line into one of the text. */
+    val htmlLinesBefore: Int = htmlHeader(LIGHT).count { it == '\n' }
 
     /**
-     * Wraps an interactive Typst document compiled with `--format html --features html` (or `typst-wasm` `format: "html"`).
-     * Exposes `dark`, `fg`, `bg`, `surface`, `muted`, `accent`, `border` Typst variables and matching CSS custom properties.
+     * For `--format html --features html`. [body] can use `dark`, `fg`, `bg`, `surface`, `muted`, `accent` and
+     * `border`, and the CSS variables of the same names. A drawing without a color of its own gets the text color.
      */
     fun htmlDocument(body: String, dark: Boolean = false): String =
-        htmlHeader(dark) + body.trimEnd() + "\n"
+        htmlHeader(if (dark) DARK else LIGHT) + body.trimEnd() + "\n"
 
-    private fun htmlHeader(dark: Boolean): String {
-        val scheme = if (dark) "dark" else "light"
-        val fg = if (dark) DARK.text else LIGHT.text
-        val bg = if (dark) "#141318" else "#ffffff"
-        val surface = if (dark) "#1f1d24" else "#f6f5f8"
-        val muted = if (dark) DARK.muted else LIGHT.muted
-        val accent = if (dark) DARK.accent else LIGHT.accent
-        val border = if (dark) "#35323d" else "#dddbe2"
-        val css = "*,*::before,*::after{box-sizing:border-box}" +
-            ":root{color-scheme:$scheme;--fg:$fg;--bg:$bg;--surface:$surface;--muted:$muted;--accent:$accent;--border:$border}" +
-            "html,body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,sans-serif}" +
-            "button,input,select,textarea{font:inherit;color:inherit}" +
-            "a{color:var(--accent)}"
-        return """
-            |#let dark = $dark
-            |#let fg = "$fg"
-            |#let bg = "$bg"
-            |#let surface = "$surface"
-            |#let muted = "$muted"
-            |#let accent = "$accent"
-            |#let border = "$border"
-            |#html.elem("style", "$css")
-            |
-        """.trimMargin()
+    /**
+     * The same text as one page for a picture, in dark mode, where a wrong color shows. CSS and scripts do
+     * nothing in it, so what needs them is a box with its name.
+     */
+    fun previewDocument(body: String): String = variables(DARK) + drawingRules() + """
+        |#set page(width: ${PREVIEW_WIDTH_PT}pt, height: auto, margin: 14pt, fill: rgb(bg))
+        |#set text(size: 12pt, fill: ink)
+        |#set table(stroke: 0.6pt + rgb(border))
+        |#show link: set text(fill: rgb(accent))
+        |#show html.frame: it => block(it.body)
+        |#show html.elem: it => {
+        |  if it.tag in ("script", "style") { none }
+        |  else if it.tag in ("button", "canvas", "input", "select", "textarea", "video", "audio", "iframe") {
+        |    box(stroke: 0.6pt + rgb(muted), radius: 3pt, inset: 4pt)[#it.tag #it.body]
+        |  } else if it.tag in ("a", "b", "code", "em", "i", "kbd", "label", "small", "span", "strong", "sub", "sup") { it.body }
+        |  else { block(it.body) }
+        |}
+        |
+    """.trimMargin() + body.trimEnd() + "\n"
+
+    private fun htmlHeader(theme: Theme): String {
+        val css = with(theme) {
+            "*,*::before,*::after{box-sizing:border-box}" +
+                ":root{color-scheme:${if (isDark) "dark" else "light"};" +
+                "--fg:$fg;--bg:$bg;--surface:$surface;--muted:$muted;--accent:$accent;--border:$border}" +
+                "body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,sans-serif}" +
+                "button,input,select,textarea{font:inherit;color:inherit}" +
+                "a{color:var(--accent)}"
+        }
+        return variables(theme) + drawingRules() + "#html.elem(\"style\", \"$css\")\n"
     }
 
-    private fun header(widthPt: Int, colors: Colors): String = """
-        |#let muted = rgb("${colors.muted}")
-        |#let accent = rgb("${colors.accent}")
-        |#set page(width: ${widthPt}pt, height: auto, margin: (x: 18pt, y: 14pt), fill: none)
-        |#set text(size: 12pt, fill: rgb("${colors.text}"))
-        |#set par(leading: 0.72em, spacing: 1.15em)
-        |#set line(stroke: rgb("${colors.text}"))
-        |#set table(stroke: 0.6pt + muted)
-        |#set curve(stroke: rgb("${colors.text}"))
-        |#show link: set text(fill: accent)
+    private fun variables(theme: Theme): String = """
+        |#let dark = ${theme.isDark}
+        |#let fg = "${theme.fg}"
+        |#let bg = "${theme.bg}"
+        |#let surface = "${theme.surface}"
+        |#let muted = "${theme.muted}"
+        |#let accent = "${theme.accent}"
+        |#let border = "${theme.border}"
+        |
+    """.trimMargin()
+
+    /** Typst draws in black, which can't be seen in dark mode. A color or a fill that the text sets itself stays. */
+    private fun drawingRules(): String = """
+        |#let ink = rgb(fg)
+        |#show html.frame: set text(fill: ink)
+        |#set line(stroke: ink)
+        |#set curve(stroke: ink)
+        |#show html.frame: set table(stroke: ink)
+        |#show rect.where(fill: none, stroke: auto): set rect(stroke: ink)
+        |#show square.where(fill: none, stroke: auto): set square(stroke: ink)
+        |#show circle.where(fill: none, stroke: auto): set circle(stroke: ink)
+        |#show ellipse.where(fill: none, stroke: auto): set ellipse(stroke: ink)
+        |#show polygon.where(fill: none, stroke: auto): set polygon(stroke: ink)
         |
     """.trimMargin()
 }

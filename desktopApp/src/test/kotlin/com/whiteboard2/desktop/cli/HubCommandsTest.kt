@@ -164,7 +164,7 @@ class HubCommandsTest {
     }
 
     @Test
-    fun `explanation add without PNG previews prints text cleanly and does not create output dir`() {
+    fun `explanation add without a picture prints text cleanly and does not create output dir`() {
         val body = dir.resolve("widget.typ").also {
             Files.writeString(
                 it,
@@ -178,7 +178,7 @@ class HubCommandsTest {
         assertEquals(0, result.code, result.err)
         assertEquals("{\"id\":\"exp-1\",\"status\":\"added\"}\n", result.out)
         assertEquals("wb_explanation_add", hub.lastTool)
-        assertFalse(unusedOut.exists(), "No image output dir should be created when no PNG previews are returned")
+        assertFalse(unusedOut.exists(), "No image output dir should be created when no picture is returned")
     }
 
     @Test

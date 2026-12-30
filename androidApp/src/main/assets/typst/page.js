@@ -7,9 +7,11 @@
  * All texts are untrusted. Plain ones get into the page as text nodes. Typst ones are compiled to HTML
  * in a worker (typst-wasm JSPI):
  *   - Problems (statement, marks, unlocked solution) are parsed with DOMParser and reconstructed
- *     through an allowlist sanitizer (scripts, iframes, forms, event handlers, and unsafe URLs stripped).
+ *     without scripts, styles, frames, forms, event handlers, and unsafe URLs. page.css has the styles for math.
  *   - Explanations (interactive = true) are rendered inside <iframe sandbox="allow-scripts" srcdoc="...">
  *     with no allow-same-origin, so interactive JS/Canvas/games run cleanly and cannot reach this page.
+ *     The app asks touched() whether a finger may swipe there. A script that never ends stops this whole
+ *     page: the app notices, starts it again, and marks the item as stuck.
  */
 (() => {
   // The order of typst_assets::fonts(), since Typst picks the first of two fonts that fit equally well.
@@ -112,7 +114,9 @@
    * from before says which text it was.
    */
   const findCrash = stores(["compiling", "crashed"], "readwrite", async (compiling, crashed) => {
-    const last = await request(compiling.get("now"));
+    // After a stuck script the app ended the process, and what was compiling had nothing to do with it.
+    const wasStopped = new URLSearchParams(location.search).has("stopped");
+    const last = wasStopped ? undefined : await request(compiling.get("now"));
     if (last && last.session === session) crashed.put(session, last.key);
     compiling.clear();
     const [keys, sessions] = await Promise.all([request(crashed.getAllKeys()), request(crashed.getAll())]);
@@ -272,6 +276,22 @@
     work();
   }
 
+  /**
+   * Chrome gives a bracket that can stretch the room of its widest size, so f(x) gets gaps. Only
+   * brackets around something tall need to stretch. Also runs inside the frame of an explanation.
+   */
+  function tightenBrackets(node) {
+    for (const row of node.querySelectorAll("mrow")) {
+      if (row.querySelector("mfrac, mtable, munder, mover, munderover, msqrt, mroot")) continue;
+      if (/[\u220f-\u2211\u222b-\u2233\u22c0-\u22c3\u2a00-\u2a1c]/.test(row.textContent)) continue; // Sums and integrals.
+      for (const mo of row.children) {
+        if (mo.localName === "mo" && !mo.hasAttribute("stretchy") && /^[()[\]{}|\u2016\u2308-\u230b\u27e8\u27e9]$/.test(mo.textContent)) {
+          mo.setAttribute("stretchy", "false");
+        }
+      }
+    }
+  }
+
   // ---- Sanitizer for non-interactive Problem HTML ----
 
   let svgScopeCounter = 0;
@@ -373,8 +393,78 @@
       const clean = copyNode(child, false);
       if (clean) wrapper.append(clean);
     }
+    tightenBrackets(wrapper);
     return wrapper;
   }
+
+  // ---- Explanations ----
+
+  /**
+   * Runs in the frame of an explanation, before its own scripts, and tells this page about a place in it:
+   * whether a swipe may start there, and whether the text can scroll further up or down. A drag belongs to
+   * controls, to what scrolls sideways, and to what listens for a moving finger itself.
+   */
+  function frameScript() {
+    const DRAG_EVENTS = /^(touchstart|touchmove|pointerdown|pointermove|mousedown|mousemove)$/;
+    const CONTROLS = "button, input, select, textarea, canvas, video, audio, label, summary, [contenteditable], [draggable=true], [role=button], [role=slider]";
+    const dragged = new WeakSet();
+    const add = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function (type, ...rest) {
+      if (DRAG_EVENTS.test(type) && this instanceof Element) dragged.add(this);
+      return add.call(this, type, ...rest);
+    };
+    const own = (node) => dragged.has(node) || node.matches(CONTROLS) || getComputedStyle(node).touchAction === "none" ||
+      ["ontouchstart", "ontouchmove", "onpointerdown", "onpointermove", "onmousedown", "onmousemove"].some((name) => node[name]);
+    add.call(window, "message", ({ source, data }) => {
+      if (source !== parent || !data?.touch) return;
+      const page = document.scrollingElement;
+      let free = true, atTop = true, atEnd = true;
+      for (let node = document.elementFromPoint(data.x, data.y); node; node = node.parentElement) {
+        const isRoot = node === page || node === document.body || node === document.documentElement;
+        if (!isRoot && own(node)) free = false;
+        const { overflowX, overflowY } = getComputedStyle(node);
+        const scrolls = (overflow) => overflow === "auto" || overflow === "scroll";
+        if (!isRoot && scrolls(overflowX) && node.scrollWidth > node.clientWidth + 1) free = false;
+        if (node === page || (!isRoot && scrolls(overflowY))) {
+          if (node.scrollTop > 1) atTop = false;
+          if (node.scrollTop + node.clientHeight < node.scrollHeight - 1) atEnd = false;
+        }
+      }
+      parent.postMessage({ touch: data.touch, free, atTop, atEnd }, "*");
+    });
+  }
+
+  /** Goes before everything else, so the text can still change the font and the page is still in standards mode. */
+  const FRAME_START = "<!DOCTYPE html><style>" +
+    ["Regular", "Bold"].map((weight) => "@font-face{font-family:NewComputerModernMath;font-weight:" + (weight === "Bold" ? 700 : 400) +
+      ";src:url(\"" + new URL("fonts/NewCMMath-" + weight + ".otf", location.href) + "\")}").join("") +
+    "math{font-family:NewComputerModernMath,math;font-size:1.1em}math[display=block]{margin:.85em 0}" +
+    "svg.typst-frame{max-width:100%;height:auto}</style>" +
+    "<script>(" + frameScript + ")();document.addEventListener(\"DOMContentLoaded\",()=>(" + tightenBrackets + ")(document))</" + "script>";
+
+  let touch = 0; // The last one that the app asked about.
+  let touchedAt = null; // The answer for it.
+  const shownFrame = () => root.querySelector(".sheet.shown iframe");
+
+  window.addEventListener("message", ({ source, data }) => {
+    if (source !== shownFrame()?.contentWindow || data?.touch !== touch) return;
+    touchedAt = { free: data.free === true, atTop: data.atTop === true, atEnd: data.atEnd === true };
+  });
+
+  /**
+   * The app calls this when a finger comes down at [x], [y] in an explanation, and again until there is an
+   * answer: { free, atTop, atEnd }, or null when it isn't known yet.
+   */
+  window.touched = (number, x, y) => {
+    if (touch !== number) {
+      touch = number;
+      const frame = shownFrame();
+      touchedAt = frame ? null : { free: true, atTop: true, atEnd: true };
+      const place = frame?.getBoundingClientRect();
+      frame?.contentWindow.postMessage({ touch, x: x - place.left, y: y - place.top }, "*");
+    }
+    return touchedAt;
+  };
 
   // ---- Drawing ----
 
@@ -459,7 +549,7 @@
       frame.className = "interactive-frame";
       frame.setAttribute("sandbox", "allow-scripts");
       frame.title = "Interactive explanation";
-      frame.srcdoc = html;
+      frame.srcdoc = FRAME_START + html.replace(/^\s*<!doctype html>/i, "");
       box.shownKey = key;
       box.replaceChildren(frame);
       forgetUnused();
@@ -502,7 +592,9 @@
 
     if (sheet.interactive) {
       sheet.link = null;
-      sheet.node.replaceChildren(box("statement", item.statement, true));
+      sheet.node.replaceChildren(item.stuck
+        ? message("This explanation is broken: its script never ends, so it was stopped. Ask the AI to fix it.")
+        : box("statement", item.statement, true));
       return sheet;
     }
 
@@ -553,6 +645,7 @@
 
   /** The texts to compile, most urgent first. Earlier marks wait until they are unfolded. */
   function textsOf(item) {
+    if (item.stuck) return [];
     const marks = sheets.get(item.id)?.open ? item.marks : item.marks.slice(0, 1);
     return [item.statement, ...marks.map((mark) => mark.feedback), item.solution].filter(Boolean);
   }

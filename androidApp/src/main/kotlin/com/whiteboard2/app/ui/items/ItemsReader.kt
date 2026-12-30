@@ -26,6 +26,11 @@ fun prepareItems(context: Context) = ItemsReader.start(context)
 internal object ItemsReader {
     var webView by mutableStateOf<ItemsWebView?>(null)
         private set
+
+    /** Bodies of explanations whose script never ended. They are tried again when the app starts again. */
+    var stuckBodies by mutableStateOf(emptySet<String>())
+        private set
+    private var wasStopped = false
     private val session = UUID.randomUUID().toString()
     private var watchesMemory = false
     private var blockedServiceWorkers = false
@@ -47,13 +52,19 @@ internal object ItemsReader {
             }
         }
         webView = try {
-            ItemsWebView(app, session, onGone = ::release)
+            ItemsWebView(app, session, wasStopped, onGone = ::onGone)
         } catch (e: RuntimeException) {
             Log.w("ItemsReader", "No WebView", e) // Android is just updating it, or it is switched off.
             return
         }
         if (!watchesMemory) app.registerComponentCallbacks(Memory)
         watchesMemory = true
+    }
+
+    private fun onGone(old: ItemsWebView, stuckBody: String?) {
+        wasStopped = stuckBody != null
+        if (stuckBody != null) stuckBodies = stuckBodies + stuckBody
+        release(old)
     }
 
     private fun release(old: ItemsWebView) {

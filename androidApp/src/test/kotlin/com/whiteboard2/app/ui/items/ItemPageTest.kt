@@ -28,7 +28,7 @@ class ItemPageTest {
         solution = "THE SECRET",
     )
 
-    private fun draw(item: Item, dark: Boolean = false) = webItem(item, column, dark, ZoneOffset.UTC)
+    private fun draw(item: Item, dark: Boolean = false) = webItem(item, column, dark, zone = ZoneOffset.UTC)
 
     private fun json(item: Item): String =
         Json.encodeToString(WebPage.serializer(), webPage(1, listOf(draw(item)), column, dark = false, colors = emptyMap()))
@@ -104,6 +104,26 @@ class ItemPageTest {
         assertTrue(shown.interactive)
         assertTrue(shown.marks.isEmpty())
         assertFalse(draw(problem).interactive)
+    }
+
+    @Test
+    fun anExplanationWhoseScriptNeverEndsIsNotRunAgainUntilItChanges() {
+        val explanation = problem.copy(type = ItemType.EXPLANATION, body = "loops")
+        fun stuck(item: Item) = webItem(item, column, dark = true, stuckBodies = setOf("loops")).stuck
+        assertTrue(stuck(explanation))
+        assertFalse(stuck(explanation.copy(body = "fixed")))
+        assertFalse("a problem has no scripts", stuck(explanation.copy(type = ItemType.PROBLEM)))
+        val sent = pageScript(webPage(1, listOf(webItem(explanation, column, true, setOf("loops"))), column, true, emptyMap()))
+        assertTrue("\"stuck\":true" in sent)
+        assertFalse("the text goes to the page only once", "\"body\"" in sent)
+    }
+
+    @Test
+    fun theAnswerAboutATouchIsRead() {
+        assertNull(touchedPlace(null))
+        assertNull(touchedPlace("null"))
+        val place = touchedPlace("""{"free":true,"atTop":false,"atEnd":true}""")!!
+        assertTrue(place.free && !place.atTop && place.atEnd)
     }
 
     @Test

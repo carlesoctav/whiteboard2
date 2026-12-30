@@ -46,13 +46,15 @@ wb explanation add "Quiz 1" --title "Epsilon-Delta Explorer" --body @explorer.ty
 wb problem render "Limits"
 ```
 
-Handwriting render commands (`wb problem render`, `wb quiz render`, `wb review render`, etc.) save returned pictures and print their paths; open them. `--out <folder>` chooses the folder. `wb problem add/edit` and `wb explanation add/edit` validate Typst → HTML and return text only (no PNG previews). An error goes to stderr with exit code 1.
+Pictures in an answer are saved, and their paths are printed. Open them. `--out <folder>` chooses the folder. `wb problem render` and the like give the handwriting. `wb problem add/edit` and `wb explanation add/edit` give the text as the student sees it in dark mode, where buttons, inputs and canvases are only boxes with their names. An error goes to stderr with exit code 1.
 
 ## Typst → HTML rendering
 
 2Sigma compiles Typst directly to **HTML** (`--features html`) locally on the tablet (and validates with the same HTML compiler on the server). Everything runs **strictly offline** — no `@preview` packages, external URLs, or CDNs.
 
 Theme CSS custom properties are pre-injected for both dark and light mode: `var(--bg)`, `var(--fg)`, `var(--surface)`, `var(--muted)`, `var(--accent)`, `var(--border)` (along with matching Typst variables `dark`, `fg`, `bg`, `surface`, `muted`, `accent`, `border`).
+
+Shapes and layout (`line`, `rect`, `circle`, `curve`, `grid`, `align`, `place`) only work inside `#html.frame`. Drawings follow dark and light mode by themselves: leave the color out, or use `rgb(fg)`, `rgb(muted)`, `rgb(accent)`. Never black or white.
 
 ### Problems (`wb problem add` / `wb problem edit`)
 

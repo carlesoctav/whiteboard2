@@ -156,8 +156,9 @@ private fun ItemsPage(
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
         val fontScale = LocalDensity.current.fontScale
         val column = if (maxWidth > 0.dp) columnFor(maxWidth.value, fontScale) else null
-        val webItems = remember(items, index, column, isDark) {
-            column?.let { c -> itemsToDraw(items, index).map { webItem(it, c, isDark) } }.orEmpty()
+        val stuckBodies = ItemsReader.stuckBodies
+        val webItems = remember(items, index, column, isDark, stuckBodies) {
+            column?.let { c -> itemsToDraw(items, index).map { webItem(it, c, isDark, stuckBodies) } }.orEmpty()
         }
         if (webView != null) {
             key(webView) {
@@ -203,7 +204,7 @@ private fun ItemsPage(
     }
 }
 
-/** Navigation chrome for interactive explanations so all touches inside the iframe belong to the widget. */
+/** An explanation can be one big game, which gets every swipe, so there must be another way out. */
 @Composable
 private fun InteractiveTopBar(
     item: Item,
