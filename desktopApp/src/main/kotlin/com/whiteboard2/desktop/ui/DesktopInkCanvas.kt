@@ -41,8 +41,12 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
@@ -322,13 +326,17 @@ private fun PageCanvas(
     }
 }
 
+/** Around the pages, with room for the toolbar. */
+private val PagesTop = 96.dp
+private val PagesBottom = 48.dp
+
 /** How far to scroll for ink at [y] to be in the middle of a view that is [height] high. 0 when it is well in view. */
 internal fun scrollToInk(y: Float, height: Float): Float =
     if (y in 0f..height * 0.85f) 0f else y - height / 2
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
-fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, modifier: Modifier = Modifier) {
+fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, zoom: PageZoom, modifier: Modifier = Modifier) {
     val ext = LocalWhiteboardColors.current
     val style = PageStyle(
         ext.whiteboardCanvasBgArgb,
@@ -367,8 +375,38 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
             }
     }
 
-    BoxWithConstraints(modifier.background(MaterialTheme.colorScheme.background)) {
-        val scale = with(LocalDensity.current) { ((constraints.maxWidth - 48.dp.toPx()) / PORTRAIT_SHEET_WIDTH).coerceIn(0.3f, 1.6f) }
+    BoxWithConstraints(
+        modifier
+            .background(MaterialTheme.colorScheme.background)
+            .onPointerEvent(PointerEventType.Scroll, PointerEventPass.Initial) { event ->
+                if (!event.keyboardModifiers.isCtrlPressed) return@onPointerEvent
+                val change = event.changes.first()
+                if (change.scrollDelta.y != 0f) zoom.zoomBy(if (change.scrollDelta.y < 0) PageZoom.STEP else 1 / PageZoom.STEP)
+                change.consume()
+            },
+    ) {
+        val scale = with(LocalDensity.current) {
+            zoom.scale(
+                width = ((constraints.maxWidth - 48.dp.toPx()) / PORTRAIT_SHEET_WIDTH).coerceIn(0.3f, 1.6f),
+                height = (constraints.maxHeight - (PagesTop + PagesBottom).toPx()) / vm.document.canvasHeight,
+            )
+        }
+        // The same part of the page stays in view when the size changes.
+        var scrolledScale by remember { mutableStateOf(scale) }
+        LaunchedEffect(scale, zoom.isWholePage) {
+            val ratio = scale / scrolledScale
+            scrolledScale = scale
+            programmaticScroll = true
+            try {
+                if (zoom.isWholePage) {
+                    listState.scrollToItem(vm.activePageIndex)
+                } else if (ratio != 1f) {
+                    listState.scrollToItem(listState.firstVisibleItemIndex, (listState.firstVisibleItemScrollOffset * ratio).toInt())
+                }
+            } finally {
+                programmaticScroll = false
+            }
+        }
         // Ink that the tablet writes outside the visible part comes into view.
         val currentScale by rememberUpdatedState(scale)
         LaunchedEffect(listState) {
@@ -377,6 +415,8 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
                 .collect { stroke ->
                     val layout = listState.layoutInfo
                     val page = layout.visibleItemsInfo.firstOrNull { it.index == stroke.pageIndex } ?: return@collect
+                    val isWhole = page.offset >= layout.viewportStartOffset && page.offset + page.size <= layout.viewportEndOffset
+                    if (isWhole) return@collect
                     val distance = scrollToInk(page.offset + stroke.points.last().y * currentScale, layout.viewportEndOffset.toFloat())
                     if (distance == 0f) return@collect
                     programmaticScroll = true
@@ -389,7 +429,7 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
             state = listState,
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(24.dp),
-            contentPadding = PaddingValues(top = 96.dp, bottom = 48.dp),
+            contentPadding = PaddingValues(top = PagesTop, bottom = PagesBottom),
             modifier = Modifier.matchParentSize(),
         ) {
             itemsIndexed(vm.document.pages, key = { _, p -> p.id }) { index, page ->

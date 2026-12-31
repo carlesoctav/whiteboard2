@@ -165,6 +165,8 @@ fun CanvasToolbar(
     onTogglePenOnly: () -> Unit = {},
     onOpenPenConfig: () -> Unit = {},
     views: List<ToolbarView> = emptyList(),
+    /** Changes how much of the page is in view. */
+    pageSize: ToolbarView? = null,
     /** False leaves out everything that changes the note. */
     canEdit: Boolean = true,
     onMenuOpen: (Boolean) -> Unit = {},
@@ -312,6 +314,16 @@ fun CanvasToolbar(
                             label = "Add page",
                             size = buttonSize,
                             onClick = onAddPage,
+                        )
+                    }
+                    if (pageSize != null) {
+                        ToolbarButton(
+                            icon = pageSize.icon,
+                            label = pageSize.label,
+                            size = buttonSize,
+                            selected = pageSize.selected,
+                            enabled = pageSize.enabled,
+                            onClick = pageSize.onClick,
                         )
                     }
                     PillDivider()

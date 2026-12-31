@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Assignment
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -50,6 +51,7 @@ import com.whiteboard2.desktop.ui.DesktopInkCanvas
 import com.whiteboard2.desktop.ui.ItemBrowser
 import com.whiteboard2.desktop.ui.ItemsPanel
 import com.whiteboard2.desktop.ui.PageStyle
+import com.whiteboard2.desktop.ui.PageZoom
 import com.whiteboard2.desktop.ui.PanelKey
 import com.whiteboard2.desktop.ui.StartScreen
 import com.whiteboard2.desktop.ui.StrokeRenderCache
@@ -101,6 +103,7 @@ private fun runApp(instance: SingleInstance) = application {
     var showInternetSync by remember { mutableStateOf(false) }
     var showDeletePageConfirm by remember { mutableStateOf(false) }
     val panel = remember { SidePanelState() }
+    val zoom = remember { PageZoom() }
     LaunchedEffect(vm.items) { panel.onItems(vm.items) }
     DisposableEffect(Unit) {
         onDispose { vm.shutdown() }
@@ -136,6 +139,18 @@ private fun runApp(instance: SingleInstance) = application {
                 !ev.isCtrlPressed && ev.key == Key.Three -> {
                     if (!vm.isReadOnly) vm.tool = WbTool.ERASER; true
                 }
+                ev.isCtrlPressed && ev.key in listOf(Key.Minus, Key.NumPadSubtract) -> {
+                    zoom.zoomBy(1 / PageZoom.STEP); true
+                }
+                ev.isCtrlPressed && ev.key in listOf(Key.Equals, Key.Plus, Key.NumPadAdd) -> {
+                    zoom.zoomBy(PageZoom.STEP); true
+                }
+                ev.isCtrlPressed && ev.key in listOf(Key.Zero, Key.NumPad0) -> {
+                    zoom.pageWidth(); true
+                }
+                !ev.isCtrlPressed && !ev.isAltPressed && ev.key == Key.W -> {
+                    zoom.toggleWholePage(); true
+                }
                 ev.key == Key.PageUp -> {
                     vm.setActivePage(vm.activePageIndex - 1); true
                 }
@@ -154,6 +169,7 @@ private fun runApp(instance: SingleInstance) = application {
                 vm = vm,
                 cache = cache,
                 panel = panel,
+                zoom = zoom,
                 showNotebooks = showNotebooks,
                 onShowNotebooksChange = { showNotebooks = it },
                 showMirror = showMirror,
@@ -204,6 +220,7 @@ private fun DesktopWhiteboardApp(
     vm: DesktopWhiteboardViewModel,
     cache: StrokeRenderCache,
     panel: SidePanelState,
+    zoom: PageZoom,
     showNotebooks: Boolean,
     onShowNotebooksChange: (Boolean) -> Unit,
     showMirror: Boolean,
@@ -335,7 +352,7 @@ private fun DesktopWhiteboardApp(
         ) { modifier ->
             // In here, so that the panel doesn't cover the messages.
             Box(modifier) {
-                DesktopInkCanvas(vm = vm, cache = cache, modifier = Modifier.fillMaxSize())
+                DesktopInkCanvas(vm = vm, cache = cache, zoom = zoom, modifier = Modifier.fillMaxSize())
                 if (vm.isReadOnly) {
                     Surface(
                         shape = CircleShape,
@@ -415,6 +432,7 @@ private fun DesktopWhiteboardApp(
                 .padding(top = 12.dp, start = 16.dp, end = 16.dp),
             internetSyncPaired = vm.internetSyncUiState.paired,
             internetSyncConnected = vm.internetSyncUiState.isConnected,
+            pageSize = ToolbarView(Icons.Rounded.FitScreen, "Whole page", zoom.isWholePage, true, zoom::toggleWholePage),
             views = listOf(
                 ToolbarView(Icons.AutoMirrored.Rounded.Assignment, itemsLabel(vm.items), panel.showsItems, vm.items.isNotEmpty()) {
                     panel.toggleItems(vm.items, vm.activeProblemId)

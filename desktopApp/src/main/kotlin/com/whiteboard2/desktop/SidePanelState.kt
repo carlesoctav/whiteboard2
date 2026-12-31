@@ -24,7 +24,14 @@ class SidePanelState {
 
     fun toggleFull() {
         isFull = isOpen && !isFull
+        returnsFull = false
     }
+
+    /** The tablet left what was shown full. It is full again when the tablet comes back to it. */
+    private var returnsFull = false
+
+    /** The page can be seen beside the panel. False when the window is too narrow for both. */
+    var fitsBeside = true
 
     /** The book that is open or was last open, by notebook. */
     private val books = mutableStateMapOf<String, String>()
@@ -56,6 +63,7 @@ class SidePanelState {
     }
 
     fun toggleItems(items: List<Item>, problemId: String?) {
+        returnsFull = false
         layers = when {
             layers.top == Layer.ITEMS -> layers.toCanvas()
             items.isEmpty() -> layers
@@ -66,6 +74,7 @@ class SidePanelState {
 
     /** From an item, the book opens at the page that the item is about. */
     fun toggleBook(items: List<Item>, notebook: Notebook?) {
+        returnsFull = false
         if (layers.top == Layer.PDF) {
             close()
             return
@@ -78,18 +87,26 @@ class SidePanelState {
 
     /** From the list of notebooks. */
     fun openBook(notebook: Notebook, sha256: String) {
+        returnsFull = false
         books[notebook.id] = sha256
         layers = layers.toCanvas().openPdf()
     }
 
-    /** Shows what the tablet shows over its page. */
+    /** Shows what the tablet shows over its page. The panel stays when the tablet is back on the page, if both can be seen. */
     fun follow(place: SyncMessage.Place) {
-        layers = when (place.screen) {
-            TabletScreen.PAGE, TabletScreen.NOTEBOOKS -> layers.toCanvas()
-            TabletScreen.ITEMS -> layers.toCanvas().copy(top = Layer.ITEMS, itemId = place.itemId)
-            TabletScreen.PDF -> layers.openPdf()
+        when (place.screen) {
+            TabletScreen.PAGE, TabletScreen.NOTEBOOKS -> if (isFull || !fitsBeside) {
+                returnsFull = returnsFull || isFull
+                isFull = false
+                layers = layers.toCanvas()
+            }
+            TabletScreen.ITEMS -> layers = layers.toCanvas().copy(top = Layer.ITEMS, itemId = place.itemId)
+            TabletScreen.PDF -> layers = layers.openPdf()
         }
-        if (!isOpen) isFull = false
+        if (isOpen && returnsFull) {
+            isFull = true
+            returnsFull = false
+        }
         val sha256 = place.sourceSha256 ?: return
         books[place.notebookId] = sha256
         place.sourcePage?.let { if (bookPages[sha256] != it) goTo(sha256, it) }
@@ -119,6 +136,7 @@ class SidePanelState {
     fun close() {
         layers = layers.toCanvas()
         isFull = false
+        returnsFull = false
     }
 
     fun step(items: List<Item>, by: Int) {

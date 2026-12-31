@@ -33,6 +33,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,12 +61,12 @@ import com.whiteboard2.model.Notebook
 import com.whiteboard2.ui.items.Layer
 import com.whiteboard2.ui.items.itemPage
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
-import kotlinx.coroutines.delay
 import java.awt.Cursor
 import java.awt.KeyboardFocusManager
 import java.io.File
 import java.util.Locale
 import javax.swing.SwingUtilities
+import kotlinx.coroutines.delay
 
 /** In a narrower window the panel covers the page, like on the tablet. */
 private val BesideMinWidth = 900.dp
@@ -82,7 +83,9 @@ fun WithSidePanel(
 ) {
     var share by remember { mutableFloatStateOf(0.5f) }
     BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        val isBeside = maxWidth >= BesideMinWidth && !state.isFull
+        val fitsBeside = maxWidth >= BesideMinWidth
+        SideEffect { state.fitsBeside = fitsBeside }
+        val isBeside = fitsBeside && !state.isFull
         val top = if (state.isFull) 0.dp else toolbarSpace
         val width = maxWidth
         val panelWidth = when {

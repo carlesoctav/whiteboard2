@@ -112,8 +112,30 @@ class SidePanelStateTest {
         assertEquals(Layer.PDF to "y", panel.layers.top to panel.book(notebook)?.sha256)
         panel.follow(place.copy(screen = TabletScreen.PDF, sourceSha256 = "y", sourcePage = 4))
         assertEquals(4, panel.jump?.page)
+        panel.follow(place)
+        assertTrue(panel.isOpen, "the page can be seen beside it")
+        panel.fitsBeside = false
+        panel.follow(place)
+        assertFalse(panel.isOpen, "it would cover the page")
+    }
+
+    @Test
+    fun `full screen does as the tablet does`() {
+        val place = SyncMessage.Place("nb", "n")
+        val pdf = place.copy(screen = TabletScreen.PDF, sourceSha256 = "y")
+        panel.follow(pdf)
+        assertFalse(panel.isFull)
         panel.toggleFull()
         panel.follow(place)
         assertFalse(panel.isOpen || panel.isFull)
+        panel.follow(place.copy(screen = TabletScreen.NOTEBOOKS))
+        panel.follow(pdf)
+        assertTrue(panel.isOpen && panel.isFull, "as it was when the tablet left it")
+        press(PanelKey.FULL)
+        panel.follow(place)
+        assertTrue(panel.isOpen, "beside the page again")
+        panel.close()
+        panel.follow(pdf)
+        assertFalse(panel.isFull)
     }
 }
