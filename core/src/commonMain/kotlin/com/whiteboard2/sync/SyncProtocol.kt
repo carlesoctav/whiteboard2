@@ -19,13 +19,13 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonClassDiscriminator
 
 /**
- * Whiteboard Sync Protocol v6.
+ * Whiteboard Sync Protocol v7.
  *
  * Text WebSocket frames carry JSON-encoded [SyncMessage] envelopes discriminated by `"type"`.
  * Binary WebSocket frames carry raw `whiteboard.db` SQLite bytes for Android -> Desktop full
  * presync on connect.
  */
-const val WHITEBOARD_PROTOCOL_VERSION = 6
+const val WHITEBOARD_PROTOCOL_VERSION = 7
 const val DEFAULT_SYNC_PORT = 9876
 const val DEFAULT_SOURCE_HTTP_PORT = 9877
 const val DEFAULT_DISCOVERY_PORT = 9878
@@ -338,6 +338,33 @@ sealed interface SyncMessage {
         val pageIndex: Int,
     ) : SyncMessage
 
+    /** Where the tablet is, whole, each time that any of it changes. The desktop goes there too. */
+    @Serializable
+    @SerialName("place")
+    data class Place(
+        @SerialName("notebook_id")
+        val notebookId: String,
+        @SerialName("note_id")
+        val noteId: String,
+        /** Set while the pages of a problem are open. */
+        @SerialName("problem_id")
+        val problemId: String? = null,
+        @SerialName("page_index")
+        val pageIndex: Int = 0,
+        val screen: TabletScreen = TabletScreen.PAGE,
+        /** The problem or explanation on [TabletScreen.ITEMS]. */
+        @SerialName("item_id")
+        val itemId: String? = null,
+        /** The PDF on [TabletScreen.PDF]. */
+        @SerialName("source_sha256")
+        val sourceSha256: String? = null,
+        /** From 0. Null until the PDF is on the screen. */
+        @SerialName("source_page")
+        val sourcePage: Int? = null,
+    ) : SyncMessage {
+        val docId: String get() = problemId ?: noteId
+    }
+
     @Serializable
     @SerialName("clear_page")
     data class ClearPage(
@@ -436,6 +463,22 @@ sealed interface SyncMessage {
         @SerialName("source_sha256")
         val sourceSha256: String,
     ) : SyncMessage
+}
+
+/** What covers the page on the tablet, if anything. */
+@Serializable
+enum class TabletScreen {
+    @SerialName("page")
+    PAGE,
+
+    @SerialName("items")
+    ITEMS,
+
+    @SerialName("pdf")
+    PDF,
+
+    @SerialName("notebooks")
+    NOTEBOOKS,
 }
 
 data class DiscoveredHost(

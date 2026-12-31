@@ -7,6 +7,8 @@ import androidx.compose.runtime.setValue
 import com.whiteboard2.desktop.ui.PanelKey
 import com.whiteboard2.model.Item
 import com.whiteboard2.model.Notebook
+import com.whiteboard2.sync.SyncMessage
+import com.whiteboard2.sync.TabletScreen
 import com.whiteboard2.ui.items.Layer
 import com.whiteboard2.ui.items.Layers
 import com.whiteboard2.ui.items.PdfTarget
@@ -78,6 +80,19 @@ class SidePanelState {
     fun openBook(notebook: Notebook, sha256: String) {
         books[notebook.id] = sha256
         layers = layers.toCanvas().openPdf()
+    }
+
+    /** Shows what the tablet shows over its page. */
+    fun follow(place: SyncMessage.Place) {
+        layers = when (place.screen) {
+            TabletScreen.PAGE, TabletScreen.NOTEBOOKS -> layers.toCanvas()
+            TabletScreen.ITEMS -> layers.toCanvas().copy(top = Layer.ITEMS, itemId = place.itemId)
+            TabletScreen.PDF -> layers.openPdf()
+        }
+        if (!isOpen) isFull = false
+        val sha256 = place.sourceSha256 ?: return
+        books[place.notebookId] = sha256
+        place.sourcePage?.let { if (bookPages[sha256] != it) goTo(sha256, it) }
     }
 
     private fun open(notebook: Notebook, target: PdfTarget) {

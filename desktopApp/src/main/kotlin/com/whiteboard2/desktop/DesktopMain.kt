@@ -1,6 +1,7 @@
 package com.whiteboard2.desktop
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -50,13 +51,17 @@ import com.whiteboard2.desktop.ui.ItemBrowser
 import com.whiteboard2.desktop.ui.ItemsPanel
 import com.whiteboard2.desktop.ui.PageStyle
 import com.whiteboard2.desktop.ui.PanelKey
+import com.whiteboard2.desktop.ui.StartScreen
 import com.whiteboard2.desktop.ui.StrokeRenderCache
 import com.whiteboard2.desktop.ui.WithSidePanel
 import com.whiteboard2.desktop.ui.exportActivePagePng
 import com.whiteboard2.desktop.ui.itemsLabel
 import com.whiteboard2.desktop.ui.showsBook
 import com.whiteboard2.desktop.ui.showsItems
+import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.WbTool
+import com.whiteboard2.sync.SyncConnectionState
+import com.whiteboard2.sync.TabletScreen
 import com.whiteboard2.ui.canvas.CanvasToolbar
 import com.whiteboard2.ui.canvas.DeletePageConfirmModal
 import com.whiteboard2.ui.canvas.ToolbarView
@@ -69,7 +74,6 @@ import com.whiteboard2.ui.notebook.DeletedPagesDialog
 import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardTheme
-import kotlinx.coroutines.delay
 import java.awt.Frame
 import java.awt.Window as AwtWindow
 import java.io.File
@@ -78,6 +82,7 @@ import javax.swing.SwingUtilities
 import javax.swing.filechooser.FileNameExtensionFilter
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
+import kotlinx.coroutines.delay
 
 /** The height of the toolbar with its margins. */
 private val ToolbarSpace = 76.dp
@@ -98,7 +103,6 @@ private fun runApp(instance: SingleInstance) = application {
     val panel = remember { SidePanelState() }
     LaunchedEffect(vm.items) { panel.onItems(vm.items) }
     DisposableEffect(Unit) {
-        vm.start()
         onDispose { vm.shutdown() }
     }
 
@@ -111,7 +115,7 @@ private fun runApp(instance: SingleInstance) = application {
         state = rememberWindowState(size = DpSize(1280.dp, 860.dp)),
         onPreviewKeyEvent = { ev ->
             // Meta belongs to the desktop, never to this app.
-            if (ev.type != KeyEventType.KeyDown || ev.isMetaPressed || showNotebooks || showMirror || showInternetSync || showDeletePageConfirm || panel.isTyping) {
+            if (ev.type != KeyEventType.KeyDown || ev.isMetaPressed || !vm.isShown || showNotebooks || showMirror || showInternetSync || showDeletePageConfirm || panel.isTyping) {
                 return@Window false
             }
             val panelKey = ev.panelKey()
@@ -277,8 +281,28 @@ private fun DesktopWhiteboardApp(
         if (vm.pdfSyncStatus == status) vm.dismissPdfSyncStatus()
     }
 
-    Box(Modifier.fillMaxSize()) {
-        WithSidePanel(
+    // What the tablet shows over its page is shown here too.
+    LaunchedEffect(vm.moved) {
+        val place = vm.moved ?: return@LaunchedEffect
+        panel.follow(place)
+        onShowNotebooksChange(place.screen == TabletScreen.NOTEBOOKS)
+    }
+    val isTabletThere = vm.syncState is SyncConnectionState.Connected
+    LaunchedEffect(isTabletThere) { if (isTabletThere) onShowMirrorChange(false) }
+
+    if (vm.mode == null) {
+        StartScreen(vm.internetSyncConfig?.serverOrigin?.substringAfter("://")) { source ->
+            vm.choose(source)
+            panel.close()
+            onShowNotebooksChange(false)
+            onShowMirrorChange(source == NotebookSource.MIRROR)
+            onShowInternetSyncChange(false)
+        }
+        return
+    }
+
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        if (vm.isShown) WithSidePanel(
             state = panel,
             toolbarSpace = ToolbarSpace,
             panel = {
@@ -335,7 +359,7 @@ private fun DesktopWhiteboardApp(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = if (vm.isActiveSourceReadOnly) "Read-only mirror (writer: ${vm.remoteWriterName})" else "Read-only problem",
+                                text = vm.sourceLabel,
                                 style = MaterialTheme.typography.labelMedium,
                             )
                         }
@@ -353,7 +377,7 @@ private fun DesktopWhiteboardApp(
             }
         }
 
-        CanvasToolbar(
+        if (vm.isShown) CanvasToolbar(
             title = vm.title,
             isVisible = !panel.isFull,
             activeTool = vm.tool,
@@ -382,8 +406,9 @@ private fun DesktopWhiteboardApp(
             onAddPage = { vm.addPage() },
             onRequestDeletePage = { if (!vm.isReadOnly) onShowDeletePageConfirmChange(true) },
             onExportPng = ::saveActivePagePng,
-            onOpenMirror = { onShowMirrorChange(true) },
-            onOpenInternetSync = { onShowInternetSyncChange(true) },
+            // The button of what isn't running leads to the choice.
+            onOpenMirror = { if (vm.mode == NotebookSource.MIRROR) onShowMirrorChange(true) else vm.leave() },
+            onOpenInternetSync = { if (vm.mode == NotebookSource.INTERNET) onShowInternetSyncChange(true) else vm.leave() },
             onToggleTheme = { vm.isDark = !vm.isDark },
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -398,6 +423,7 @@ private fun DesktopWhiteboardApp(
                     panel.toggleBook(vm.items, vm.activeNotebook)
                 },
             ),
+            canEdit = !vm.isActiveSourceReadOnly,
             onMenuOpen = { isToolbarMenuOpen = it },
         )
 
@@ -423,9 +449,6 @@ private fun DesktopWhiteboardApp(
                 onDeleteNote = { nbId, noteId -> vm.deleteNote(nbId, noteId) },
                 onShowDeletedPages = if (vm.canRestorePages) ({ docId, title -> deletedPagesOf = docId to title }) else null,
                 onDismiss = { onShowNotebooksChange(false) },
-                showSourceSwitcher = true,
-                selectedSource = vm.activeSource,
-                onSelectSource = { vm.selectSource(it) },
                 onPickPath = ::pickNotebookFolder,
                 onAddSource = if (vm.canChangeSources) ({ id -> pickPdfs { vm.addSources(id, it) } }) else null,
                 onOpenSource = ::openBook,
@@ -450,7 +473,8 @@ private fun DesktopWhiteboardApp(
             )
         }
 
-        if (showMirror) {
+        val isWaiting = !vm.isShown // Without notes there is nothing behind the window about the connection.
+        if (showMirror || isWaiting && vm.mode == NotebookSource.MIRROR) {
             MirrorToDesktopModal(
                 syncState = vm.syncState,
                 mode = MirrorModalMode.DesktopServer(
@@ -461,11 +485,11 @@ private fun DesktopWhiteboardApp(
                     onRunAdbReverse = { vm.runAdb() },
                     onCopyUrl = { clipboard.setText(AnnotatedString(it)) },
                 ),
-                onDismiss = { onShowMirrorChange(false) },
+                onDismiss = { if (isWaiting) vm.leave() else onShowMirrorChange(false) },
             )
         }
 
-        if (showInternetSync) {
+        if (showInternetSync || isWaiting && vm.mode == NotebookSource.INTERNET) {
             InternetSyncModal(
                 state = vm.internetSyncUiState,
                 callbacks = InternetSyncCallbacks(
@@ -479,7 +503,7 @@ private fun DesktopWhiteboardApp(
                     onSyncNow = { vm.syncInternetNow() },
                     onUnbind = vm::unbindInternetSync,
                 ),
-                onDismiss = { onShowInternetSyncChange(false) },
+                onDismiss = { if (isWaiting) vm.leave() else onShowInternetSyncChange(false) },
             )
         }
 

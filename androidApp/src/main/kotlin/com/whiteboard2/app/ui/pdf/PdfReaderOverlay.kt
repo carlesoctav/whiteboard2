@@ -257,6 +257,8 @@ fun PdfReaderOverlay(
     onSelectPdf: (pdfSha256: String) -> Unit,
     onRemovePdf: (pdfSha256: String) -> Unit,
     onPageOpened: (pdfSha256: String, pageIndex: Int) -> Unit,
+    /** Like [onPageOpened], but at once and not only for a page where the reader stays. */
+    onPageShown: (pdfSha256: String, pageIndex: Int) -> Unit,
     onPasteImage: (InkImage) -> Unit,
     /** Where [onClose] leads, such as "your page". */
     closesTo: String,
@@ -336,6 +338,7 @@ fun PdfReaderOverlay(
                 onRemovePdf(sha256)
             },
             onPageOpened = { pageIndex -> onPageOpened(activePdf.sha256, pageIndex) },
+            onPageShown = { pageIndex -> onPageShown(activePdf.sha256, pageIndex) },
             onPasteImage = onPasteImage,
             closesTo = closesTo,
             onClose = onClose,
@@ -377,6 +380,7 @@ private fun PdfDocumentReader(
     onSelectPdf: (String) -> Unit,
     onRemovePdf: (String) -> Unit,
     onPageOpened: (Int) -> Unit,
+    onPageShown: (Int) -> Unit,
     onPasteImage: (InkImage) -> Unit,
     closesTo: String,
     onClose: () -> Unit,
@@ -425,6 +429,7 @@ private fun PdfDocumentReader(
 
     LaunchedEffect(page, restored) {
         if (!restored) return@LaunchedEffect
+        onPageShown(page)
         delay(SAVE_DELAY_MS)
         onPageOpened(page)
     }

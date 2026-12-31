@@ -273,9 +273,18 @@ class DesktopWhiteboardStore(
     private val devicesDir: Path = root.resolve("devices")
 
     val local: WorkspaceDb
+
+    /** The notes from the server. */
     var device: WorkspaceDb? = null
         private set
     var deviceLabel: String = ""
+        private set
+
+    /**
+     * The notes of the tablet that is mirrored, which only that tablet changes. There is one: another tablet
+     * takes its place. It is apart from [device], or the server would put back what the tablet has just changed.
+     */
+    var mirror: WorkspaceDb? = null
         private set
     var activeSource: NotebookSource = NotebookSource.LOCAL
 
@@ -284,45 +293,68 @@ class DesktopWhiteboardStore(
         val localFile = root.resolve("local.db")
         WorkspaceDb.backUpOlder(localFile)
         local = WorkspaceDb(localFile).also { it.seedIfEmpty() }
-        local.meta(META_LAST_DEVICE_ID)?.let { id ->
-            val file = deviceFile(root, id)
-            if (Files.exists(file)) {
-                device = WorkspaceDb(file)
-                deviceLabel = local.meta(META_LAST_DEVICE_NAME).orEmpty()
-            }
-        }
     }
 
     val active: WorkspaceDb
-        get() = if (activeSource == NotebookSource.ANDROID) device!! else local
+        get() = when (activeSource) {
+            NotebookSource.LOCAL -> local
+            NotebookSource.MIRROR -> mirror!!
+            NotebookSource.INTERNET -> device!!
+        }
 
-    /**
-     * Makes [dbBytes] the mirror. It is converted and read before it takes the place of the current one,
-     * which stays when this throws.
-     */
+    /** Makes [dbBytes] the notes from the server, see [install]. */
     @Synchronized
     fun replaceDeviceDatabase(deviceId: String, deviceName: String, dbBytes: ByteArray) {
         val target = deviceFile(root, deviceId)
+        install(dbBytes, target, device) { device = it }
+        openDevice(target, deviceId, deviceName)
+    }
+
+    /** Makes [dbBytes] the notes of the mirrored tablet, see [install]. */
+    @Synchronized
+    fun replaceMirror(deviceName: String, dbBytes: ByteArray) {
+        val target = deviceFile(root, MIRROR_ID)
+        install(dbBytes, target, mirror) { mirror = it }
+        mirror = WorkspaceDb(target)
+        rememberDevice(MIRROR_ID, deviceName)
+    }
+
+    /** What the tablet had when it was last mirrored. */
+    @Synchronized
+    fun openMirror(): WorkspaceDb? {
+        val file = deviceFile(root, MIRROR_ID)
+        if (mirror == null && Files.exists(file)) mirror = WorkspaceDb(file)
+        return mirror
+    }
+
+    /** What came from the server so far. */
+    @Synchronized
+    fun openDevice(vaultId: String, label: String): WorkspaceDb? =
+        if (Files.exists(deviceFile(root, vaultId))) ensureMirrorDatabase(vaultId, label) else null
+
+    /**
+     * Puts [dbBytes] at [target]. They are converted and read before they take the place of [current], which stays
+     * when this throws.
+     */
+    private fun install(dbBytes: ByteArray, target: Path, current: WorkspaceDb?, onCurrent: (WorkspaceDb?) -> Unit) {
         Files.createDirectories(target.parent)
         val incoming = Path.of("$target.tmp")
         try {
             deleteDatabase(incoming)
             Files.write(incoming, dbBytes, StandardOpenOption.CREATE_NEW)
             WorkspaceDb(incoming).use { it.manifest() }
-            val current = device
             current?.close()
-            device = null
+            onCurrent(null)
             try {
                 deleteLogs(target)
                 Files.move(incoming, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (e: Exception) {
-                device = current?.let { WorkspaceDb(it.file) }
+                onCurrent(current?.let { WorkspaceDb(it.file) })
                 throw e
             }
         } finally {
             deleteDatabase(incoming)
         }
-        openDevice(target, deviceId, deviceName)
     }
 
     private fun openDevice(file: Path, deviceId: String, label: String): WorkspaceDb {
@@ -331,9 +363,14 @@ class DesktopWhiteboardStore(
             device = it
         }
         deviceLabel = label
+        rememberDevice(deviceId, label)
+        return opened
+    }
+
+    /** For the command line, which reads the notes that came last. */
+    private fun rememberDevice(deviceId: String, label: String) {
         local.setMeta(META_LAST_DEVICE_ID, deviceId)
         local.setMeta(META_LAST_DEVICE_NAME, label)
-        return opened
     }
 
     /** Opens or creates an empty mirror database for [vaultId] if no baseline snapshot has been published yet. */
@@ -360,6 +397,7 @@ class DesktopWhiteboardStore(
 
     companion object {
         val DEFAULT_ROOT: Path = Path.of(System.getProperty("user.home"), ".local", "share", "whiteboard2")
+        private const val MIRROR_ID = "mirror"
         private const val META_LAST_DEVICE_ID = "last_device_id"
         private const val META_LAST_DEVICE_NAME = "last_device_name"
 

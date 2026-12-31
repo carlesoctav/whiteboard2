@@ -121,6 +121,7 @@ private fun MenusSample(dark: Boolean) = WhiteboardTheme(darkTheme = dark) {
                     paperTemplate = WbPaperTemplate.RULED,
                     isDark = dark,
                     isExporting = false,
+                    canEdit = true,
                     canDeletePage = true,
                     syncEntries = emptyList(),
                     showStylusControls = true,

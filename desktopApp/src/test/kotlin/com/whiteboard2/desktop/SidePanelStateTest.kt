@@ -5,6 +5,8 @@ import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.Source
+import com.whiteboard2.sync.SyncMessage
+import com.whiteboard2.sync.TabletScreen
 import com.whiteboard2.ui.items.Layer
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -99,5 +101,19 @@ class SidePanelStateTest {
         assertEquals(Layer.PDF to "y", panel.layers.top to panel.book(notebook)?.sha256)
         press(PanelKey.CLOSE)
         assertFalse(panel.isOpen)
+    }
+
+    @Test
+    fun `it shows what the tablet shows`() {
+        val place = SyncMessage.Place("nb", "n")
+        panel.follow(place.copy(screen = TabletScreen.ITEMS, itemId = "b"))
+        assertEquals(Layer.ITEMS to "b", panel.layers.top to panel.shownItem(items)?.id)
+        panel.follow(place.copy(screen = TabletScreen.PDF, sourceSha256 = "y"))
+        assertEquals(Layer.PDF to "y", panel.layers.top to panel.book(notebook)?.sha256)
+        panel.follow(place.copy(screen = TabletScreen.PDF, sourceSha256 = "y", sourcePage = 4))
+        assertEquals(4, panel.jump?.page)
+        panel.toggleFull()
+        panel.follow(place)
+        assertFalse(panel.isOpen || panel.isFull)
     }
 }

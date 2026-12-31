@@ -36,7 +36,6 @@ import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
-import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.Source
 import com.whiteboard2.model.Verdict
 import com.whiteboard2.sync.SyncConnectionState
@@ -327,7 +326,6 @@ class NotebookPageTest {
         fun RichLibrary(
             notebooks: List<Notebook> = richNotebooks,
             openProblem: String? = "p2",
-            showSourceSwitcher: Boolean = true,
         ) = NotebookLibrary(
             notebooks = notebooks,
             activeNotebookId = "a",
@@ -348,22 +346,20 @@ class NotebookPageTest {
             onAddSource = {},
             onOpenSource = { _, _ -> },
             onRemoveSource = { _, _ -> },
-            showSourceSwitcher = showSourceSwitcher,
-            selectedSource = NotebookSource.ANDROID,
             onPickPath = { _, _ -> },
         )
 
         snap("tablet-land-dark.png", 1280, 800, darkTheme = true) { RichLibrary() }
         snap("tablet-land-light.png", 1280, 800, darkTheme = false) { RichLibrary() }
         snap("tablet-port-light.png", 800, 1200, darkTheme = false) { RichLibrary() }
-        snap("phone-list-light.png", 412, 892, darkTheme = false) { RichLibrary(showSourceSwitcher = false) }
+        snap("phone-list-light.png", 412, 892, darkTheme = false) { RichLibrary() }
         snap(
             "phone-detail-dark.png",
             412,
             892,
             darkTheme = true,
             afterRender = { onNodeWithText("Real Analysis").performClick() },
-        ) { RichLibrary(showSourceSwitcher = false) }
+        ) { RichLibrary() }
         snap(
             "phone-problems-dark.png",
             412,
@@ -376,7 +372,7 @@ class NotebookPageTest {
                 onNodeWithText("Problems").performClick()
                 onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Nested compact sets intersection"))
             },
-        ) { RichLibrary(showSourceSwitcher = false) }
+        ) { RichLibrary() }
         snap(
             "phone-newnote-light.png",
             412,
@@ -388,7 +384,7 @@ class NotebookPageTest {
                 onNode(hasScrollToNodeAction()).performScrollToNode(hasText("New note"))
                 onNodeWithText("New note").performClick()
             },
-        ) { RichLibrary(showSourceSwitcher = false) }
+        ) { RichLibrary() }
         snap("tablet-open-quiz-dark.png", 1280, 800, darkTheme = true) {
             NotebookLibrary(
                 notebooks = richNotebooks,
@@ -410,8 +406,6 @@ class NotebookPageTest {
                 onAddSource = {},
                 onOpenSource = { _, _ -> },
                 onRemoveSource = { _, _ -> },
-                showSourceSwitcher = true,
-                selectedSource = NotebookSource.ANDROID,
                 onPickPath = { _, _ -> },
             )
         }

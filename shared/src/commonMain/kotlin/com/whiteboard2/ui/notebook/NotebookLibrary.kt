@@ -54,7 +54,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,9 +61,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -94,7 +90,6 @@ import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.NoteMeta
 import com.whiteboard2.model.NoteType
 import com.whiteboard2.model.Notebook
-import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.Source
 import com.whiteboard2.sync.SyncConnectionState
 import com.whiteboard2.ui.common.InWindowDialog
@@ -150,15 +145,12 @@ fun NotebookLibrary(
     onOpenSource: ((notebookId: String, sourceSha256: String) -> Unit)? = null,
     onRemoveSource: ((notebookId: String, sourceSha256: String) -> Unit)? = null,
     isImportingSource: Boolean = false,
-    showSourceSwitcher: Boolean = false,
-    selectedSource: NotebookSource = NotebookSource.LOCAL,
-    onSelectSource: (NotebookSource) -> Unit = {},
     onPickPath: ((currentPath: String, onPicked: (String) -> Unit) -> Unit)? = null,
     readOnly: Boolean = false,
 ) {
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
     // Null means "nothing picked yet": the wide layout then shows the open notebook.
-    var browsedId by remember(selectedSource) { mutableStateOf<String?>(null) }
+    var browsedId by remember { mutableStateOf<String?>(null) }
 
     PlatformBackHandler(onBack = onDismiss)
 
@@ -189,9 +181,6 @@ fun NotebookLibrary(
                     onBack = if (showingDetailOnly) ({ browsedId = null }) else onDismiss,
                     onNewNotebook = { dialog = LibraryDialog.NewNotebook },
                 )
-                if (showSourceSwitcher) {
-                    SourceSwitcher(selectedSource, onSelectSource)
-                }
 
                 val list: @Composable (Modifier) -> Unit = { modifier ->
                     NotebookList(
@@ -420,25 +409,6 @@ private fun SyncStatus(syncState: SyncConnectionState, modifier: Modifier = Modi
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SourceSwitcher(selected: NotebookSource, onSelect: (NotebookSource) -> Unit) {
-    val sources = NotebookSource.entries
-    SingleChoiceSegmentedButtonRow(
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).widthIn(max = 288.dp).fillMaxWidth(),
-    ) {
-        sources.forEachIndexed { index, source ->
-            SegmentedButton(
-                selected = selected == source,
-                onClick = { onSelect(source) },
-                shape = SegmentedButtonDefaults.itemShape(index = index, count = sources.size),
-            ) {
-                Text(source.label)
-            }
-        }
     }
 }
 

@@ -253,13 +253,16 @@ data class NotebookManifest(
     val activeNoteId: String = "",
 )
 
-@Serializable
-enum class NotebookSource(val dbValue: String, val label: String) {
-    @SerialName("local")
-    LOCAL("local", "Local"),
+/** Whose notes the desktop shows. */
+enum class NotebookSource {
+    /** Its own. Only in builds with `-PenableLocal=true`. */
+    LOCAL,
 
-    @SerialName("android")
-    ANDROID("android", "Android"),
+    /** Those of the tablet, straight from it. */
+    MIRROR,
+
+    /** Those of the tablet, from the server. */
+    INTERNET,
 }
 
 data class InkSwatch(

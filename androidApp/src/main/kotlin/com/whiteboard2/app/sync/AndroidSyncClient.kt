@@ -52,7 +52,7 @@ private class PendingPointBatch(
 )
 
 /**
- * OkHttp WebSocket client for Whiteboard Sync Protocol v5.
+ * OkHttp WebSocket client for Whiteboard Sync Protocol.
  *
  * On every open it sends `Hello` followed by ONE binary frame holding the whole `whiteboard.db`
  * (from [dbBytesProvider]) so the desktop mirrors every notebook, note, item, page and stroke bit-for-bit.

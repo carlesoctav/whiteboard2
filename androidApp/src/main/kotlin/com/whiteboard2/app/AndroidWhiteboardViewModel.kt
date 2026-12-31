@@ -130,7 +130,14 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
         cacheDir = application.cacheDir,
         store = store,
         deviceName = Build.MODEL,
-        onManifestUpdated = { refresh() },
+        onManifestUpdated = {
+            refresh()
+            // The desktop that mirrors this tablet doesn't listen to the hub itself.
+            viewModelScope.launch {
+                readNotes {}
+                syncClient.sendDatabaseSnapshot()
+            }
+        },
         onToast = { msg ->
             _pdfTransferToasts.trySend(msg)
         },
@@ -218,6 +225,7 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
             syncClient.connectedEvents.collect {
                 pushWorkspaceSync(readNotes { store.loadManifest() })
                 resyncDocument()
+                place?.let(syncClient::send)
             }
         }
 
@@ -232,6 +240,14 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
                 }
             }
         }
+    }
+
+    /** Where the user is, also for a desktop that connects later. */
+    private var place: SyncMessage.Place? = null
+
+    fun showPlace(place: SyncMessage.Place) {
+        this.place = place
+        syncClient.send(place)
     }
 
     fun attachCanvas(view: InkCanvasView) {
@@ -959,6 +975,7 @@ class AndroidWhiteboardViewModel(application: Application, private val notes: No
             is SyncMessage.Ping,
             is SyncMessage.Pong,
             is SyncMessage.OpenQalc,
+            is SyncMessage.Place,
             -> Unit
         }
     }

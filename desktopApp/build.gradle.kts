@@ -14,6 +14,20 @@ sourceSets.main {
     resources.srcDir("../androidApp/src/main/assets")
 }
 
+/** Notebooks of this computer itself are only in builds with `-PenableLocal=true`. */
+val buildFlags = tasks.register("generateBuildFlags") {
+    val enableLocal = providers.gradleProperty("enableLocal").map { it.toBoolean() }.orElse(false)
+    val target = layout.buildDirectory.dir("generated/buildFlags")
+    inputs.property("enableLocal", enableLocal)
+    outputs.dir(target)
+    doLast {
+        target.get().file("BuildFlags.kt").asFile.writeText(
+            "package com.whiteboard2.desktop\n\ninternal object BuildFlags {\n    val ENABLE_LOCAL: Boolean = ${enableLocal.get()}\n}\n",
+        )
+    }
+}
+kotlin.sourceSets.main { kotlin.srcDir(buildFlags) }
+
 /** The name that JavaFX has for this computer. */
 val javafxPlatform = run {
     val os = System.getProperty("os.name").lowercase()

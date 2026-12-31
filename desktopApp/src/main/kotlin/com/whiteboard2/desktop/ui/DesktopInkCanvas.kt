@@ -1,7 +1,9 @@
 package com.whiteboard2.desktop.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -36,8 +38,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke as DrawStroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -48,7 +50,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.Canvas
 import androidx.ink.strokes.Stroke
 import com.whiteboard2.desktop.DesktopWhiteboardViewModel
 import com.whiteboard2.desktop.RemoteStroke
@@ -77,6 +78,8 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.launch
 import org.jetbrains.skia.Image as SkiaImage
 
 private const val ERASER_RADIUS = 12f
@@ -319,6 +322,10 @@ private fun PageCanvas(
     }
 }
 
+/** How far to scroll for ink at [y] to be in the middle of a view that is [height] high. 0 when it is well in view. */
+internal fun scrollToInk(y: Float, height: Float): Float =
+    if (y in 0f..height * 0.85f) 0f else y - height / 2
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, modifier: Modifier = Modifier) {
@@ -362,6 +369,22 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
 
     BoxWithConstraints(modifier.background(MaterialTheme.colorScheme.background)) {
         val scale = with(LocalDensity.current) { ((constraints.maxWidth - 48.dp.toPx()) / PORTRAIT_SHEET_WIDTH).coerceIn(0.3f, 1.6f) }
+        // Ink that the tablet writes outside the visible part comes into view.
+        val currentScale by rememberUpdatedState(scale)
+        LaunchedEffect(listState) {
+            snapshotFlow { vm.remoteStrokes.values.lastOrNull()?.takeIf { it.docId == vm.activeDocId } }
+                .filterNotNull()
+                .collect { stroke ->
+                    val layout = listState.layoutInfo
+                    val page = layout.visibleItemsInfo.firstOrNull { it.index == stroke.pageIndex } ?: return@collect
+                    val distance = scrollToInk(page.offset + stroke.points.last().y * currentScale, layout.viewportEndOffset.toFloat())
+                    if (distance == 0f) return@collect
+                    programmaticScroll = true
+                    // On its own, so that a hand on the wheel stops this scroll and not the next ones.
+                    launch { listState.animateScrollBy(distance) }.join()
+                    programmaticScroll = false
+                }
+        }
         LazyColumn(
             state = listState,
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -370,7 +393,7 @@ fun DesktopInkCanvas(vm: DesktopWhiteboardViewModel, cache: StrokeRenderCache, m
             modifier = Modifier.matchParentSize(),
         ) {
             itemsIndexed(vm.document.pages, key = { _, p -> p.id }) { index, page ->
-                val remote = if (vm.activeSource == NotebookSource.ANDROID) {
+                val remote = if (vm.activeSource == NotebookSource.MIRROR) {
                     vm.remoteStrokes.values.filter { it.docId == vm.activeDocId && it.pageIndex == index }
                 } else {
                     emptyList()

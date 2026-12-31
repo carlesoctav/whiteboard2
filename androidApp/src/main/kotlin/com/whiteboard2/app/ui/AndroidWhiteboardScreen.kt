@@ -142,6 +142,9 @@ fun AndroidWhiteboardScreen(
     var showPenConfigModal by remember { mutableStateOf(false) }
     var layers by remember { mutableStateOf(Layers()) }
     var pdfTarget by remember { mutableStateOf<PdfTarget?>(null) }
+    var pdfPage by remember { mutableStateOf<ShownPdfPage?>(null) }
+    /** The note or problem that [activePageIndex] is about. */
+    var canvasDocId by remember { mutableStateOf<String?>(null) }
     var isImportingPdf by remember { mutableStateOf(false) }
     // Saved because Android may recreate the activity while the file picker is open.
     var pdfImportNotebookId by rememberSaveable { mutableStateOf("") }
@@ -223,6 +226,7 @@ fun AndroidWhiteboardScreen(
     }
 
     fun refreshCanvasCounters(canvas: InkCanvasView) {
+        canvasDocId = viewModel.shownDocId
         activePageIndex = canvas.activePageIndex()
         pageCount = canvas.pageCount()
         paperTemplate = canvas.activePaperTemplate()
@@ -266,6 +270,9 @@ fun AndroidWhiteboardScreen(
     LaunchedEffect(canvasViewRef, hasItems) { canvasViewRef?.swipeUpLabel = if (hasItems) "Items" else "Sources" }
     LaunchedEffect(uiState.activeNoteId, hasItems) { if (hasItems) prepareItems(context) }
     LaunchedEffect(uiState.items) { layers = layers.without(uiState.items) }
+
+    val place = tabletPlace(uiState, canvasDocId, activePageIndex, layers, pdfPage)
+    LaunchedEffect(place) { place?.let(viewModel::showPlace) }
 
     // Apply inbound real-time sync deltas directly to InkCanvasView
     LaunchedEffect(canvasViewRef) {
@@ -1117,6 +1124,7 @@ fun AndroidWhiteboardScreen(
                     onPageOpened = { sha256, pageIndex ->
                         viewModel.recordSourcePageOpened(activeNotebook.id, sha256, pageIndex)
                     },
+                    onPageShown = { sha256, pageIndex -> pdfPage = ShownPdfPage(sha256, pageIndex) },
                     onPasteImage = { image ->
                         val canvas = canvasViewRef
                         if (canvas != null) {

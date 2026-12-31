@@ -113,7 +113,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     var networkError by mutableStateOf<String?>(null)
         private set
 
-    /** Set while looking at a problem or at a read-only mirror, which must not change the database. */
+    /** Set while looking at a problem or at the notes of the tablet, which must not change the database. */
     private var view by mutableStateOf<View?>(null)
 
     fun dismissQalcError() {
@@ -137,46 +137,69 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     private val pdfsDir = root.resolve("pdfs").toFile()
     private val inFlightPdfRequests = HashSet<String>()
 
-    private val server = DesktopSyncServer(
-        onDatabase = { id, name, bytes ->
-            var failure: Exception? = null
-            SwingUtilities.invokeAndWait {
-                try {
-                    store.replaceDeviceDatabase(id, name, bytes)
-                    onDeviceDatabaseLoaded(name)
-                } catch (e: UnsupportedDatabaseException) {
-                    failure = e
-                } catch (e: Exception) {
-                    failure = IllegalStateException("The notes from \"$name\" can't be read: ${e.message}", e)
-                }
-            }
-            failure?.let { throw it }
-        },
-        onSyncMessage = { msg -> SwingUtilities.invokeLater { onRemoteMessage(msg) } },
-        onState = { st ->
-            SwingUtilities.invokeLater {
-                syncState = st
-                if (st is SyncConnectionState.Disconnected) {
-                    inFlightPdfRequests.clear()
-                }
-            }
-        },
-    )
+    /** The network that the tablet connects to. It is only there while the tablet is mirrored. */
+    private var wifi: Wifi? = null
 
-    private val pdfHttpServer = PdfHttpServer(
-        pdfsDir = pdfsDir,
-        onPdfTransferStarted = {
-            SwingUtilities.invokeLater { pdfSyncStatus = "Syncing source..." }
-        },
-        onPdfReceived = { sha256 ->
-            SwingUtilities.invokeLater {
-                inFlightPdfRequests.remove(sha256)
-                pdfSyncStatus = "Source synced"
-            }
-        },
-    )
+    private inner class Wifi {
+        val server = DesktopSyncServer(
+            onDatabase = { _, name, bytes ->
+                var failure: Exception? = null
+                SwingUtilities.invokeAndWait {
+                    if (wifi !== this) return@invokeAndWait // The user has just left.
+                    try {
+                        store.replaceMirror(name, bytes)
+                        onMirrorLoaded(name)
+                    } catch (e: UnsupportedDatabaseException) {
+                        failure = e
+                    } catch (e: Exception) {
+                        failure = IllegalStateException("The notes from \"$name\" can't be read: ${e.message}", e)
+                    }
+                }
+                failure?.let { throw it }
+            },
+            onSyncMessage = { msg -> SwingUtilities.invokeLater { if (wifi === this) onRemoteMessage(msg) } },
+            onState = { st ->
+                SwingUtilities.invokeLater {
+                    if (wifi !== this) return@invokeLater
+                    syncState = st
+                    if (st is SyncConnectionState.Disconnected) {
+                        inFlightPdfRequests.clear()
+                    }
+                }
+            },
+        )
 
-    private val beacon = LanDiscoveryBeacon()
+        private val pdfHttpServer = PdfHttpServer(
+            pdfsDir = pdfsDir,
+            onPdfTransferStarted = {
+                SwingUtilities.invokeLater { pdfSyncStatus = "Syncing source..." }
+            },
+            onPdfReceived = { sha256 ->
+                SwingUtilities.invokeLater {
+                    inFlightPdfRequests.remove(sha256)
+                    pdfSyncStatus = "Source synced"
+                }
+            },
+        )
+
+        private val beacon = LanDiscoveryBeacon()
+
+        fun open() {
+            server.start()
+            try {
+                pdfHttpServer.start()
+                beacon.start()
+            } catch (e: IOException) {
+                networkError = "Another program uses the network port of 2Sigma, so your tablet can't connect. (${e.message})"
+            }
+        }
+
+        fun close() {
+            beacon.stop()
+            pdfHttpServer.stop()
+            server.stop(200)
+        }
+    }
 
     private val internetSyncClient: InternetSyncClient = InternetSyncClient(
         store = store,
@@ -189,9 +212,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
                 val cfg = internetSyncClient.config
                 if (cfg != null) {
                     deviceLabel = cfg.writerDeviceName.ifBlank { cfg.writerDeviceId.ifBlank { "Remote Writer" } }
-                    if (activeSource == NotebookSource.ANDROID) {
-                        reload()
-                    }
+                    if (activeSource == NotebookSource.INTERNET) reload() else if (mode == NotebookSource.INTERNET) show(NotebookSource.INTERNET)
                 }
             }
         },
@@ -200,23 +221,20 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     val internetSyncConfig: InternetSyncConfig?
         get() = internetSyncClient.config
 
-    val isRemoteMirrorReadOnly: Boolean
-        get() {
-            val role = internetSyncConfig?.role ?: return false
-            return role == DeviceRole.READER || role == DeviceRole.SERVICE_READER
-        }
+    /** The tablet writes, and this computer reads. */
+    val isActiveSourceReadOnly: Boolean get() = activeSource != NotebookSource.LOCAL
 
-    val isActiveSourceReadOnly: Boolean
-        get() = activeSource == NotebookSource.ANDROID && isRemoteMirrorReadOnly
-
-    /** Problems are solved on the tablet. Here they can only be read. */
+    /** Problems are solved on the tablet too. */
     val isReadOnly: Boolean
         get() = isActiveSourceReadOnly || activeProblemId != null
 
-    val remoteWriterName: String
-        get() = internetSyncConfig?.writerDeviceName?.ifBlank { null }
-            ?: internetSyncConfig?.writerDeviceId?.ifBlank { null }
-            ?: deviceLabel.ifBlank { "Remote" }
+    /** What the notes on the screen are, for the reader. */
+    val sourceLabel: String
+        get() = when (mode) {
+            NotebookSource.MIRROR -> if (syncState is SyncConnectionState.Connected) "Following ${deviceLabel.ifBlank { "your tablet" }}" else "Waiting for your tablet"
+            NotebookSource.INTERNET -> if (internetSyncUiState.isConnected) "From the internet" else "From the internet, offline"
+            else -> "Only for reading"
+        }
 
     val effectiveSyncState: SyncConnectionState
         get() = when {
@@ -259,32 +277,55 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         reload()
     }
 
-    /** Opens the network: Wi-Fi mirroring and the server that this computer is paired with. */
-    fun start() {
-        server.start()
-        try {
-            pdfHttpServer.start()
-            beacon.start()
-        } catch (e: IOException) {
-            networkError = "Another program uses the network port of 2Sigma, so your tablet can't connect over Wi-Fi. (${e.message})"
-        }
-        internetSyncClient.config?.let { cfg ->
-            internetSyncUiState = buildInternetUiState(
-                config = cfg,
-                sseConnected = false,
-                statusText = "Connecting...",
-                error = null,
-                devices = emptyList(),
-            )
-            internetSyncClient.startIfPaired()
+    /** What the user chose at the start. Null while they are asked. Never two at once: they would undo each other. */
+    var mode by mutableStateOf<NotebookSource?>(null)
+        private set
+
+    /** False until there are notes, for example before the tablet connects for the first time. */
+    val isShown: Boolean get() = mode != null && mode == activeSource
+
+    fun choose(source: NotebookSource) {
+        leave()
+        mode = source
+        when (source) {
+            NotebookSource.LOCAL -> show(source)
+            NotebookSource.MIRROR -> {
+                if (store.openMirror() != null) show(source)
+                wifi = Wifi().also { it.open() }
+            }
+            NotebookSource.INTERNET -> internetSyncClient.config?.let { cfg ->
+                internetSyncUiState = buildInternetUiState(
+                    config = cfg,
+                    sseConnected = false,
+                    statusText = "Connecting...",
+                    error = null,
+                    devices = emptyList(),
+                )
+                if (store.openDevice(cfg.vaultId, cfg.writerDeviceName) != null) show(source)
+                internetSyncClient.startIfPaired()
+            }
         }
     }
 
-    fun shutdown() {
+    /** Back to the question at the start. */
+    fun leave() {
+        closeNetwork()
+        mode = null
+        syncState = SyncConnectionState.Disconnected()
+        networkError = null
+        place = null
+        moved = null
+        show(NotebookSource.LOCAL)
+    }
+
+    fun shutdown() = closeNetwork()
+
+    private fun closeNetwork() {
         internetSyncClient.stop()
-        beacon.stop()
-        pdfHttpServer.stop()
-        server.stop(200)
+        wifi?.let { open ->
+            wifi = null
+            open.close()
+        }
     }
 
     // ---- internet sync actions --------------------------------------------------------------
@@ -336,8 +377,8 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
 
     fun unbindInternetSync() {
         internetSyncClient.unpair()
-        view = null
         internetSyncUiState = InternetSyncUiState()
+        leave()
     }
 
     fun pairInternetSync(token: String) {
@@ -349,11 +390,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
                 internetSyncClient.startSseLoop()
                 SwingUtilities.invokeLater {
                     deviceLabel = cfg.writerDeviceName.ifBlank { cfg.writerDeviceId.ifBlank { "Remote Writer" } }
-                    if (store.device != null) {
-                        store.activeSource = NotebookSource.ANDROID
-                        view = null
-                        reload()
-                    }
+                    if (mode == NotebookSource.INTERNET && store.device != null) show(NotebookSource.INTERNET)
                     internetSyncUiState = buildInternetUiState(
                         config = internetSyncClient.config,
                         sseConnected = true,
@@ -431,7 +468,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
                 internetSyncClient.pullOnce(downloadBaselineIfMissing = true)
                 val devices = runCatching { internetSyncClient.listDevices().devices }.getOrDefault(emptyList())
                 SwingUtilities.invokeLater {
-                    if (activeSource == NotebookSource.ANDROID) reload()
+                    if (activeSource == NotebookSource.INTERNET) reload()
                     internetSyncUiState = buildInternetUiState(
                         config = internetSyncClient.config,
                         sseConnected = internetSyncUiState.isConnected,
@@ -540,8 +577,11 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
 
     // ---- loading ----------------------------------------------------------------------------
 
-    private fun db(source: NotebookSource): WorkspaceDb =
-        if (source == NotebookSource.ANDROID) store.device!! else store.local
+    private fun db(source: NotebookSource): WorkspaceDb = when (source) {
+        NotebookSource.LOCAL -> store.local
+        NotebookSource.MIRROR -> store.mirror!!
+        NotebookSource.INTERNET -> store.device!!
+    }
 
     private fun reload() {
         val loaded = store.active.manifest()
@@ -569,8 +609,8 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         manifest = store.active.manifest()
     }
 
-    fun selectSource(source: NotebookSource) {
-        if (source == NotebookSource.ANDROID && store.device == null) return
+    /** Its database must be open. */
+    internal fun show(source: NotebookSource) {
         store.activeSource = source
         view = null
         reload()
@@ -585,7 +625,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         view = null
         store.active.apply(WbOpPayload.SetActiveState(activeNotebookId = notebookId, activeNoteId = noteId))
         reload()
-        sendIfAndroid(SyncMessage.SelectNote(notebookId, noteId))
     }
 
     fun selectProblem(notebookId: String, problem: ItemMeta) = selectProblem(notebookId, problem.id)
@@ -605,8 +644,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         val trimmed = workDir.trim()
         store.active.createNotebook(nbId, name, color, trimmed)
         store.active.createNote(noteId, nbId, DEFAULT_NOTE_NAME)
-        sendIfAndroid(SyncMessage.CreateNotebook(nbId, name, color, trimmed))
-        sendIfAndroid(SyncMessage.CreateNote(noteId, nbId, DEFAULT_NOTE_NAME))
         selectNote(nbId, noteId)
     }
 
@@ -615,21 +652,18 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         val trimmed = workDir.trim()
         store.active.setNotebookPath(notebookId, trimmed)
         manifest = store.active.manifest()
-        sendIfAndroid(SyncMessage.SetNotebookPath(notebookId, trimmed))
     }
 
     fun createNote(notebookId: String, name: String, type: NoteType) {
         if (isActiveSourceReadOnly) return
         val noteId = WorkspaceDb.newId("note")
         store.active.createNote(noteId, notebookId, name, type)
-        sendIfAndroid(SyncMessage.CreateNote(noteId, notebookId, name, type))
         selectNote(notebookId, noteId)
     }
 
     fun deleteNotebook(notebookId: String) {
         if (isActiveSourceReadOnly) return
         store.active.apply(WbOpPayload.DeleteNotebook(notebookId, now()))
-        sendIfAndroid(SyncMessage.DeleteNotebook(notebookId))
         store.active.seedIfEmpty()
         reload()
     }
@@ -637,7 +671,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     fun deleteNote(notebookId: String, noteId: String) {
         if (isActiveSourceReadOnly) return
         store.active.apply(WbOpPayload.DeleteNote(noteId, now()))
-        sendIfAndroid(SyncMessage.DeleteNote(notebookId, noteId))
         reload()
     }
 
@@ -840,10 +873,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         }
     }
 
-    private fun sendIfAndroid(msg: SyncMessage) {
-        if (activeSource == NotebookSource.ANDROID) server.sendToTablet(msg)
-    }
-
     private fun record(edit: Edit) {
         val h = histories.getOrPut(edit.pageId) { PageHistory() }
         h.undo.addLast(edit)
@@ -858,7 +887,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         val page = document.pages[pageIndex]
         applyAddStrokes(activeSource, activeDocId, pageIndex, listOf(stroke))
         record(Edit(page.id, listOf(stroke), emptyList()))
-        sendIfAndroid(SyncMessage.AddStrokes(activeDocId, pageIndex, listOf(SyncStroke.fromWbStroke(stroke))))
     }
 
     fun eraseStrokes(pageIndex: Int, ids: Set<String>) {
@@ -867,7 +895,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         val removed = page.strokes.filter { it.id in ids }
         applyEraseStrokes(activeSource, activeDocId, pageIndex, ids)
         record(Edit(page.id, emptyList(), removed))
-        sendIfAndroid(SyncMessage.EraseStrokes(activeDocId, pageIndex, ids.toList()))
     }
 
     private fun applyEdit(edit: Edit, forward: Boolean) {
@@ -877,11 +904,9 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         if (toRemove.isNotEmpty()) {
             val ids = toRemove.map { it.id }.toSet()
             applyEraseStrokes(activeSource, activeDocId, pageIndex, ids)
-            sendIfAndroid(SyncMessage.EraseStrokes(activeDocId, pageIndex, ids.toList()))
         }
         if (toAdd.isNotEmpty()) {
             applyAddStrokes(activeSource, activeDocId, pageIndex, toAdd)
-            sendIfAndroid(SyncMessage.AddStrokes(activeDocId, pageIndex, toAdd.map(SyncStroke::fromWbStroke)))
         }
     }
 
@@ -908,7 +933,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         val pageId = newPageId()
         val bg = activePage.background
         applyAddPage(activeSource, activeDocId, pageId, bg)
-        sendIfAndroid(SyncMessage.AddPage(activeDocId, pageId, bg))
         setActivePage(document.pages.lastIndex)
     }
 
@@ -917,7 +941,6 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         val i = activePageIndex
         histories.remove(activePage.id)
         applyDeletePage(activeSource, activeDocId, i)
-        sendIfAndroid(SyncMessage.DeletePage(activeDocId, i))
         historyTick++
     }
 
@@ -931,14 +954,12 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
             return
         }
         applySelectPage(activeSource, activeDocId, i)
-        sendIfAndroid(SyncMessage.SelectPage(activeDocId, i))
     }
 
     fun cyclePaper() {
         if (isReadOnly) return
         val bg = activePage.background.next()
         applySetBackground(activeSource, activeDocId, bg)
-        sendIfAndroid(SyncMessage.SetBackground(activeDocId, activePageIndex, bg))
     }
 
     val strokeColorHex: String get() = INK_PALETTE[swatchIndex].hexFor(!isDark)
@@ -954,17 +975,62 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
 
     // ---- sync callbacks (WebSocket thread) --------------------------------------------------
 
-    private fun onDeviceDatabaseLoaded(deviceName: String) {
+    /** Where the tablet is. */
+    private var place: SyncMessage.Place? = null
+
+    /** Set when the tablet shows something else over its page, for the window to do the same. */
+    var moved by mutableStateOf<SyncMessage.Place?>(null)
+        private set
+
+    /** The latest changes of ink with their time, see [onMirrorLoaded]. */
+    private val latestInk = ArrayDeque<Pair<Long, SyncMessage>>()
+
+    internal fun onMirrorLoaded(deviceName: String) {
         deviceLabel = deviceName
-        store.activeSource = NotebookSource.ANDROID
+        // The tablet reads its database a moment before it sends it. What was written in between came already.
+        latestInk.removeAll { (at, _) -> at < now() - INK_KEPT_MS }
+        latestInk.forEach { (_, ink) -> applyInk(ink) }
+        store.activeSource = NotebookSource.MIRROR
         view = null
         reload()
+        place?.let(::goTo)
         inFlightPdfRequests.clear()
         requestMissingSources()
     }
 
+    /** The user can look around here, until the tablet moves on. */
+    private fun follow(next: SyncMessage.Place) {
+        val before = place
+        place = next
+        if (activeSource != NotebookSource.MIRROR) return
+        goTo(next)
+        fun over(place: SyncMessage.Place?) = place?.copy(notebookId = "", noteId = "", problemId = null, pageIndex = 0)
+        if (over(before) != over(next)) moved = next
+    }
+
+    private fun goTo(place: SyncMessage.Place) {
+        if (view == null || activeNoteId != place.noteId || activeProblemId != place.problemId) {
+            view = View(place.notebookId, place.noteId, place.problemId, place.pageIndex)
+            reload()
+        } else {
+            setActivePage(place.pageIndex)
+        }
+    }
+
+    private fun applyInk(msg: SyncMessage) = when (msg) {
+        is SyncMessage.AddStrokes -> applyAddStrokes(NotebookSource.MIRROR, msg.docId, msg.pageIndex, msg.strokes.map(SyncStroke::toWbStroke))
+        is SyncMessage.EraseStrokes -> applyEraseStrokes(NotebookSource.MIRROR, msg.docId, msg.pageIndex, msg.strokeIds.toSet())
+        else -> Unit
+    }
+
+    private fun keepInk(msg: SyncMessage) {
+        val now = now()
+        latestInk.addLast(now to msg)
+        while (latestInk.first().first < now - INK_KEPT_MS) latestInk.removeFirst()
+    }
+
     private fun requestMissingSources() {
-        val deviceDb = store.device ?: return
+        val deviceDb = store.mirror ?: return
         pdfsDir.mkdirs()
         val m = deviceDb.manifest()
         val notebooks = m.notebooks.sortedByDescending { it.id == m.activeNotebookId }
@@ -977,33 +1043,42 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
                 val target = File(pdfsDir, "$sha.pdf")
                 if (!target.exists() && sha !in inFlightPdfRequests) {
                     inFlightPdfRequests.add(sha)
-                    server.sendToTablet(SyncMessage.RequestSource(nb.id, sha))
+                    wifi?.server?.sendToTablet(SyncMessage.RequestSource(nb.id, sha))
                 }
             }
         }
     }
 
     internal fun onRemoteMessage(msg: SyncMessage) {
-        val src = NotebookSource.ANDROID
-        val device = store.device ?: return
+        val src = NotebookSource.MIRROR
+        val device = store.mirror ?: return
         when (msg) {
+            is SyncMessage.Place -> follow(msg)
             is SyncMessage.SelectNote -> {
                 device.apply(WbOpPayload.SetActiveState(activeNotebookId = msg.notebookId, activeNoteId = msg.noteId))
                 if (activeSource == src && view == null) reload()
             }
-            is SyncMessage.StrokeBegin -> remoteStrokes = remoteStrokes + (
-                msg.strokeId to RemoteStroke(
-                    msg.docId, msg.pageIndex, msg.tool, msg.color, msg.size, listOf(msg.point.toWbPoint()),
-                )
-                )
+            is SyncMessage.StrokeBegin -> {
+                remoteStrokes = remoteStrokes + (
+                    msg.strokeId to RemoteStroke(
+                        msg.docId, msg.pageIndex, msg.tool, msg.color, msg.size, listOf(msg.point.toWbPoint()),
+                    )
+                    )
+                // Someone who looked around here wants to see what is written now.
+                place?.takeIf { activeSource == src && it.docId == msg.docId }?.let { goTo(it.copy(pageIndex = msg.pageIndex)) }
+            }
             is SyncMessage.StrokePoints -> remoteStrokes[msg.strokeId]?.let { s ->
                 remoteStrokes = remoteStrokes + (msg.strokeId to s.copy(points = s.points + msg.points.map(SyncPoint::toWbPoint)))
             }
             is SyncMessage.AddStrokes -> {
-                applyAddStrokes(src, msg.docId, msg.pageIndex, msg.strokes.map(SyncStroke::toWbStroke))
+                applyInk(msg)
+                keepInk(msg)
                 remoteStrokes = remoteStrokes.filterKeys { it !in msg.strokes.map(SyncStroke::id) }
             }
-            is SyncMessage.EraseStrokes -> applyEraseStrokes(src, msg.docId, msg.pageIndex, msg.strokeIds.toSet())
+            is SyncMessage.EraseStrokes -> {
+                applyInk(msg)
+                keepInk(msg)
+            }
             is SyncMessage.AddPage -> applyAddPage(src, msg.docId, msg.pageId, msg.background)
             is SyncMessage.DeletePage -> applyDeletePage(src, msg.docId, msg.pageIndex)
             is SyncMessage.SelectPage -> applySelectPage(src, msg.docId, msg.pageIndex)
@@ -1031,7 +1106,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
                 val error = QalcLauncher.open(deviceLabel, msg.notebookName, msg.noteName, msg.pageIndex, resolvedPath)
                 if (error != null) {
                     qalcError = error
-                    server.sendToTablet(SyncMessage.QalcError(error))
+                    wifi?.server?.sendToTablet(SyncMessage.QalcError(error))
                 } else {
                     qalcError = null
                 }
@@ -1042,6 +1117,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     }
 
     companion object {
+        private const val INK_KEPT_MS = 5_000L
         private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
             .withZone(ZoneId.systemDefault())
 

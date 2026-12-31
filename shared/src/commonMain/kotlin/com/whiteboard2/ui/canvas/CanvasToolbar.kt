@@ -165,6 +165,8 @@ fun CanvasToolbar(
     onTogglePenOnly: () -> Unit = {},
     onOpenPenConfig: () -> Unit = {},
     views: List<ToolbarView> = emptyList(),
+    /** False leaves out everything that changes the note. */
+    canEdit: Boolean = true,
     onMenuOpen: (Boolean) -> Unit = {},
 ) {
     val extended = LocalWhiteboardColors.current
@@ -233,52 +235,54 @@ fun CanvasToolbar(
                     modifier = if (scrolls) Modifier else Modifier.weight(1f, fill = false),
                 )
 
-                ToolbarPill {
-                    ToolbarButton(
-                        icon = Icons.Rounded.Edit,
-                        label = "Pen",
-                        size = buttonSize,
-                        selected = activeTool == WbTool.PEN,
-                        onClick = { onSelectTool(WbTool.PEN) },
-                    )
-                    ToolbarButton(
-                        icon = Icons.Rounded.BorderColor,
-                        label = "Highlighter",
-                        size = buttonSize,
-                        selected = activeTool == WbTool.HIGHLIGHTER,
-                        onClick = { onSelectTool(WbTool.HIGHLIGHTER) },
-                    )
-                    ToolbarButton(
-                        icon = Icons.Rounded.AutoFixOff,
-                        label = "Eraser",
-                        size = buttonSize,
-                        selected = activeTool == WbTool.ERASER,
-                        onClick = { onSelectTool(WbTool.ERASER) },
-                    )
-                    InkStyleButton(
-                        activeSwatchIndex = activeSwatchIndex,
-                        activeSizeIndex = activeSizeIndex,
-                        isDark = isDark,
-                        size = buttonSize,
-                        onSelectSwatch = onSelectSwatch,
-                        onSelectSize = onSelectSize,
-                        menu = inkMenu,
-                    )
-                    PillDivider()
-                    ToolbarButton(
-                        icon = Icons.AutoMirrored.Rounded.Undo,
-                        label = "Undo",
-                        size = buttonSize,
-                        enabled = canUndo,
-                        onClick = onUndo,
-                    )
-                    ToolbarButton(
-                        icon = Icons.AutoMirrored.Rounded.Redo,
-                        label = "Redo",
-                        size = buttonSize,
-                        enabled = canRedo,
-                        onClick = onRedo,
-                    )
+                if (canEdit) {
+                    ToolbarPill {
+                        ToolbarButton(
+                            icon = Icons.Rounded.Edit,
+                            label = "Pen",
+                            size = buttonSize,
+                            selected = activeTool == WbTool.PEN,
+                            onClick = { onSelectTool(WbTool.PEN) },
+                        )
+                        ToolbarButton(
+                            icon = Icons.Rounded.BorderColor,
+                            label = "Highlighter",
+                            size = buttonSize,
+                            selected = activeTool == WbTool.HIGHLIGHTER,
+                            onClick = { onSelectTool(WbTool.HIGHLIGHTER) },
+                        )
+                        ToolbarButton(
+                            icon = Icons.Rounded.AutoFixOff,
+                            label = "Eraser",
+                            size = buttonSize,
+                            selected = activeTool == WbTool.ERASER,
+                            onClick = { onSelectTool(WbTool.ERASER) },
+                        )
+                        InkStyleButton(
+                            activeSwatchIndex = activeSwatchIndex,
+                            activeSizeIndex = activeSizeIndex,
+                            isDark = isDark,
+                            size = buttonSize,
+                            onSelectSwatch = onSelectSwatch,
+                            onSelectSize = onSelectSize,
+                            menu = inkMenu,
+                        )
+                        PillDivider()
+                        ToolbarButton(
+                            icon = Icons.AutoMirrored.Rounded.Undo,
+                            label = "Undo",
+                            size = buttonSize,
+                            enabled = canUndo,
+                            onClick = onUndo,
+                        )
+                        ToolbarButton(
+                            icon = Icons.AutoMirrored.Rounded.Redo,
+                            label = "Redo",
+                            size = buttonSize,
+                            enabled = canRedo,
+                            onClick = onRedo,
+                        )
+                    }
                 }
 
                 ToolbarPill {
@@ -302,12 +306,14 @@ fun CanvasToolbar(
                         enabled = activePageIndex < pageCount - 1,
                         onClick = onNextPage,
                     )
-                    ToolbarButton(
-                        icon = Icons.Rounded.Add,
-                        label = "Add page",
-                        size = buttonSize,
-                        onClick = onAddPage,
-                    )
+                    if (canEdit) {
+                        ToolbarButton(
+                            icon = Icons.Rounded.Add,
+                            label = "Add page",
+                            size = buttonSize,
+                            onClick = onAddPage,
+                        )
+                    }
                     PillDivider()
                     if (showSyncButtons) {
                         for (entry in listOf(mirror, internet)) {
@@ -340,6 +346,7 @@ fun CanvasToolbar(
                                 paperTemplate = paperTemplate,
                                 isDark = isDark,
                                 isExporting = isExporting,
+                                canEdit = canEdit,
                                 canDeletePage = pageCount > 1,
                                 syncEntries = if (showSyncButtons) emptyList() else listOf(mirror, internet),
                                 showStylusControls = showStylusControls,
@@ -695,6 +702,7 @@ fun ToolbarMenuContent(
     paperTemplate: WbPaperTemplate,
     isDark: Boolean,
     isExporting: Boolean,
+    canEdit: Boolean,
     canDeletePage: Boolean,
     syncEntries: List<SyncEntry>,
     showStylusControls: Boolean,
@@ -714,7 +722,7 @@ fun ToolbarMenuContent(
     }
 
     // Stays open so that repeated taps step through the paper styles.
-    MenuRow(paperTemplate.icon(), "Paper", trailing = paperTemplate.label, onClick = onCyclePaper)
+    if (canEdit) MenuRow(paperTemplate.icon(), "Paper", trailing = paperTemplate.label, onClick = onCyclePaper)
     if (showStylusControls) {
         MenuRow(
             icon = Icons.Rounded.Draw,
@@ -730,7 +738,7 @@ fun ToolbarMenuContent(
             MenuRow(entry.icon, entry.label, trailing = entry.status, onClick = closing(entry.onClick))
         }
     }
-    MenuDivider()
+    if (canEdit || syncEntries.isNotEmpty()) MenuDivider()
     if (onExportPdf != null) {
         MenuRow(Icons.Rounded.PictureAsPdf, "Export PDF", enabled = !isExporting, onClick = closing(onExportPdf))
     }
@@ -742,6 +750,7 @@ fun ToolbarMenuContent(
         label = if (isDark) "Light theme" else "Dark theme",
         onClick = closing(onToggleTheme),
     )
+    if (!canEdit) return
     MenuDivider()
     MenuRow(
         icon = Icons.Rounded.DeleteOutline,
