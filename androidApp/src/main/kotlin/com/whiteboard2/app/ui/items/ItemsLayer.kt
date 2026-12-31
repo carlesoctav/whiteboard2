@@ -50,6 +50,7 @@ import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.ui.common.MessageBar
 import com.whiteboard2.ui.common.PlatformBackHandler
+import com.whiteboard2.ui.items.itemPage
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import java.util.Locale
 import kotlin.math.abs

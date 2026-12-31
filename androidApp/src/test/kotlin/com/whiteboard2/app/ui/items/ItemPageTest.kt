@@ -4,6 +4,7 @@ import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.Mark
 import com.whiteboard2.model.Verdict
+import com.whiteboard2.ui.items.itemPage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

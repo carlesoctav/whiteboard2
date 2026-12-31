@@ -4,6 +4,9 @@ import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemType
 import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.Source
+import com.whiteboard2.ui.items.Layer
+import com.whiteboard2.ui.items.Layers
+import com.whiteboard2.ui.items.PdfTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test

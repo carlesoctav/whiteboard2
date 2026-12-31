@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Assignment
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -25,8 +27,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
@@ -37,14 +42,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.sync.QalcLauncher
+import com.whiteboard2.desktop.ui.BookPanel
 import com.whiteboard2.desktop.ui.DesktopInkCanvas
+import com.whiteboard2.desktop.ui.ItemBrowser
+import com.whiteboard2.desktop.ui.ItemsPanel
 import com.whiteboard2.desktop.ui.PageStyle
+import com.whiteboard2.desktop.ui.PanelKey
 import com.whiteboard2.desktop.ui.StrokeRenderCache
+import com.whiteboard2.desktop.ui.WithSidePanel
 import com.whiteboard2.desktop.ui.exportActivePagePng
+import com.whiteboard2.desktop.ui.itemsLabel
+import com.whiteboard2.desktop.ui.showsBook
+import com.whiteboard2.desktop.ui.showsItems
 import com.whiteboard2.model.WbTool
 import com.whiteboard2.ui.canvas.CanvasToolbar
 import com.whiteboard2.ui.canvas.DeletePageConfirmModal
+import com.whiteboard2.ui.canvas.ToolbarView
 import com.whiteboard2.ui.common.MessageBar
 import com.whiteboard2.ui.connect.InternetSyncCallbacks
 import com.whiteboard2.ui.connect.InternetSyncModal
@@ -55,19 +70,33 @@ import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import com.whiteboard2.ui.theme.WhiteboardTheme
 import kotlinx.coroutines.delay
+import java.awt.Frame
+import java.awt.Window as AwtWindow
 import java.io.File
 import javax.swing.JFileChooser
 import javax.swing.SwingUtilities
 import javax.swing.filechooser.FileNameExtensionFilter
 import kotlin.concurrent.thread
+import kotlin.system.exitProcess
 
-fun main() = application {
+/** The height of the toolbar with its margins. */
+private val ToolbarSpace = 76.dp
+
+fun main() {
+    val instance = SingleInstance.start(DesktopWhiteboardStore.DEFAULT_ROOT) ?: return
+    instance.use { runApp(it) }
+    if (ItemBrowser.started) exitProcess(0)
+}
+
+private fun runApp(instance: SingleInstance) = application {
     val cache = remember { StrokeRenderCache() }
     val vm = remember { DesktopWhiteboardViewModel() }
     var showNotebooks by remember { mutableStateOf(false) }
     var showMirror by remember { mutableStateOf(false) }
     var showInternetSync by remember { mutableStateOf(false) }
     var showDeletePageConfirm by remember { mutableStateOf(false) }
+    val panel = remember { SidePanelState() }
+    LaunchedEffect(vm.items) { panel.onItems(vm.items) }
     DisposableEffect(Unit) {
         vm.start()
         onDispose { vm.shutdown() }
@@ -81,10 +110,13 @@ fun main() = application {
         title = "2Sigma",
         state = rememberWindowState(size = DpSize(1280.dp, 860.dp)),
         onPreviewKeyEvent = { ev ->
-            if (ev.type != KeyEventType.KeyDown || showNotebooks || showMirror || showInternetSync || showDeletePageConfirm) {
+            // Meta belongs to the desktop, never to this app.
+            if (ev.type != KeyEventType.KeyDown || ev.isMetaPressed || showNotebooks || showMirror || showInternetSync || showDeletePageConfirm || panel.isTyping) {
                 return@Window false
             }
+            val panelKey = ev.panelKey()
             when {
+                panelKey != null -> panel.onKey(panelKey, vm.items, vm.activeProblemId, vm.activeNotebook)
                 ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Z -> {
                     if (!vm.isReadOnly) vm.redo(); true
                 }
@@ -110,10 +142,14 @@ fun main() = application {
             }
         },
     ) {
+        LaunchedEffect(window) {
+            instance.onStartedAgain { SwingUtilities.invokeLater { window.showInFront() } }
+        }
         WhiteboardTheme(darkTheme = vm.isDark) {
             DesktopWhiteboardApp(
                 vm = vm,
                 cache = cache,
+                panel = panel,
                 showNotebooks = showNotebooks,
                 onShowNotebooksChange = { showNotebooks = it },
                 showMirror = showMirror,
@@ -127,10 +163,43 @@ fun main() = application {
     }
 }
 
+/** The keys for what a swipe does on the tablet. */
+private fun KeyEvent.panelKey(): PanelKey? {
+    if (isCtrlPressed || isShiftPressed || isAltPressed || isMetaPressed) return null
+    return when (key) {
+        Key.Q -> PanelKey.ITEMS
+        Key.B -> PanelKey.BOOK
+        Key.F -> PanelKey.FULL
+        Key.Escape -> PanelKey.CLOSE
+        Key.DirectionLeft -> PanelKey.PREVIOUS
+        Key.DirectionRight -> PanelKey.NEXT
+        else -> null
+    }
+}
+
+/** The file window of the desktop. [onPicked] gets at least one path, on the Swing thread. */
+private fun pickFiles(vararg options: String, onPicked: (List<String>) -> Unit) {
+    thread(isDaemon = true, name = "portal-file-picker") {
+        val process = ProcessBuilder("zenity", "--file-selection", *options).apply { environment()["GTK_USE_PORTAL"] = "1" }.start()
+        val picked = process.inputStream.bufferedReader().readLines().filter { it.isNotBlank() }
+        if (process.waitFor() == 0 && picked.isNotEmpty()) SwingUtilities.invokeLater { onPicked(picked) }
+    }
+}
+
+private fun AwtWindow.showInFront() {
+    if (this is Frame) extendedState = extendedState and Frame.ICONIFIED.inv()
+    // Many desktops ignore toFront() from an app that isn't in front, but not this.
+    isAlwaysOnTop = true
+    toFront()
+    requestFocus()
+    isAlwaysOnTop = false
+}
+
 @Composable
 private fun DesktopWhiteboardApp(
     vm: DesktopWhiteboardViewModel,
     cache: StrokeRenderCache,
+    panel: SidePanelState,
     showNotebooks: Boolean,
     onShowNotebooksChange: (Boolean) -> Unit,
     showMirror: Boolean,
@@ -143,6 +212,8 @@ private fun DesktopWhiteboardApp(
 
     val ext = LocalWhiteboardColors.current
     val clipboard = LocalClipboardManager.current
+    val browser by remember { lazy { ItemBrowser() } }
+    var isToolbarMenuOpen by remember { mutableStateOf(false) }
     var deletedPagesOf by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     fun saveActivePagePng() {
@@ -173,21 +244,24 @@ private fun DesktopWhiteboardApp(
             personal.isDirectory -> personal
             else -> home
         }
-        thread(isDaemon = true, name = "portal-folder-picker") {
-            val process = ProcessBuilder(
-                "zenity",
-                "--file-selection",
-                "--directory",
-                "--title=Select Notebook Folder",
-                "--filename=${startDir.absolutePath}/",
-            ).apply {
-                environment()["GTK_USE_PORTAL"] = "1"
-            }.start()
-            val picked = process.inputStream.bufferedReader().readText().trim()
-            if (process.waitFor() == 0 && picked.isNotBlank()) {
-                SwingUtilities.invokeLater { onPicked(picked) }
-            }
+        pickFiles("--directory", "--title=Select Notebook Folder", "--filename=${startDir.absolutePath}/") { onPicked(it.first()) }
+    }
+
+    fun pickPdfs(onPicked: (List<File>) -> Unit) {
+        val home = File(System.getProperty("user.home"))
+        val startDir = File(home, "Downloads").takeIf { it.isDirectory } ?: home
+        pickFiles("--multiple", "--separator=\n", "--file-filter=PDF | *.pdf *.PDF", "--title=Add PDFs", "--filename=${startDir.absolutePath}/") { paths ->
+            onPicked(paths.map(::File))
         }
+    }
+
+    fun openBook(notebookId: String, sha256: String) {
+        val notebook = vm.manifest.notebooks.firstOrNull { it.id == notebookId } ?: return
+        if (notebookId != vm.activeNotebookId) vm.selectNote(notebookId, notebook.notes.firstOrNull()?.id ?: return)
+        vm.setActiveBook(notebookId, sha256)
+        panel.openBook(notebook, sha256)
+        vm.dismissSourceError()
+        onShowNotebooksChange(false)
     }
 
     LaunchedEffect(vm.qalcError) {
@@ -204,15 +278,84 @@ private fun DesktopWhiteboardApp(
     }
 
     Box(Modifier.fillMaxSize()) {
-        DesktopInkCanvas(
-            vm = vm,
-            cache = cache,
-            modifier = Modifier.fillMaxSize(),
-        )
+        WithSidePanel(
+            state = panel,
+            toolbarSpace = ToolbarSpace,
+            panel = {
+                if (panel.showsBook) {
+                    BookPanel(
+                        state = panel,
+                        notebook = vm.activeNotebook,
+                        isDark = vm.isDark,
+                        fileOf = vm::sourceFile,
+                        onSelect = { vm.setActiveBook(vm.activeNotebookId, it) },
+                        onRead = { sha256, page -> vm.saveBookPage(vm.activeNotebookId, sha256, page) },
+                    )
+                } else {
+                    ItemsPanel(
+                        state = panel,
+                        items = vm.items,
+                        openProblemId = vm.activeProblemId,
+                        notebook = vm.activeNotebook,
+                        isDark = vm.isDark,
+                        isCovered = isToolbarMenuOpen || showNotebooks || showMirror || showInternetSync || showDeletePageConfirm || deletedPagesOf != null,
+                        browser = browser,
+                        onOpenProblem = {
+                            if (panel.isFull) panel.toggleFull()
+                            vm.selectProblem(vm.activeNotebookId, it.id)
+                        },
+                        onKey = { panel.onKey(it, vm.items, vm.activeProblemId, vm.activeNotebook) },
+                    )
+                }
+            },
+        ) { modifier ->
+            // In here, so that the panel doesn't cover the messages.
+            Box(modifier) {
+                DesktopInkCanvas(vm = vm, cache = cache, modifier = Modifier.fillMaxSize())
+                if (vm.isReadOnly) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 20.dp, bottom = 20.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (vm.isActiveSourceReadOnly) "Read-only mirror (writer: ${vm.remoteWriterName})" else "Read-only problem",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                }
+                MessageBar(
+                    message = vm.pdfSyncStatus,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                )
+                MessageBar(
+                    message = vm.qalcError ?: vm.networkError,
+                    onDismiss = { if (vm.qalcError != null) vm.dismissQalcError() else vm.dismissNetworkError() },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+                )
+            }
+        }
 
         CanvasToolbar(
             title = vm.title,
-            isVisible = true,
+            isVisible = !panel.isFull,
             activeTool = vm.tool,
             activeSwatchIndex = vm.swatchIndex,
             activeSizeIndex = vm.sizeIndex,
@@ -247,6 +390,15 @@ private fun DesktopWhiteboardApp(
                 .padding(top = 12.dp, start = 16.dp, end = 16.dp),
             internetSyncPaired = vm.internetSyncUiState.paired,
             internetSyncConnected = vm.internetSyncUiState.isConnected,
+            views = listOf(
+                ToolbarView(Icons.AutoMirrored.Rounded.Assignment, itemsLabel(vm.items), panel.showsItems, vm.items.isNotEmpty()) {
+                    panel.toggleItems(vm.items, vm.activeProblemId)
+                },
+                ToolbarView(Icons.Rounded.AutoStories, "Book", panel.showsBook, vm.activeNotebook?.sources?.isNotEmpty() == true) {
+                    panel.toggleBook(vm.items, vm.activeNotebook)
+                },
+            ),
+            onMenuOpen = { isToolbarMenuOpen = it },
         )
 
         if (showNotebooks) {
@@ -275,9 +427,19 @@ private fun DesktopWhiteboardApp(
                 selectedSource = vm.activeSource,
                 onSelectSource = { vm.selectSource(it) },
                 onPickPath = ::pickNotebookFolder,
+                onAddSource = if (vm.canChangeSources) ({ id -> pickPdfs { vm.addSources(id, it) } }) else null,
+                onOpenSource = ::openBook,
+                onRemoveSource = if (vm.canChangeSources) vm::removeSource else null,
+                isImportingSource = vm.isImportingSource,
                 readOnly = vm.isActiveSourceReadOnly,
             )
         }
+
+        MessageBar(
+            message = vm.sourceError,
+            onDismiss = vm::dismissSourceError,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+        )
 
         deletedPagesOf?.let { (docId, title) ->
             DeletedPagesDialog(
@@ -321,36 +483,6 @@ private fun DesktopWhiteboardApp(
             )
         }
 
-        if (vm.isReadOnly) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shadowElevation = 2.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 20.dp, bottom = 20.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = if (vm.isActiveSourceReadOnly) "Read-only mirror (writer: ${vm.remoteWriterName})" else "Read-only problem",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-        }
-
         if (showDeletePageConfirm) {
             DeletePageConfirmModal(
                 pageNumber = vm.activePageIndex + 1,
@@ -361,15 +493,5 @@ private fun DesktopWhiteboardApp(
                 onDismiss = { onShowDeletePageConfirmChange(false) },
             )
         }
-
-        MessageBar(
-            message = vm.pdfSyncStatus,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-        )
-        MessageBar(
-            message = vm.qalcError,
-            onDismiss = { vm.dismissQalcError() },
-            modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
-        )
     }
 }

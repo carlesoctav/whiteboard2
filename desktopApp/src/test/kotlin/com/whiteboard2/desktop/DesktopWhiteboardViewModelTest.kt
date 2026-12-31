@@ -84,6 +84,20 @@ class DesktopWhiteboardViewModelTest {
     }
 
     @Test
+    fun `beside a note are all its items and beside a problem only that one`() {
+        val vm = withMirror()
+        assertEquals(listOf("p1"), vm.items.map { it.id })
+        vm.selectNote("nb", "plain")
+        assertEquals(emptyList(), vm.items)
+        vm.selectNote("nb", "quiz")
+        vm.store.device!!.applySourceOps(problemChanges(2, "p2", "quiz"))
+        vm.selectNote("nb", "quiz")
+        assertEquals(setOf("p1", "p2"), vm.items.map { it.id }.toSet())
+        vm.selectProblem("nb", "p2")
+        assertEquals(listOf("p2"), vm.items.map { it.id })
+    }
+
+    @Test
     fun `changes of notes that aren't here are ignored`() {
         val vm = withMirror()
         for (msg in listOf(

@@ -1,4 +1,4 @@
-package com.whiteboard2.app.ui
+package com.whiteboard2.ui.items
 
 import com.whiteboard2.model.Item
 import com.whiteboard2.model.Notebook

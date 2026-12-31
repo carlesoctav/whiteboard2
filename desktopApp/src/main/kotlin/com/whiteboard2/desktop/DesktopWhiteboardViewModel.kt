@@ -8,6 +8,7 @@ import com.whiteboard2.db.DeletedPage
 import com.whiteboard2.desktop.data.DesktopWhiteboardStore
 import com.whiteboard2.desktop.data.UnsupportedDatabaseException
 import com.whiteboard2.desktop.data.WorkspaceDb
+import com.whiteboard2.desktop.data.importPdf
 import com.whiteboard2.desktop.sync.DesktopSyncServer
 import com.whiteboard2.desktop.sync.InternetSyncClient
 import com.whiteboard2.desktop.sync.InternetSyncConfig
@@ -21,10 +22,13 @@ import com.whiteboard2.desktop.sync.runAdbReverse
 import com.whiteboard2.model.DEFAULT_NOTE_NAME
 import com.whiteboard2.model.INK_PALETTE
 import com.whiteboard2.model.INK_SIZES
+import com.whiteboard2.model.Item
 import com.whiteboard2.model.ItemMeta
 import com.whiteboard2.model.NoteType
+import com.whiteboard2.model.Notebook
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.NotebookSource
+import com.whiteboard2.model.Source
 import com.whiteboard2.model.WbDocument
 import com.whiteboard2.model.WbImage
 import com.whiteboard2.model.WbPage
@@ -43,6 +47,7 @@ import com.whiteboard2.sync.wire.WbOpPayload
 import com.whiteboard2.ui.connect.InternetSyncDeviceItem
 import com.whiteboard2.ui.connect.InternetSyncUiState
 import java.io.File
+import java.io.IOException
 import java.nio.file.Path
 import java.time.Instant
 import java.time.ZoneId
@@ -78,6 +83,10 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         private set
     var document by mutableStateOf(WbDocument())
         private set
+
+    /** The items of the open note, or only the open problem. */
+    var items by mutableStateOf<List<Item>>(emptyList())
+        private set
     var activeSource by mutableStateOf(NotebookSource.LOCAL)
         private set
     var deviceLabel by mutableStateOf("")
@@ -101,12 +110,18 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         private set
     var pdfSyncStatus by mutableStateOf<String?>(null)
         private set
+    var networkError by mutableStateOf<String?>(null)
+        private set
 
     /** Set while looking at a problem or at a read-only mirror, which must not change the database. */
     private var view by mutableStateOf<View?>(null)
 
     fun dismissQalcError() {
         qalcError = null
+    }
+
+    fun dismissNetworkError() {
+        networkError = null
     }
 
     fun dismissPdfSyncStatus() {
@@ -217,6 +232,11 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     val activeNoteId: String get() = view?.noteId ?: manifest.activeNoteId
     val activeProblemId: String? get() = view?.problemId
 
+    val activeNotebook: Notebook? get() = manifest.notebooks.firstOrNull { it.id == activeNotebookId }
+
+    /** Where the PDF is once it has come from the tablet or the server. */
+    fun sourceFile(sha256: String): File = File(pdfsDir, "$sha256.pdf")
+
     /** The note or problem whose pages are on the screen. */
     val activeDocId: String get() = activeProblemId ?: activeNoteId
 
@@ -242,8 +262,12 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
     /** Opens the network: Wi-Fi mirroring and the server that this computer is paired with. */
     fun start() {
         server.start()
-        pdfHttpServer.start()
-        beacon.start()
+        try {
+            pdfHttpServer.start()
+            beacon.start()
+        } catch (e: IOException) {
+            networkError = "Another program uses the network port of 2Sigma, so your tablet can't connect over Wi-Fi. (${e.message})"
+        }
         internetSyncClient.config?.let { cfg ->
             internetSyncUiState = buildInternetUiState(
                 config = cfg,
@@ -534,6 +558,7 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         val doc = store.active.document(activeDocId) ?: WbDocument()
         document = doc.copy(activePage = (view?.pageIndex ?: doc.activePage).coerceIn(0, doc.pages.lastIndex))
         view = view?.copy(pageIndex = document.activePage)
+        items = store.active.items(activeNoteId, activeProblemId)
         histories.clear()
         historyTick++
         remoteStrokes = emptyMap()
@@ -563,9 +588,11 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         sendIfAndroid(SyncMessage.SelectNote(notebookId, noteId))
     }
 
-    fun selectProblem(notebookId: String, problem: ItemMeta) {
-        val note = manifest.notebooks.firstOrNull { it.id == notebookId }?.noteFor(problem.id, activeNoteId) ?: return
-        view = View(notebookId, note.id, problem.id)
+    fun selectProblem(notebookId: String, problem: ItemMeta) = selectProblem(notebookId, problem.id)
+
+    fun selectProblem(notebookId: String, problemId: String) {
+        val note = manifest.notebooks.firstOrNull { it.id == notebookId }?.noteFor(problemId, activeNoteId) ?: return
+        view = View(notebookId, note.id, problemId)
         reload()
     }
 
@@ -612,6 +639,74 @@ class DesktopWhiteboardViewModel(root: Path = DesktopWhiteboardStore.DEFAULT_ROO
         store.active.apply(WbOpPayload.DeleteNote(noteId, now()))
         sendIfAndroid(SyncMessage.DeleteNote(notebookId, noteId))
         reload()
+    }
+
+    // ---- PDFs ---------------------------------------------------------------------------------
+
+    /** The PDFs of the tablet are added there. */
+    val canChangeSources: Boolean get() = activeSource == NotebookSource.LOCAL
+
+    var isImportingSource by mutableStateOf(false)
+        private set
+    var sourceError by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissSourceError() {
+        sourceError = null
+    }
+
+    fun addSources(notebookId: String, files: List<File>) {
+        if (!canChangeSources || isImportingSource || files.isEmpty()) return
+        isImportingSource = true
+        sourceError = null
+        thread(isDaemon = true, name = "pdf-import") {
+            val unreadable = mutableListOf<String>()
+            val sources = files.mapNotNull { file ->
+                try {
+                    importPdf(file, pdfsDir)
+                } catch (_: Exception) {
+                    unreadable += file.name
+                    null
+                }
+            }
+            SwingUtilities.invokeLater {
+                isImportingSource = false
+                attachSources(notebookId, sources)
+                if (unreadable.isNotEmpty()) sourceError = "Can't be read as a PDF: ${unreadable.joinToString()}"
+            }
+        }
+    }
+
+    /** The user may look at the tablet's notebooks by now, so this doesn't use the active store. */
+    internal fun attachSources(notebookId: String, sources: List<Source>) {
+        val notebook = store.local.manifest().notebooks.firstOrNull { it.id == notebookId } ?: return
+        val known = notebook.sources.map { it.sha256 }.toSet()
+        val firstOrder = (notebook.sources.maxOfOrNull { it.sortOrder } ?: -1) + 1
+        val added = sources.distinctBy { it.sha256 }.filter { it.sha256 !in known }
+        store.local.apply(
+            *added.mapIndexed { i, source -> WbOpPayload.UpsertSource(notebookId, source.copy(sortOrder = firstOrder + i)) }.toTypedArray(),
+        )
+        refreshNotebooks()
+    }
+
+    /** The PDF stays on the disk, since another notebook or the tablet may have the same one. */
+    fun removeSource(notebookId: String, sha256: String) {
+        if (!canChangeSources) return
+        store.local.apply(WbOpPayload.DeleteSource(notebookId, sha256, now()))
+        refreshNotebooks()
+    }
+
+    /** The one that the Book button opens. */
+    fun setActiveBook(notebookId: String, sha256: String) {
+        if (!canChangeSources) return
+        store.local.apply(WbOpPayload.SetActiveSource(notebookId, sha256, now()))
+        refreshNotebooks()
+    }
+
+    fun saveBookPage(notebookId: String, sha256: String, page: Int) {
+        if (!canChangeSources) return
+        val source = store.local.manifest().notebooks.firstOrNull { it.id == notebookId }?.sources?.firstOrNull { it.sha256 == sha256 } ?: return
+        store.local.apply(WbOpPayload.UpdateSourceProgress(notebookId, sha256, page, source.recentPages))
     }
 
     /** A mirrored tablet restores its own pages: the Wi-Fi sync has no message for it. */

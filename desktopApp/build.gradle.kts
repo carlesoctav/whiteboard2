@@ -9,6 +9,18 @@ kotlin {
     jvmToolchain(21)
 }
 
+// The styles and fonts of the items are the tablet's.
+sourceSets.main {
+    resources.srcDir("../androidApp/src/main/assets")
+}
+
+/** The name that JavaFX has for this computer. */
+val javafxPlatform = run {
+    val os = System.getProperty("os.name").lowercase()
+    val name = if ("win" in os) "win" else if ("mac" in os) "mac" else "linux"
+    if (System.getProperty("os.arch") == "aarch64") "$name-aarch64" else name
+}
+
 dependencies {
     implementation(project(":shared"))
     implementation(project(":server"))
@@ -20,6 +32,10 @@ dependencies {
     implementation(platform(libs.ktor.bom))
     implementation(libs.ktor.client.core)
     implementation(libs.mcp.kotlin.sdk)
+    implementation(libs.pdfbox)
+    for (module in listOf("base", "graphics", "controls", "media", "web", "swing")) {
+        implementation("org.openjfx:javafx-$module:${libs.versions.javafx.get()}:$javafxPlatform") { isTransitive = false }
+    }
 
     testImplementation(project(":sync-core"))
     testImplementation(libs.ktor.server.cio)

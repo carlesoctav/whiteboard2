@@ -84,6 +84,9 @@ import com.whiteboard2.ui.connect.InternetSyncCallbacks
 import com.whiteboard2.ui.connect.InternetSyncModal
 import com.whiteboard2.ui.connect.MirrorModalMode
 import com.whiteboard2.ui.connect.MirrorToDesktopModal
+import com.whiteboard2.ui.items.Layer
+import com.whiteboard2.ui.items.Layers
+import com.whiteboard2.ui.items.PdfTarget
 import com.whiteboard2.ui.notebook.DeletedPagesDialog
 import com.whiteboard2.ui.notebook.NotebookLibrary
 import com.whiteboard2.ui.theme.LocalWhiteboardColors

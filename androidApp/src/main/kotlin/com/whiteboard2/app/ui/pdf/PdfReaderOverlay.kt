@@ -105,10 +105,10 @@ import androidx.pdf.content.ExternalLink
 import androidx.pdf.view.PdfView
 import com.whiteboard2.app.ink.DEFAULT_PORTRAIT_SHEET_HEIGHT
 import com.whiteboard2.app.ink.InkImage
-import com.whiteboard2.app.ui.PdfTarget
 import com.whiteboard2.app.ink.PORTRAIT_SHEET_WIDTH
 import com.whiteboard2.model.Source
 import com.whiteboard2.ui.common.MessageBar
+import com.whiteboard2.ui.items.PdfTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay

@@ -69,6 +69,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,6 +99,9 @@ import com.whiteboard2.ui.theme.LocalWhiteboardColors
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
+/** From this width the buttons of [ToolbarView] have their names in them. */
+private val ViewLabelsMinWidth = 1180.dp
+
 /** Below this width the two sync buttons move into the overflow menu. */
 private val SyncButtonsMinWidth = 960.dp
 
@@ -117,6 +121,9 @@ fun WbPaperTemplate.icon(): ImageVector = when (this) {
     WbPaperTemplate.AXES -> Icons.Rounded.ShowChart
     WbPaperTemplate.BLANK -> Icons.Rounded.CheckBoxOutlineBlank
 }
+
+/** A button that shows something beside the page. */
+class ToolbarView(val icon: ImageVector, val label: String, val selected: Boolean, val enabled: Boolean, val onClick: () -> Unit)
 
 @Composable
 fun CanvasToolbar(
@@ -157,9 +164,15 @@ fun CanvasToolbar(
     penOnlyMode: Boolean = false,
     onTogglePenOnly: () -> Unit = {},
     onOpenPenConfig: () -> Unit = {},
+    views: List<ToolbarView> = emptyList(),
+    onMenuOpen: (Boolean) -> Unit = {},
 ) {
     val extended = LocalWhiteboardColors.current
     val scheme = MaterialTheme.colorScheme
+    val inkMenu = rememberToolbarMenuState()
+    val moreMenu = rememberToolbarMenuState()
+    val isMenuOpen = inkMenu.expanded || moreMenu.expanded
+    LaunchedEffect(isMenuOpen) { onMenuOpen(isMenuOpen) }
     val mirror = SyncEntry(
         label = "Mirror to desktop",
         status = when (syncState) {
@@ -249,6 +262,7 @@ fun CanvasToolbar(
                         size = buttonSize,
                         onSelectSwatch = onSelectSwatch,
                         onSelectSize = onSelectSize,
+                        menu = inkMenu,
                     )
                     PillDivider()
                     ToolbarButton(
@@ -307,7 +321,7 @@ fun CanvasToolbar(
                         }
                     }
                     Box {
-                        val menu = rememberToolbarMenuState()
+                        val menu = moreMenu
                         ToolbarButton(
                             icon = Icons.Rounded.MoreVert,
                             label = "More",
@@ -338,6 +352,22 @@ fun CanvasToolbar(
                                 onToggleTheme = onToggleTheme,
                                 onRequestDeletePage = onRequestDeletePage,
                                 onClose = menu::close,
+                            )
+                        }
+                    }
+                }
+
+                if (views.isNotEmpty()) {
+                    ToolbarPill {
+                        for (view in views) {
+                            ToolbarButton(
+                                icon = view.icon,
+                                label = view.label,
+                                size = buttonSize,
+                                selected = view.selected,
+                                enabled = view.enabled,
+                                onClick = view.onClick,
+                                showLabel = this@BoxWithConstraints.maxWidth >= ViewLabelsMinWidth,
                             )
                         }
                     }
@@ -458,6 +488,7 @@ private fun ToolbarButton(
     selected: Boolean = false,
     enabled: Boolean = true,
     dot: Color? = null,
+    showLabel: Boolean = false,
 ) {
     val scheme = MaterialTheme.colorScheme
     val corner by animateDpAsState(
@@ -467,25 +498,32 @@ private fun ToolbarButton(
     val container by animateColorAsState(
         if (selected) scheme.primaryContainer else scheme.primaryContainer.copy(alpha = 0f),
     )
+    val color = when {
+        !enabled -> scheme.onSurface.copy(alpha = 0.38f)
+        selected -> scheme.onPrimaryContainer
+        else -> scheme.onSurface
+    }
     Box(
         modifier = Modifier
-            .size(size)
+            .then(if (showLabel) Modifier.height(size) else Modifier.size(size))
             .clip(RoundedCornerShape(corner.coerceAtLeast(0.dp)))
             .background(container)
             .selectable(selected = selected, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = when {
-                !enabled -> scheme.onSurface.copy(alpha = 0.38f)
-                selected -> scheme.onPrimaryContainer
-                else -> scheme.onSurface
-            },
-            modifier = Modifier.size(22.dp),
-        )
+        if (showLabel) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(horizontal = 14.dp),
+            ) {
+                Icon(imageVector = icon, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
+                Text(label, style = MaterialTheme.typography.labelLarge, color = color, maxLines = 1)
+            }
+        } else {
+            Icon(imageVector = icon, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
+        }
         if (dot != null) {
             Box(
                 modifier = Modifier
@@ -510,9 +548,9 @@ private fun InkStyleButton(
     size: Dp,
     onSelectSwatch: (Int) -> Unit,
     onSelectSize: (Int) -> Unit,
+    menu: ToolbarMenuState,
 ) {
     val swatch = INK_PALETTE[activeSwatchIndex]
-    val menu = rememberToolbarMenuState()
     Box {
         Box(
             modifier = Modifier

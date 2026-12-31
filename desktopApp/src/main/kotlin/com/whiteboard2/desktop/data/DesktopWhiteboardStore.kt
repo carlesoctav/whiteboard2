@@ -12,6 +12,7 @@ import com.whiteboard2.model.DEFAULT_NOTEBOOK_NAME
 import com.whiteboard2.model.DEFAULT_NOTE_ID
 import com.whiteboard2.model.DEFAULT_NOTE_NAME
 import com.whiteboard2.model.NoteType
+import com.whiteboard2.model.Item
 import com.whiteboard2.model.NotebookManifest
 import com.whiteboard2.model.NotebookSource
 import com.whiteboard2.model.Source
@@ -66,6 +67,11 @@ class WorkspaceDb(
     @Synchronized
     fun document(docId: String): WbDocument? =
         read.document(docId)?.let { if (it.pages.isEmpty()) it.copy(pages = listOf(WbPage())) else it }
+
+    /** What belongs to the open pages: only the problem when they are a problem's, or else the items of the note. */
+    @Synchronized
+    fun items(noteId: String, problemId: String? = null): List<Item> =
+        if (problemId == null) read.itemsOf(noteId) else listOfNotNull(read.item(problemId))
 
     @Synchronized
     fun recentPages(limit: Int): List<RecentPage> = read.recentPages(limit)
